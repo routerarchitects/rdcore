@@ -42,7 +42,7 @@ class MduServiceClientCommand extends Command
                 'default' => 'MDU Service Client',
             ])
             ->addOption('scopes', [
-                'help' => 'Comma-separated scopes',
+                'help' => 'Comma-separated scopes (e.g. mdu:ppsk:*, mdu:cloud:read/write, mdu:realm:read/write, mdu:nas:read/write, mdu:dynamic-client:read/write)',
                 'default' => 'mdu:ppsk:read,mdu:ppsk:write,mdu:ppsk:revoke,mdu:ppsk:secret:read',
             ])
             ->addOption('cloud-id', [

@@ -15,9 +15,7 @@ return [
         // Prefer DB-managed mdu_service_clients in production.
         'serviceClientsJson' => env('RADIUSDESK_MDU_SERVICE_TOKENS', ''),
 
-        // PPSK generation & PermanentUsers defaults.
-        'ppskLength' => (int)env('RADIUSDESK_MDU_PPSK_LENGTH', 16),
-        'allowCallerProvidedPpsk' => filter_var(env('RADIUSDESK_MDU_ALLOW_CALLER_PPSK', 'false'), FILTER_VALIDATE_BOOLEAN),
+        // PermanentUsers defaults (MDU supplies username and OWPROV-generated ppsk).
         'defaultProfileId' => env('RADIUSDESK_MDU_DEFAULT_PROFILE_ID', null),
         'defaultProfileName' => env('RADIUSDESK_MDU_DEFAULT_PROFILE_NAME', null),
 

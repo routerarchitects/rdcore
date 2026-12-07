@@ -382,30 +382,9 @@ class MduPpskService
         $conn->begin();
         try {
             // 1. Check matching replay / conflicting operationId BEFORE mutation-only guards.
-            $existingOp = $opsTable->find()
-                ->where(['operation_id' => $input['operationId']])
-                ->epilog('FOR UPDATE')
-                ->first();
-
-            if ($existingOp) {
-                if (!hash_equals((string)$existingOp->request_intent_hash, $intentHash)) {
-                    $conn->rollback();
-
-                    return $this->errorResult(
-                        409,
-                        'OPERATION_INTENT_MISMATCH',
-                        'operationId was already used with a different immutable authorization/request intent.'
-                    );
-                }
-
-                $response = $this->formatPpskOperationResponse($existingOp);
-                $status = (int)$existingOp->http_status;
-                if ($status === 201) {
-                    $status = 200;
-                }
-                $conn->commit();
-
-                return ['status' => $status, 'body' => $response];
+            $existingOp = $this->findOperationForUpdate($opsTable, $input['operationId']);
+            if ($existingOp !== null) {
+                return $this->handleExistingOperation($conn, $existingOp, $intentHash);
             }
 
             // 2. Atomically establish and lock occupancy fence row (prevents absent-row create/revoke races).
@@ -414,6 +393,12 @@ class MduPpskService
                 ->where(['occupancy_id' => $input['occupancyId']])
                 ->epilog('FOR UPDATE')
                 ->first();
+
+            // Re-check operationId after acquiring fence lock in case a concurrent duplicate committed.
+            $existingOpAfterLock = $this->findOperationForUpdate($opsTable, $input['operationId']);
+            if ($existingOpAfterLock !== null) {
+                return $this->handleExistingOperation($conn, $existingOpAfterLock, $intentHash);
+            }
 
             $authoritativeNow = $this->authoritativeNow($conn);
 
@@ -596,9 +581,18 @@ class MduPpskService
                 ->first();
 
             if ($operationType === 'ENSURE_ACTIVE' && $existingActiveCred) {
-                if ((int)$existingActiveCred->realm_id === (int)$realm->id
+                $suppliedPpskHmac = $this->cipher->hmac($input['ppsk']);
+                $origOp = $opsTable->find()
+                    ->where(['operation_id' => $existingActiveCred->created_operation_id])
+                    ->first();
+                $compatibleBinding = (int)$existingActiveCred->realm_id === (int)$realm->id
                     && (int)$existingActiveCred->realm_vlan_id === (int)$realmVlan->id
-                ) {
+                    && (string)$existingActiveCred->username === $input['username']
+                    && hash_equals((string)$existingActiveCred->ppsk_hmac, $suppliedPpskHmac)
+                    && $origOp !== null
+                    && $origOp->logical_result === 'SUCCEEDED';
+
+                if ($compatibleBinding) {
                     $op = $this->persistOperationRecord($opsTable, [
                         'operation_id' => $input['operationId'],
                         'operation_type' => $operationType,
@@ -621,6 +615,7 @@ class MduPpskService
                         'evidence_json' => json_encode([
                             'existingCredentialReturned' => true,
                             'originalCreationOperationId' => $existingActiveCred->created_operation_id,
+                            'username' => $existingActiveCred->username,
                             'authoritativeCommitTime' => $this->formatTime($authoritativeNow),
                             'gatewayPolicyRef' => $input['gatewayPolicyRef'],
                             'gatewayAppliedAt' => $this->formatTime($input['gatewayAppliedAt']),
@@ -654,23 +649,130 @@ class MduPpskService
                     'REJECTED',
                     409,
                     'CREDENTIAL_ALREADY_EXISTS_CONFLICT',
-                    'An active credential with a different realm/VLAN binding already exists for this occupancy.'
+                    'An active credential with a different binding or credential identity already exists for this occupancy.'
                 );
             }
 
-            // 10. For authorized REPLACE, disable the prior active credential and schedule scoped session cleanup if open sessions exist.
+            // 10. Validate username and PPSK uniqueness/non-reuse before creating a new credential.
+            $existingCredUsername = $credsTable->find()
+                ->where(['username' => $input['username']])
+                ->epilog('FOR UPDATE')
+                ->first();
+            $existingPuUsername = $puTable->find()
+                ->where(['PermanentUsers.username' => $input['username']])
+                ->epilog('FOR UPDATE')
+                ->first();
+            if ($existingCredUsername || $existingPuUsername) {
+                return $this->recordFailureAndCommit(
+                    $conn,
+                    $opsTable,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $intentHash,
+                    $authoritativeNow,
+                    'REJECTED',
+                    409,
+                    'USERNAME_CONFLICT',
+                    'Supplied username is already in use or was previously bound to another credential; supply a unique username per credential.'
+                );
+            }
+
+            $ppskConflict = $puTable->find()
+                ->where([
+                    'PermanentUsers.realm_id' => (int)$realm->id,
+                    'PermanentUsers.ppsk' => $input['ppsk'],
+                ])
+                ->epilog('FOR UPDATE')
+                ->first();
+            if ($ppskConflict) {
+                return $this->recordFailureAndCommit(
+                    $conn,
+                    $opsTable,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $intentHash,
+                    $authoritativeNow,
+                    'REJECTED',
+                    409,
+                    'PPSK_CONFLICT',
+                    'Supplied PPSK collides with an existing credential in this realm.'
+                );
+            }
+
+            if ($this->collidesWithRealmDefaultKey($locator, (int)$realm->id, $input['ppsk'])) {
+                return $this->recordFailureAndCommit(
+                    $conn,
+                    $opsTable,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $intentHash,
+                    $authoritativeNow,
+                    'REJECTED',
+                    422,
+                    'INVALID_PPSK',
+                    'Supplied PPSK cannot match a dynamic client default fallback key.'
+                );
+            }
+
+            // 11. For authorized REPLACE, disable the prior active credential and persist scoped session cleanup atomically.
             $oldReplacedCred = null;
+            $cleanupRevocationOpId = null;
             if ($operationType === 'REPLACE' && $existingActiveCred) {
                 $oldReplacedCred = $existingActiveCred;
                 $this->disableCredentialEntity($locator, $existingActiveCred, $input['operationId'], $authoritativeNow, 'terminated');
                 $fence->active_credential_id = null;
                 $fencesTable->saveOrFail($fence);
+
+                $openSessions = $locator->get('Radaccts')->find()
+                    ->where(['username' => $oldReplacedCred->username, 'acctstoptime IS' => null])
+                    ->count();
+                if ($openSessions > 0) {
+                    $cleanupOpId = 'replace-cleanup:' . $input['operationId'];
+                    $cleanupIntentHash = $this->cipher->canonicalHash([
+                        'occupancyId' => $input['occupancyId'],
+                        'accessGeneration' => $input['accessGeneration'],
+                        'scope' => 'CORRECTIVE_CREDENTIAL',
+                        'targetCredentialRef' => $oldReplacedCred->credential_ref,
+                        'targetOperationId' => null,
+                    ]);
+                    $revOpEntity = $revTable->newEntity([
+                        'operation_id' => $cleanupOpId,
+                        'occupancy_id' => $input['occupancyId'],
+                        'access_generation' => $input['accessGeneration'],
+                        'revocation_scope' => 'CORRECTIVE_CREDENTIAL',
+                        'target_credential_ref' => $oldReplacedCred->credential_ref,
+                        'target_operation_id' => null,
+                        'request_intent_hash' => $cleanupIntentHash,
+                        'phase' => 'REVOKING_SESSIONS',
+                        'execution_status' => 'PENDING',
+                        'aggregate_status' => 'PENDING',
+                        'fence_confirmed' => 1,
+                        'fence_confirmed_at' => $authoritativeNow,
+                        'credential_disabled' => 1,
+                        'credential_absent' => 0,
+                        'sessions_discovered_count' => 0,
+                        'sessions_confirmed_count' => 0,
+                        'evidence_valid' => 1,
+                        'retry_count' => 0,
+                        'max_retries' => (int)Configure::read('Mdu.revocation.maxRetries', 5),
+                        'claim_generation' => 0,
+                        'diagnostics_json' => json_encode(['reason' => 'Disconnect sessions for replaced credential']),
+                    ]);
+                    $revTable->saveOrFail($revOpEntity);
+                    $cleanupRevocationOpId = $cleanupOpId;
+                }
             }
 
-            // 11. Provision PermanentUser + MduCredential + Fence + Operation Outcome atomically.
+            // 12. Provision PermanentUser + MduCredential + Fence + Operation Outcome atomically using supplied username & PPSK.
             $profile = $this->resolveProfile($locator, $realm, $input['profileId'], $input['profileName']);
-            $ppskPlain = $this->resolveOrGeneratePpsk($puTable, (int)$realm->id, $input['requestedPpsk']);
-            $username = $this->generateUniqueUsername($puTable);
+            $ppskPlain = $input['ppsk'];
+            $username = $input['username'];
             $credRef = 'cred_' . Text::uuid();
             $randomPassword = $this->cipher->generatePassword();
 
@@ -751,6 +853,7 @@ class MduPpskService
                 'credential_ref' => $credRef,
                 'committed_at' => $authoritativeNow,
                 'evidence_json' => json_encode([
+                    'username' => $username,
                     'authoritativeCommitTime' => $this->formatTime($authoritativeNow),
                     'gatewayPolicyRef' => $input['gatewayPolicyRef'],
                     'gatewayAppliedAt' => $this->formatTime($input['gatewayAppliedAt']),
@@ -764,32 +867,16 @@ class MduPpskService
             if ($conn->inTransaction()) {
                 $conn->rollback();
             }
+            if ($this->isUniqueConstraintViolation($e, 'uk_mdu_op_id')) {
+                $raced = $opsTable->find()->where(['operation_id' => $input['operationId']])->first();
+                if ($raced) {
+                    return $this->handleExistingOperation(null, $raced, $intentHash);
+                }
+            }
             throw $e;
         }
 
-        // If REPLACE disabled a prior credential that has open RADIUS sessions, enqueue scoped cleanup for the old credential only.
-        $cleanupRevocationOpId = null;
-        if ($oldReplacedCred !== null) {
-            $openSessions = $locator->get('Radaccts')->find()
-                ->where(['username' => $oldReplacedCred->username, 'acctstoptime IS' => null])
-                ->count();
-            if ($openSessions > 0) {
-                $revService = new MduRevocationService();
-                $revResult = $revService->initiateRevocation([
-                    'operationId' => 'replace-cleanup:' . $input['operationId'],
-                    'occupancyId' => $input['occupancyId'],
-                    'accessGeneration' => $input['accessGeneration'],
-                    'scope' => 'CORRECTIVE_CREDENTIAL',
-                    'targetCredentialRef' => $oldReplacedCred->credential_ref,
-                    'reason' => 'Disconnect sessions for replaced credential',
-                ]);
-                $cleanupRevocationOpId = $revResult['body']['operationId'] ?? null;
-            }
-        }
-
         $body = $this->formatPpskOperationResponse($op, $fence, $credEntity);
-        // Secret returned only upon initial authorized creation while active (never on status/replay).
-        $body['ppsk'] = $ppskPlain;
         if ($cleanupRevocationOpId !== null) {
             $body['priorCredentialCleanupOperationId'] = $cleanupRevocationOpId;
         }
@@ -877,6 +964,7 @@ class MduPpskService
             'logicalResult' => $op->logical_result,
             'authoritativeAbsence' => in_array($op->logical_result, ['DEFINITIVE_FAILURE', 'REJECTED'], true) && $op->credential_id === null,
             'credentialRef' => $op->credential_ref,
+            'username' => $cred ? $cred->username : (($this->decodeJson($op->evidence_json)['username'] ?? null)),
             'committedAt' => $this->formatTime($op->committed_at),
             'errorCode' => $op->error_code,
             'errorMessage' => $op->error_message,
@@ -1000,16 +1088,28 @@ class MduPpskService
             ? (int)$payload['knownSupersedingResourceVersion']
             : null;
 
-        $requestedPpsk = null;
-        if (isset($payload['ppsk']) && (string)$payload['ppsk'] !== '') {
-            if (!(bool)Configure::read('Mdu.allowCallerProvidedPpsk', false)) {
-                return ['valid' => false, 'errorCode' => 'CALLER_PPSK_DISABLED', 'message' => 'Caller-supplied PPSK is not permitted by policy.'];
-            }
-            $candidate = (string)$payload['ppsk'];
-            if (strlen($candidate) < 8 || strlen($candidate) > 63) {
-                return ['valid' => false, 'errorCode' => 'INVALID_PPSK', 'message' => 'PPSK length must be between 8 and 63 characters.'];
-            }
-            $requestedPpsk = $candidate;
+        $usernameRaw = $payload['username'] ?? null;
+        if (!is_string($usernameRaw) || $usernameRaw === '') {
+            return ['valid' => false, 'errorCode' => 'MISSING_USERNAME', 'message' => 'username is required.'];
+        }
+        if (strlen($usernameRaw) > 64 || preg_match('/^[A-Za-z0-9._@+\-]+$/', $usernameRaw) !== 1) {
+            return [
+                'valid' => false,
+                'errorCode' => 'INVALID_USERNAME',
+                'message' => 'username must be 1-64 characters using [A-Za-z0-9._@+-] with no whitespace.',
+            ];
+        }
+
+        $ppskRaw = $payload['ppsk'] ?? null;
+        if (!is_string($ppskRaw) || $ppskRaw === '') {
+            return ['valid' => false, 'errorCode' => 'MISSING_PPSK', 'message' => 'ppsk is required.'];
+        }
+        if (strlen($ppskRaw) < 8 || strlen($ppskRaw) > 63 || preg_match('/^[\x20-\x7E]{8,63}$/', $ppskRaw) !== 1) {
+            return [
+                'valid' => false,
+                'errorCode' => 'INVALID_PPSK',
+                'message' => 'ppsk must be 8-63 printable ASCII characters.',
+            ];
         }
 
         return [
@@ -1019,6 +1119,8 @@ class MduPpskService
                 'operationId' => $operationId,
                 'occupancyId' => $occupancyId,
                 'accessGeneration' => (int)$accessGeneration,
+                'username' => $usernameRaw,
+                'ppsk' => $ppskRaw,
                 'realmId' => $realmId,
                 'realmName' => $realmName,
                 'realmVlanId' => $realmVlanId,
@@ -1035,7 +1137,6 @@ class MduPpskService
                 'profileId' => isset($payload['profileId']) ? (int)$payload['profileId'] : null,
                 'profileName' => isset($payload['profile']) ? trim((string)$payload['profile']) : null,
                 'sessionLimit' => isset($payload['sessionLimit']) ? max(0, (int)$payload['sessionLimit']) : 0,
-                'requestedPpsk' => $requestedPpsk,
             ],
         ];
     }
@@ -1046,6 +1147,8 @@ class MduPpskService
             'operationType' => $operationType,
             'occupancyId' => $input['occupancyId'],
             'accessGeneration' => $input['accessGeneration'],
+            'username' => $input['username'],
+            'ppskHmac' => $this->cipher->hmac($input['ppsk']),
             'realmId' => $realmId,
             'realmVlanId' => $realmVlanId,
             'vlan' => $vlan,
@@ -1113,36 +1216,69 @@ class MduPpskService
         return null;
     }
 
-    private function resolveOrGeneratePpsk($puTable, int $realmId, ?string $requestedPpsk): string
+    private function findOperationForUpdate($opsTable, string $operationId)
     {
-        if ($requestedPpsk !== null) {
-            return $requestedPpsk;
-        }
-
-        for ($attempt = 0; $attempt < 10; $attempt++) {
-            $candidate = $this->cipher->generatePpsk();
-            $exists = $puTable->find()
-                ->where(['PermanentUsers.realm_id' => $realmId, 'PermanentUsers.ppsk' => $candidate])
-                ->count();
-            if ($exists === 0) {
-                return $candidate;
-            }
-        }
-
-        throw new \RuntimeException('Failed to generate a unique PPSK within realm.');
+        return $opsTable->find()
+            ->where(['operation_id' => $operationId])
+            ->epilog('FOR UPDATE')
+            ->first();
     }
 
-    private function generateUniqueUsername($puTable): string
+    private function handleExistingOperation(?Connection $conn, $existingOp, string $intentHash): array
     {
-        for ($attempt = 0; $attempt < 10; $attempt++) {
-            $candidate = 'mdu_' . bin2hex(random_bytes(10));
-            $exists = $puTable->find()->where(['PermanentUsers.username' => $candidate])->count();
-            if ($exists === 0) {
-                return $candidate;
+        if (!hash_equals((string)$existingOp->request_intent_hash, $intentHash)) {
+            if ($conn !== null && $conn->inTransaction()) {
+                $conn->rollback();
             }
+
+            return $this->errorResult(
+                409,
+                'OPERATION_INTENT_MISMATCH',
+                'operationId was already used with a different immutable authorization/request intent.'
+            );
         }
 
-        throw new \RuntimeException('Failed to generate a unique RADIUS username.');
+        $response = $this->formatPpskOperationResponse($existingOp);
+        $status = (int)$existingOp->http_status;
+        if ($status === 201) {
+            $status = 200;
+        }
+        if ($conn !== null && $conn->inTransaction()) {
+            $conn->commit();
+        }
+
+        return ['status' => $status, 'body' => $response];
+    }
+
+    private function collidesWithRealmDefaultKey($locator, int $realmId, string $ppsk): bool
+    {
+        $dcRealms = $locator->get('DynamicClientRealms')->find()
+            ->select(['dynamic_client_id'])
+            ->where(['realm_id' => $realmId])
+            ->all()
+            ->extract('dynamic_client_id')
+            ->toList();
+
+        if ($dcRealms === []) {
+            return false;
+        }
+
+        $matches = $locator->get('DynamicClientSettings')->find()
+            ->where([
+                'dynamic_client_id IN' => $dcRealms,
+                'name' => 'ppsk_default_key',
+                'value' => $ppsk,
+            ])
+            ->count();
+
+        return $matches > 0;
+    }
+
+    private function isUniqueConstraintViolation(Throwable $e, string $indexName): bool
+    {
+        $msg = $e->getMessage();
+
+        return str_contains($msg, '23000') && str_contains($msg, $indexName);
     }
 
     private function parseUtcTime($value): ?FrozenTime

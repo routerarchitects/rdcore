@@ -1004,6 +1004,10 @@ class CloudsController extends AppController {
     	}
     	$qr = [];
     	if($cloud_id){    	
+            if (!$this->Aa->canAccessCloud($user, (int)$cloud_id)) {
+                $this->Aa->fail_no_rights();
+                return;
+            }
     		$qr = $this->{'Clouds'}->find()->where(['Clouds.id' => $cloud_id])->first();    	
     	}           
     	$this->set([
@@ -1034,11 +1038,31 @@ class CloudsController extends AppController {
             $level      = preg_replace('/_(\d+)/', '', $node);        
             
             if($level == 'Clouds'){
+                if (!$this->Aa->admin_check($this)) {
+                    return;
+                }
+            }
+            if($level == 'Sites'){
                 $l_model 			=  $this->tree_level_1; //Sites
                 $data['cloud_id'] 	= $node_id;
+                if (!$this->Aa->canAccessCloud($user, (int)$node_id)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
             }
             
+            if($level == 'Networks'){
+                $site = $this->Sites->find()->where(['Sites.id' => $node_id])->first();
+                if (!$site || !$this->Aa->canAccessCloud($user, (int)$site->cloud_id)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
+            }
+
             if($level == 'Sites'){
+                // Already checked above
+            }elseif($node_id && $l_model === $this->tree_level_2){
+                // Network under Site
                 $l_model 			=  $this->tree_level_2; //Networks 
                 $data['site_id'] 	= $node_id; 
             } 
@@ -1067,6 +1091,10 @@ class CloudsController extends AppController {
         if ($this->request->is('post')) { 
             $level 		= 'Clouds';    
             $node_id 	= $req_d['id'];          
+            if (!$this->Aa->canAccessCloud($user, (int)$node_id)) {
+                $this->Aa->fail_no_rights();
+                return;
+            }
             $entity 	= $this->{$level}->find()->where(['id' =>$node_id])->first();            
             if($entity){
                 $this->{$level}->patchEntity($entity, $req_d); 
@@ -1102,6 +1130,13 @@ class CloudsController extends AppController {
             
             $req_d['id'] = $node_id;           
             $entity = $this->{$level}->find()->where(['id' =>$node_id])->first();
+            if ($entity) {
+                $targetCloudId = ($level === 'Clouds') ? (int)$entity->id : (isset($entity->cloud_id) ? (int)$entity->cloud_id : null);
+                if ($targetCloudId !== null && !$this->Aa->canAccessCloud($user, $targetCloudId)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
+            }
             
             if($entity){
                 $this->{$level}->patchEntity($entity, $req_d); 
@@ -1138,6 +1173,11 @@ class CloudsController extends AppController {
             $level      =  preg_replace('/_(\d+)/', '', $node);                 
             $entity = $this->{$level}->find()->where(['id' => $node_id])->first(); 
             if($entity){
+                $targetCloudId = ($level === 'Clouds') ? (int)$entity->id : (isset($entity->cloud_id) ? (int)$entity->cloud_id : null);
+                if ($targetCloudId !== null && !$this->Aa->canAccessCloud($user, $targetCloudId)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
                 $this->{$level}->delete($entity);
             }
         }

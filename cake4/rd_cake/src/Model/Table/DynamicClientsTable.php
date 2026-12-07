@@ -24,21 +24,24 @@ class DynamicClientsTable extends Table
                     'rule'    => ['validateUnique', ['scope' => 'cloud_id']],
                     'provider'  => 'table'
                 ]
-            ]);
-           /* ->add('nasidentifier', [ 
-                'nameUnique' => [
+            ])
+            ->allowEmptyString('nasidentifier')
+            ->add('nasidentifier', [
+                'nasIdentifierUnique' => [
                     'message' => 'The nas identifier you provided is already taken. Please provide another one.',
-                    'rule' => 'validateUnique', 
-                    'provider' => 'table'
-                ]
+                    'rule' => function ($value, array $context) {
+                        $trimmed = trim((string)$value);
+                        if ($trimmed === '') {
+                            return true;
+                        }
+                        $conditions = ['DynamicClients.nasidentifier' => $trimmed];
+                        if (!empty($context['data']['id'])) {
+                            $conditions['DynamicClients.id !='] = $context['data']['id'];
+                        }
+                        return !$this->exists($conditions);
+                    },
+                ],
             ]);
-          /*  ->add('calledstationid', [ 
-                'nameUnique' => [
-                    'message' => 'The called stationid you provided is already taken. Please provide another one.',
-                    'rule' => 'validateUnique', 
-                    'provider' => 'table'
-                ]
-            ]);*/
         return $validator;
     }  
 }

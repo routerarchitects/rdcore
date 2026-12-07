@@ -2,9 +2,6 @@ RADIUSdesk.authorize {
 
 	#hostapd Private PSK
 	RADIUSdesk_rewrite_mac_username
-	if((&request:WLAN-AKM-Suite)&&(&request:WLAN-AKM-Suite==1027074)){
-        pl_ppsk          
-    }
 
     #We created a less strict "filter_username" since the default one from FreeRADIUS are very strict in terms of the Realm
     #Which it assumes is part of the username
@@ -19,6 +16,12 @@ RADIUSdesk.authorize {
         #Check if there are limits to this client in terms of data usage
         RADIUSdesk_nas_data_counter	
 	}
+
+    if((&request:WLAN-AKM-Suite)&&(&request:WLAN-AKM-Suite==1027074)){
+        if((!&control:RADIUSdesk-Virtual-Server)||(&control:RADIUSdesk-Virtual-Server != 'radiusdesk-plain')||(&control:Rd-Dynamic-Client == 1)){
+            pl_ppsk
+        }
+    }
 	
 	#RADIUSdesk -> We will not do all the RADIUSdesk things on EAP outer tunnel 
     if (!EAP-Message) {

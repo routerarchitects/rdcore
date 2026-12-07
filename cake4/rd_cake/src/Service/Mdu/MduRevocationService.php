@@ -108,6 +108,31 @@ class MduRevocationService
                     ->where(['occupancy_id' => $input['occupancyId']])
                     ->epilog('FOR UPDATE')
                     ->first();
+
+                // Re-check operationId after acquiring fence lock in case a concurrent duplicate committed.
+                $existingAfterLock = $revTable->find()
+                    ->where(['operation_id' => $input['operationId']])
+                    ->contain(['MduRevocationTargets'])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if ($existingAfterLock) {
+                    if (!hash_equals((string)$existingAfterLock->request_intent_hash, $intentHash)) {
+                        $conn->rollback();
+
+                        return $this->errorResult(
+                            409,
+                            'OPERATION_INTENT_MISMATCH',
+                            'operationId was already used with a different revocation scope or target.'
+                        );
+                    }
+                    $conn->commit();
+
+                    return [
+                        'status' => $existingAfterLock->aggregate_status === 'COMPLETED' ? 200 : 202,
+                        'body' => $this->ppskService->formatRevocationStatusResponse($existingAfterLock, $lockedFence, false),
+                    ];
+                }
+
                 if ($lockedFence->authorization_state === 'AUTHORIZED'
                     && $input['accessGeneration'] < (int)$lockedFence->access_generation
                 ) {
@@ -149,6 +174,27 @@ class MduRevocationService
         } catch (Throwable $e) {
             if ($conn->inTransaction()) {
                 $conn->rollback();
+            }
+            if (str_contains($e->getMessage(), '23000') && str_contains($e->getMessage(), 'uk_mdu_rev_op_id')) {
+                $raced = $revTable->find()
+                    ->where(['operation_id' => $input['operationId']])
+                    ->contain(['MduRevocationTargets'])
+                    ->first();
+                if ($raced) {
+                    if (!hash_equals((string)$raced->request_intent_hash, $intentHash)) {
+                        return $this->errorResult(
+                            409,
+                            'OPERATION_INTENT_MISMATCH',
+                            'operationId was already used with a different revocation scope or target.'
+                        );
+                    }
+                    $fence = $fencesTable->find()->where(['occupancy_id' => $raced->occupancy_id])->first();
+
+                    return [
+                        'status' => $raced->aggregate_status === 'COMPLETED' ? 200 : 202,
+                        'body' => $this->ppskService->formatRevocationStatusResponse($raced, $fence, false),
+                    ];
+                }
             }
             throw $e;
         }

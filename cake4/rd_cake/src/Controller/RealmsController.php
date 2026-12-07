@@ -203,6 +203,17 @@ class RealmsController extends AppController{
     private function _addOrEdit($type= 'add') {
     
     	$req_d		= $this->request->getData();
+        $user = $this->Aa->user_for_token($this);
+        if (!$user) {
+            return;
+        }
+        if ($type === 'add') {
+            $cloudId = isset($req_d['cloud_id']) ? (int)$req_d['cloud_id'] : null;
+            if (!$this->Aa->canAccessCloud($user, $cloudId)) {
+                $this->Aa->fail_no_rights();
+                return;
+            }
+        }
         $check_items = [
 			'suffix_permanent_users',
 			'suffix_vouchers',
@@ -227,6 +238,10 @@ class RealmsController extends AppController{
        
         if($type == 'edit'){
             $entity = $this->{$this->main_model}->get($this->request->getData('id'));
+            if (!$this->Aa->canAccessCloud($user, $entity->cloud_id !== null ? (int)$entity->cloud_id : null)) {
+                $this->Aa->fail_no_rights();
+                return;
+            }
             $this->{$this->main_model}->patchEntity($entity, $req_d);
         }
               
@@ -271,6 +286,10 @@ class RealmsController extends AppController{
        		$id  = $req_q['realm_id'];
             $ent = $this->{$this->main_model}->find()->where([$this->main_model.'.id' => $id])->first();
             if($ent){      
+                if (!$this->Aa->canAccessCloud($user, $ent->cloud_id !== null ? (int)$ent->cloud_id : null)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
                 $data = $ent; 
             }
         }      
@@ -312,11 +331,23 @@ class RealmsController extends AppController{
 			
 	    if(isset($req_d['id'])){   //Single item delete       
             $entity     = $this->{$this->main_model}->get($req_d['id']);   
+            if (!$this->Aa->canAccessCloud($user, $entity->cloud_id !== null ? (int)$entity->cloud_id : null)) {
+                $this->Aa->fail_no_rights();
+                return;
+            }
             $this->{$this->main_model}->delete($entity);
 
         }else{
+            $entities = [];
             foreach($req_d as $d){
-                $entity     = $this->{$this->main_model}->get($d['id']);  
+                $entity = $this->{$this->main_model}->get($d['id']);
+                if (!$this->Aa->canAccessCloud($user, $entity->cloud_id !== null ? (int)$entity->cloud_id : null)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
+                $entities[] = $entity;
+            }
+            foreach($entities as $entity){
                 $this->{$this->main_model}->delete($entity);
             }
         }         
@@ -447,6 +478,11 @@ class RealmsController extends AppController{
         }
         
         $req_q    	= $this->request->getQuery();    
+        $dc = $this->DynamicClients->find()->where(['DynamicClients.id' => $req_q['dynamic_client_id'] ?? 0])->first();
+        if (!$dc || !$this->Aa->canAccessCloud($user, $dc->cloud_id !== null ? (int)$dc->cloud_id : null)) {
+            $this->Aa->fail_no_rights();
+            return;
+        }
         $a_to_all 	= true;        
         $e_list 	= $this->DynamicClientRealms->find()->where(['DynamicClientRealms.dynamic_client_id' => $req_q['dynamic_client_id']])->all();    
         $realms 	= [];
@@ -480,6 +516,11 @@ class RealmsController extends AppController{
         }
     
     	$req_d	  = $this->request->getData();
+        $dc = $this->DynamicClients->find()->where(['DynamicClients.id' => $req_d['id'] ?? 0])->first();
+        if (!$dc || !$this->Aa->canAccessCloud($user, $dc->cloud_id !== null ? (int)$dc->cloud_id : null)) {
+            $this->Aa->fail_no_rights();
+            return;
+        }
     	
     	if(isset($req_d['available_to_all'])){
     		if($req_d['available_to_all'] !== 'null'){
@@ -528,6 +569,11 @@ class RealmsController extends AppController{
 
         if((isset($req_q['dynamic_client_id']))&&($req_q['dynamic_client_id'] !== '')){
             $dynamic_client_id     = $req_q['dynamic_client_id'];
+            $dc = $this->DynamicClients->find()->where(['DynamicClients.id' => $dynamic_client_id])->first();
+            if (!$dc || !$this->Aa->canAccessCloud($user, $dc->cloud_id !== null ? (int)$dc->cloud_id : null)) {
+                $this->Aa->fail_no_rights();
+                return;
+            }
 	        if(isset($req_d['id'])){   //Single item select
                 $realm_id   = $req_d['id'];
                 if($req_d['selected']){

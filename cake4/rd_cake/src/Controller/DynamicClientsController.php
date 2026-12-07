@@ -325,6 +325,9 @@ class DynamicClientsController extends AppController{
         $unknown_flag = false;
         //Check if it was an attach!
         if(array_key_exists('unknown_dynamic_client_id',$cdata)){
+            if (!$this->Aa->admin_check($this)) {
+                return;
+            }
             //Now we need to do a lookup
             $u = $this->UnknownDynamicClients->findById($cdata['unknown_dynamic_client_id'])->first();
             if($u){
@@ -335,6 +338,12 @@ class DynamicClientsController extends AppController{
                 $cdata['nasidentifier']   = $nas_id;
                 $cdata['calledstationid'] = $called;
             }
+        }
+
+        $targetCloudId = isset($cdata['cloud_id']) ? (int)$cdata['cloud_id'] : null;
+        if (!$this->Aa->canAccessCloud($user, $targetCloudId)) {
+            $this->Aa->fail_no_rights();
+            return;
         }
 
         $modelEntity = $this->{$this->main_model}->newEntity($cdata);
@@ -386,10 +395,22 @@ class DynamicClientsController extends AppController{
         $cdata = $this->request->getData();
         if(isset($cdata['id'])){ 
             $deleteEntity = $this->{$this->main_model}->get($cdata['id']);
+            if (!$this->Aa->canAccessCloud($user, $deleteEntity->cloud_id !== null ? (int)$deleteEntity->cloud_id : null)) {
+                $this->Aa->fail_no_rights();
+                return;
+            }
             $this->{$this->main_model}->delete($deleteEntity);
         }else{                          //Assume multiple item delete
+            $entities = [];
             foreach($this->request->getData() as $d){
                 $deleteEntity = $this->{$this->main_model}->get($d['id']);
+                if (!$this->Aa->canAccessCloud($user, $deleteEntity->cloud_id !== null ? (int)$deleteEntity->cloud_id : null)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
+                $entities[] = $deleteEntity;
+            }
+            foreach($entities as $deleteEntity){
                 $this->{$this->main_model}->delete($deleteEntity);
             }
         }
@@ -425,6 +446,10 @@ class DynamicClientsController extends AppController{
             }
 
             $modelEntity = $this->{$this->main_model}->get($cdata['id']);
+            if (!$this->Aa->canAccessCloud($user, $modelEntity->cloud_id !== null ? (int)$modelEntity->cloud_id : null)) {
+                $this->Aa->fail_no_rights();
+                return;
+            }
             // Update Entity with Request Data
             $modelEntity = $this->{$this->main_model}->patchEntity($modelEntity, $cdata);
            
@@ -473,6 +498,10 @@ class DynamicClientsController extends AppController{
                 ->contain(['DynamicClientSettings'])
                 ->first();
             if($q_r){
+                if (!$this->Aa->canAccessCloud($user, $q_r->cloud_id !== null ? (int)$q_r->cloud_id : null)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
                 $data = $q_r;
                 foreach($q_r->dynamic_client_settings as $s){
             		$data[$s->name] = $s->value;

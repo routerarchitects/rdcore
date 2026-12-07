@@ -42,6 +42,25 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
                 return $this->resolveHostapdApEndpoint($operatorName, $nasIdentifier, $nasIp);
             }
 
+            // Multiple APs behind one Property NAT IP share nasname; prefer OWPROV targeted disconnect
+            // keyed by logical NAS-Identifier unless explicit per-AP coa_secret/ppsk_coa_secret is set.
+            $owprovUrl = trim((string)Configure::read('Mdu.revocation.owprovBaseUrl', ''));
+            $hasExplicitCoaSecret = false;
+            foreach ((array)($dc->dynamic_client_settings ?? []) as $setting) {
+                if (in_array((string)$setting->name, ['coa_secret', 'ppsk_coa_secret'], true) && trim((string)$setting->value) !== '') {
+                    $hasExplicitCoaSecret = true;
+                    break;
+                }
+            }
+            if (!$hasExplicitCoaSecret && $owprovUrl !== '' && $nasIdentifier !== '' && $dc->type === 'private_psk') {
+                return [
+                    'reachable' => true,
+                    'deliveryMethod' => 'OWPROV_DISCONNECT',
+                    'endpoint' => rtrim($owprovUrl, '/'),
+                    'details' => ['nasidentifier' => $nasIdentifier, 'nasipaddress' => $nasIp],
+                ];
+            }
+
             $coa = $this->extractCoaEndpointFromDynamicClient($dc, $nasIp);
             if ($coa !== null) {
                 return $coa;

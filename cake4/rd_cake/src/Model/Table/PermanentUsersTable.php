@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Model\Table;
 
 use Cake\ORM\Table;
+use Cake\ORM\TableRegistry;
 use Cake\Validation\Validator;
 use Cake\Event\EventInterface;
 use Cake\I18n\FrozenTime;
@@ -112,6 +113,34 @@ class PermanentUsersTable extends Table{
             } elseif ($entity->admin_state === 'expired') {
                 $entity->admin_state = 'active';
             }
+        }
+
+        if (!$entity->isNew() && $entity->isDirty('active') && (int)$entity->active === 1) {
+            $creds = TableRegistry::getTableLocator()->get('MduCredentials');
+            $cred = $creds->find()->where(['permanent_user_id' => $entity->id])->first();
+            if ($cred) {
+                $fences = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+                $fence = $fences->find()->where(['occupancy_id' => $cred->occupancy_id])->first();
+                if ($cred->status === 'REVOKED' || ($fence && $fence->authorization_state === 'REVOKED')) {
+                    $entity->setError('active', 'Cannot reactivate a revoked MDU credential.');
+                    $event->setResult(false);
+                    $event->stopPropagation();
+                }
+            }
+        }
+    }
+
+    public function beforeDelete(
+        EventInterface $event,
+        EntityInterface $entity,
+        \ArrayObject $options
+    ): void {
+        $creds = TableRegistry::getTableLocator()->get('MduCredentials');
+        $exists = $creds->find()->where(['permanent_user_id' => $entity->id])->count();
+        if ($exists > 0) {
+            $entity->setError('id', 'Cannot delete a PermanentUser linked to an MDU credential.');
+            $event->setResult(false);
+            $event->stopPropagation();
         }
     }
 }

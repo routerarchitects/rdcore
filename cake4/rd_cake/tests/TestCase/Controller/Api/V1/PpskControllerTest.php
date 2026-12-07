@@ -140,9 +140,96 @@ class PpskControllerTest extends TestCase
         $this->assertResponseCode(403);
     }
 
+    public function testMandatorySuppliedUsernameAndPpskValidationAndCollisions(): void
+    {
+        $base = $this->validEnsurePayload('op-val-1', 'occ-val-1');
+
+        // Missing username rejected
+        $noUser = $base;
+        unset($noUser['username']);
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($noUser));
+        $this->assertResponseCode(400);
+        $this->assertSame('MISSING_USERNAME', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Missing ppsk rejected
+        $noPpsk = $base;
+        unset($noPpsk['ppsk']);
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($noPpsk));
+        $this->assertResponseCode(400);
+        $this->assertSame('MISSING_PPSK', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Username with whitespace or > 64 chars rejected
+        $badUser = $base;
+        $badUser['username'] = 'alice smith';
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($badUser));
+        $this->assertResponseCode(400);
+        $this->assertSame('INVALID_USERNAME', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        $longUser = $base;
+        $longUser['username'] = str_repeat('a', 65);
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($longUser));
+        $this->assertResponseCode(400);
+        $this->assertSame('INVALID_USERNAME', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Short ppsk (< 8) rejected
+        $shortPpsk = $base;
+        $shortPpsk['ppsk'] = 'short';
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($shortPpsk));
+        $this->assertResponseCode(400);
+        $this->assertSame('INVALID_PPSK', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Create occ-val-1 with supplied username and ppsk
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($base));
+        $this->assertResponseCode(201);
+
+        // Collision: different occupancy reusing same username -> 409 USERNAME_CONFLICT
+        $sameUsername = $this->validEnsurePayload('op-val-2', 'occ-val-2', 1, $base['username'], 'AnotherUniquePpsk99');
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($sameUsername));
+        $this->assertResponseCode(409);
+        $this->assertSame('USERNAME_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Collision: different occupancy reusing same ppsk in realm -> 409 PPSK_CONFLICT
+        $samePpsk = $this->validEnsurePayload('op-val-3', 'occ-val-2', 1, 'bob@apt102.mdu', $base['ppsk']);
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($samePpsk));
+        $this->assertResponseCode(409);
+        $this->assertSame('PPSK_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Collision with pre-existing non-MDU permanent_users row -> 409 USERNAME_CONFLICT
+        $puTable = TableRegistry::getTableLocator()->get('PermanentUsers');
+        $puTable->saveOrFail($puTable->newEntity([
+            'username' => 'legacy-pu@mdu-prop-1',
+            'password' => 'LegacyPass123',
+            'token' => '',
+            'name' => 'Legacy',
+            'surname' => 'User',
+            'address' => '',
+            'phone' => '',
+            'email' => '',
+            'realm_id' => $this->realmId,
+            'realm' => 'mdu-prop-1',
+            'profile_id' => $this->profileId,
+            'profile' => 'MDU-LAN-Profile',
+            'active' => 1,
+            'admin_state' => 'active',
+        ]));
+        $collideLegacy = $this->validEnsurePayload('op-val-4', 'occ-val-3', 1, 'legacy-pu@mdu-prop-1', 'UniqueLegacyPpsk99');
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($collideLegacy));
+        $this->assertResponseCode(409);
+        $this->assertSame('USERNAME_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+    }
+
     public function testEnsureActiveIdempotencyConflictAndStatusIsolation(): void
     {
-        $payload = $this->validEnsurePayload('op-init-1', 'occ-101');
+        $payload = $this->validEnsurePayload('op-init-1', 'occ-101', 1, 'alice@apt101.mdu', 'OwprovSuppliedPpsk101');
 
         // 1. Unconfirmed gateway policy must fail-closed with 0 credentials created.
         $badGw = $payload;
@@ -153,7 +240,7 @@ class PpskControllerTest extends TestCase
         $this->assertResponseCode(422);
         $this->assertSame(0, TableRegistry::getTableLocator()->get('MduCredentials')->find()->count());
 
-        // 2. Valid ensure-active creates 1 PermanentUser, 1 MduCredential, 1 RealmPmk, 1 Fence.
+        // 2. Valid ensure-active stores supplied username & ppsk atomically without echoing plaintext PPSK.
         $this->setAuthHeaders($this->fullToken);
         $this->post('/api/v1/ppsk/ensure-active', json_encode($payload));
         $this->assertResponseCode(201);
@@ -161,9 +248,16 @@ class PpskControllerTest extends TestCase
         $this->assertTrue($created['success']);
         $this->assertSame('SUCCEEDED', $created['logicalResult']);
         $this->assertNotEmpty($created['credentialRef']);
-        $this->assertNotEmpty($created['ppsk']);
+        $this->assertSame('alice@apt101.mdu', $created['username']);
+        $this->assertArrayNotHasKey('ppsk', $created);
         $this->assertSame('AUTHORIZED', $created['currentStatus']['authorizationState']);
         $this->assertSame(1, TableRegistry::getTableLocator()->get('RealmPmks')->find()->count());
+
+        // Verify plaintext PPSK is NOT persisted in mdu_ppsk_operations.
+        $opRow = TableRegistry::getTableLocator()->get('MduPpskOperations')->find()
+            ->where(['operation_id' => 'op-init-1'])
+            ->first();
+        $this->assertStringNotContainsString($payload['ppsk'], (string)$opRow->evidence_json);
 
         // 3. Matching replay returns original outcome WITHOUT plaintext PPSK and WITHOUT new credential.
         $this->setAuthHeaders($this->fullToken);
@@ -175,14 +269,20 @@ class PpskControllerTest extends TestCase
         $this->assertArrayNotHasKey('ppsk', $replay);
         $this->assertSame(1, TableRegistry::getTableLocator()->get('MduCredentials')->find()->count());
 
-        // 4. Conflicting reuse of same operationId rejected with 409.
-        $conflict = $payload;
-        $conflict['billingResourceVersion'] = 99;
+        // 4. Conflicting reuse of same operationId with changed username OR changed ppsk rejected with 409.
+        $conflictUser = $payload;
+        $conflictUser['username'] = 'eve@apt101.mdu';
         $this->setAuthHeaders($this->fullToken);
-        $this->post('/api/v1/ppsk/ensure-active', json_encode($conflict));
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($conflictUser));
         $this->assertResponseCode(409);
 
-        // 5. Distinct compatible initial request for same occupancy returns existing credential (no rotation).
+        $conflictPpsk = $payload;
+        $conflictPpsk['ppsk'] = 'DifferentSecret999';
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($conflictPpsk));
+        $this->assertResponseCode(409);
+
+        // 5. Distinct compatible initial request (same username + ppsk + binding) returns existing credential.
         $distinct = $payload;
         $distinct['operationId'] = 'op-init-1-retry-fresh-id';
         $this->setAuthHeaders($this->fullToken);
@@ -192,6 +292,14 @@ class PpskControllerTest extends TestCase
         $this->assertSame($created['credentialRef'], $distinctBody['credentialRef']);
         $this->assertTrue($distinctBody['existingCredential']);
 
+        // Distinct request for same occupancy with DIFFERENT ppsk or username is rejected as conflict.
+        $distinctMismatch = $payload;
+        $distinctMismatch['operationId'] = 'op-init-1-different-key';
+        $distinctMismatch['ppsk'] = 'AnotherPpskKey101';
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($distinctMismatch));
+        $this->assertResponseCode(409);
+
         // 6. Read-only status lookup never exposes secret.
         $this->setAuthHeaders($this->readOnlyToken);
         $this->get('/api/v1/ppsk/operations/op-init-1');
@@ -199,7 +307,7 @@ class PpskControllerTest extends TestCase
         $statusBody = json_decode((string)$this->_response->getBody(), true);
         $this->assertSame('SUCCEEDED', $statusBody['logicalResult']);
         $this->assertArrayNotHasKey('ppsk', $statusBody);
-        $this->assertStringNotContainsString($created['ppsk'], (string)$this->_response->getBody());
+        $this->assertStringNotContainsString($payload['ppsk'], (string)$this->_response->getBody());
 
         // 7. Secret retrieval works while active & authorized with secret:read scope, denied to read-only.
         $this->setAuthHeaders($this->readOnlyToken);
@@ -210,7 +318,7 @@ class PpskControllerTest extends TestCase
         $this->get('/api/v1/ppsk/credentials/' . $created['credentialRef'] . '/secret');
         $this->assertResponseCode(200);
         $secretBody = json_decode((string)$this->_response->getBody(), true);
-        $this->assertSame($created['ppsk'], $secretBody['ppsk']);
+        $this->assertSame($payload['ppsk'], $secretBody['ppsk']);
     }
 
     public function testExpiredDeadlineAndSupersededResourceVersionRejected(): void
@@ -244,7 +352,7 @@ class PpskControllerTest extends TestCase
         $this->assertSame('SUPERSEDED_AUTHORIZATION', $supBody['errorCode']);
     }
 
-    public function testTerminalRevocationBeforeAndAfterCreationAndHistoricalReplay(): void
+    public function testTerminalRevocationBeforeAndAfterCreationAndLegacyGuard(): void
     {
         // Case A: Revoke before any credential exists (fence persists even with no credential).
         $this->setAuthHeaders($this->fullToken);
@@ -269,7 +377,7 @@ class PpskControllerTest extends TestCase
         $this->assertSame('OCCUPANCY_REVOKED', $lateBody['errorCode']);
 
         // Case B: Create, then revoke -> historical replay still returns SUCCEEDED + currentStatus REVOKED, secret blocked.
-        $createPayload = $this->validEnsurePayload('op-occ2-create', 'occ-rev-after', 1);
+        $createPayload = $this->validEnsurePayload('op-occ2-create', 'occ-rev-after', 1, 'charlie@apt102.mdu', 'CharliePpskSecret22');
         $this->setAuthHeaders($this->fullToken);
         $this->post('/api/v1/ppsk/ensure-active', json_encode($createPayload));
         $this->assertResponseCode(201);
@@ -283,6 +391,13 @@ class PpskControllerTest extends TestCase
             'scope' => 'TERMINAL_OCCUPANCY',
         ]));
         $this->assertResponseCode(202);
+
+        // Legacy PermanentUsersTable cannot reactivate or delete the revoked MDU user.
+        $puTable = TableRegistry::getTableLocator()->get('PermanentUsers');
+        $pu = $puTable->find()->where(['username' => 'charlie@apt102.mdu'])->first();
+        $pu->active = 1;
+        $this->assertFalse($puTable->save($pu));
+        $this->assertFalse($puTable->delete($pu));
 
         // Replay of original create still returns SUCCEEDED evidence + current REVOKED status, without reactivating!
         $this->setAuthHeaders($this->fullToken);
@@ -299,29 +414,51 @@ class PpskControllerTest extends TestCase
         $this->get('/api/v1/ppsk/credentials/' . $created['credentialRef'] . '/secret');
         $this->assertResponseCode(409);
 
-        // New occupancy reusing same apartment VLAN succeeds cleanly!
-        $newOcc = $this->validEnsurePayload('op-new-occ', 'occ-replacement-resident', 1);
+        // New occupancy reusing same apartment VLAN succeeds cleanly with its own unique username and PPSK!
+        $newOcc = $this->validEnsurePayload('op-new-occ', 'occ-replacement-resident', 1, 'dana@apt102.mdu', 'DanaReplacementPpsk33');
         $this->setAuthHeaders($this->fullToken);
         $this->post('/api/v1/ppsk/ensure-active', json_encode($newOcc));
         $this->assertResponseCode(201);
     }
 
-    public function testAuthorizedReplaceAndHttpManualRetry(): void
+    public function testAuthorizedReplaceRequiresDistinctUsernameUsesSuppliedPpskAndAtomicSessionCleanup(): void
     {
-        $init = $this->validEnsurePayload('op-rep-init', 'occ-replace-1', 1);
+        $init = $this->validEnsurePayload('op-rep-init', 'occ-replace-1', 1, 'rep_user_g1@mdu', 'ReplaceInitialPpsk11');
         $this->setAuthHeaders($this->fullToken);
         $this->post('/api/v1/ppsk/ensure-active', json_encode($init));
         $this->assertResponseCode(201);
         $first = json_decode((string)$this->_response->getBody(), true);
 
-        // Authorized replacement issues new key and disables old credential.
-        $replacePayload = $this->validEnsurePayload('op-rep-2', 'occ-replace-1', 2);
+        // Seed an open accounting session for the initial credential so REPLACE atomically schedules cleanup.
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+        $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'sess-rep-1',
+            'acctuniqueid' => 'uniq-rep-1',
+            'username' => 'rep_user_g1@mdu',
+            'nasipaddress' => '10.20.0.50',
+            'nasidentifier' => 'ap-rep-1',
+            'callingstationid' => 'AA-BB-CC-DD-EE-50',
+            'acctinputoctets' => 0,
+            'acctoutputoctets' => 0,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(3),
+        ]));
+
+        // Reusing the same username during REPLACE must be rejected so old and new sessions stay distinguishable.
+        $reuseUsername = $this->validEnsurePayload('op-rep-reuse', 'occ-replace-1', 2, 'rep_user_g1@mdu', 'ReplaceNewPpsk2222');
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/replace', json_encode($reuseUsername));
+        $this->assertResponseCode(409);
+        $this->assertSame('USERNAME_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Authorized replacement with distinct username & OWPROV-supplied PPSK succeeds and persists atomic cleanup op.
+        $replacePayload = $this->validEnsurePayload('op-rep-2', 'occ-replace-1', 2, 'rep_user_g2@mdu', 'ReplaceNewPpsk2222');
         $this->setAuthHeaders($this->fullToken);
         $this->post('/api/v1/ppsk/replace', json_encode($replacePayload));
         $this->assertResponseCode(201);
         $second = json_decode((string)$this->_response->getBody(), true);
         $this->assertNotSame($first['credentialRef'], $second['credentialRef']);
-        $this->assertNotSame($first['ppsk'], $second['ppsk']);
+        $this->assertSame('rep_user_g2@mdu', $second['username']);
+        $this->assertSame('replace-cleanup:op-rep-2', $second['priorCredentialCleanupOperationId']);
 
         $creds = TableRegistry::getTableLocator()->get('MduCredentials');
         $oldCred = $creds->find()->where(['credential_ref' => $first['credentialRef']])->first();
@@ -329,7 +466,7 @@ class PpskControllerTest extends TestCase
         $this->assertSame('REVOKED', $oldCred->status);
         $this->assertSame('ACTIVE', $newCred->status);
 
-        // Secret retrieval denied for replaced credential, allowed for replacement credential.
+        // Secret retrieval denied for replaced credential, returns supplied replacement PPSK for new credential.
         $this->setAuthHeaders($this->fullToken);
         $this->get('/api/v1/ppsk/credentials/' . $first['credentialRef'] . '/secret');
         $this->assertResponseCode(409);
@@ -337,6 +474,7 @@ class PpskControllerTest extends TestCase
         $this->setAuthHeaders($this->fullToken);
         $this->get('/api/v1/ppsk/credentials/' . $second['credentialRef'] . '/secret');
         $this->assertResponseCode(200);
+        $this->assertSame('ReplaceNewPpsk2222', json_decode((string)$this->_response->getBody(), true)['ppsk']);
 
         // Create a FAILED revocation and exercise POST /api/v1/ppsk/revocations/{operationId}/retry.
         $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
@@ -363,12 +501,19 @@ class PpskControllerTest extends TestCase
         $this->assertSame('REVOKING_SESSIONS', $retryResp['execution']['phase']);
     }
 
-    private function validEnsurePayload(string $operationId, string $occupancyId, int $generation = 1): array
-    {
+    private function validEnsurePayload(
+        string $operationId,
+        string $occupancyId,
+        int $generation = 1,
+        ?string $username = null,
+        ?string $ppsk = null
+    ): array {
         return [
             'operationId' => $operationId,
             'occupancyId' => $occupancyId,
             'accessGeneration' => $generation,
+            'username' => $username ?? ('user_' . $occupancyId . '_g' . $generation . '@mdu-prop-1'),
+            'ppsk' => $ppsk ?? ('OwprovPpsk_' . $occupancyId . '_g' . $generation),
             'realmId' => $this->realmId,
             'realmVlanId' => $this->realmVlanId,
             'vlan' => $this->vlan,

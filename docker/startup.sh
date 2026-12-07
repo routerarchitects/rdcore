@@ -351,6 +351,14 @@ verify_migration() {
               WHERE table_schema='$(sql_escape "$DB_NAME")'
                 AND table_name IN ('mdu_service_clients','mdu_occupancy_fences','mdu_credentials','mdu_ppsk_operations','mdu_revocation_operations','mdu_revocation_targets')") == 6 ]]
             ;;
+        mdu_radius_provisioning)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND ((table_name='clouds' AND column_name='external_entity_id')
+                  OR (table_name='realms' AND column_name='external_reference')
+                  OR (table_name='nas' AND column_name='active')
+                  OR (table_name='dynamic_clients' AND column_name='nasidentifier_unique'))") == 4 ]]
+            ;;
         *) echo "Unknown migration verifier: $1" >&2; return 1 ;;
     esac
 }

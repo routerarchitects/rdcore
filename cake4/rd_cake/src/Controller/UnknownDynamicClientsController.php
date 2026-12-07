@@ -33,10 +33,10 @@ class UnknownDynamicClientsController extends AppController {
 
     public function index(){
         //__ Authentication + Authorization __
-        $user = $this->_ap_right_check();
-        if (!$user) {
+        if (!$this->Aa->admin_check($this)) {
             return;
         }
+        $user = $this->Aa->user_for_token($this);
 		
 		$geo_data   = Configure::read('paths.geo_data');
         $reader     = new Reader($geo_data);   
@@ -119,8 +119,7 @@ class UnknownDynamicClientsController extends AppController {
 		}
 
         //__ Authentication + Authorization __
-        $user = $this->_ap_right_check();
-        if(!$user){
+        if (!$this->Aa->admin_check($this)) {
             return;
         }
         

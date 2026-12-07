@@ -13,6 +13,7 @@ if ($#ARGV < 0) {
 |  Syntax - radmin_wrapper.pl stop freeradius               |
 |  Syntax - radmin_wrapper.pl start freeradius              |
 |  Syntax - radmin_wrapper.pl reload freeradius              |
+|  Syntax - radmin_wrapper.pl del_client <ipaddr>          |
 |                                                           |
 =============================================================
 };
@@ -40,13 +41,24 @@ if($arg1 eq 'start'){
 }
 
 #___ Stop ____
-if($arg1 eq 'stop')
+if($arg1 eq 'stop'){
     system("service freeradius stop");
 }
 
 #___ Reload ____
 if($arg1 eq 'reload'){
     system("service freeradius force-reload");   
+}
+
+#___ Evict dynamic client cache entry by source IP ____
+if($arg1 eq 'del_client'){
+    if($arg2 =~ /^[0-9A-Fa-f:.]+$/){
+        my $return_val = `radmin -e "del client ipaddr $arg2" 2>&1`;
+        print($return_val);
+    }else{
+        print STDERR "Invalid IP address\n";
+        exit 1;
+    }
 }
 
 

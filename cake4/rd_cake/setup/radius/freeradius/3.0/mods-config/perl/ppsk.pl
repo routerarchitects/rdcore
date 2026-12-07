@@ -156,6 +156,7 @@ sub _prepare_statements {
         LEFT JOIN realms ON realms.id=dynamic_client_realms.realm_id 
         WHERE dynamic_clients.nasidentifier=? 
         AND dynamic_clients.type='private_psk'
+        AND dynamic_clients.active=1
      });
      
     $stmt_ssid_id  = $dbh->prepare(q{
@@ -224,6 +225,7 @@ sub _prepare_statements {
         INNER JOIN dynamic_clients dc ON dc.id = dcs.dynamic_client_id
         WHERE dc.nasidentifier = ?
           AND dc.type = 'private_psk'
+          AND dc.active = 1
           AND dcs.name IN ('ppsk_default_key','ppsk_default_vlan')
     });
 
@@ -400,10 +402,10 @@ sub ppsk {
     my $ssid   = 0;
     my $ap_mac = 0;
     if(defined $RAD_REQUEST{'Called-Station-Id'} && length $RAD_REQUEST{'Called-Station-Id'} > 0) {
-        if ($RAD_REQUEST{'Called-Station-Id'} =~ /(.+):(.+)/) {
+        if ($RAD_REQUEST{'Called-Station-Id'} =~ /^([0-9A-Fa-f:-]{12,17}):(.+)$/) {
             $ap_mac = $1;  # MAC
             $ssid   = $2;  # SSID
-        }          
+        }
     }else{
         $RAD_REPLY{'Reply-Message'} = "Missing SSID in Called-Station-Id";
         $return = RLM_MODULE_REJECT;
@@ -421,29 +423,36 @@ sub ppsk {
 
     if(defined $RAD_REQUEST{'NAS-Identifier'} && length $RAD_REQUEST{'NAS-Identifier'} > 0) {
     
-        my $realm_id = 0;
-        _ensure_dbh() or return RLM_MODULE_FAIL;
+        my @realm_ids;
+        if(!_ensure_dbh()){
+            $return = RLM_MODULE_FAIL;
+            return;
+        }
         $stmt_realm_id->execute($RAD_REQUEST{'NAS-Identifier'});     
         while(my $row = $stmt_realm_id->fetchrow_hashref()){        
-            $realm_id = $row->{'id'};
+            push @realm_ids, $row->{'id'} if defined $row->{'id'};
         }
         $stmt_realm_id->finish();
         
-        if(($ssid)&&($realm_id)){
-            &radiusd::radlog("2", "Found Realm ID $realm_id and ssid $ssid. We can try to get the realm_ssid ID");
-            
-            #Get the realm_ssid id
-            my $ssid_id = 0;
-            _ensure_dbh() or return RLM_MODULE_FAIL;
-            $stmt_ssid_id->execute($ssid,$realm_id);        
-            while(my $row = $stmt_ssid_id->fetchrow_hashref()){        
-                $ssid_id = $row->{'id'};
+        if(($ssid) && (@realm_ids)){
+            my ($realm_id, $ssid_id) = (0, 0);
+            for my $cand_realm_id (@realm_ids){
+                $stmt_ssid_id->execute($ssid, $cand_realm_id);
+                while(my $row = $stmt_ssid_id->fetchrow_hashref()){
+                    $realm_id = $cand_realm_id;
+                    $ssid_id = $row->{'id'};
+                    last;
+                }
+                $stmt_ssid_id->finish();
+                last if $ssid_id;
             }
-            $stmt_ssid_id->finish();
             
             if($ssid_id){
                 &radiusd::radlog("2", "Found Realm ID $realm_id and ssid_id $ssid_id. We can try to get the LIST OF PPSKs");
-                _ensure_dbh() or return RLM_MODULE_FAIL;
+                if(!_ensure_dbh()){
+                    $return = RLM_MODULE_FAIL;
+                    return;
+                }
                 $stmt_pmk_list->execute($ssid_id,$realm_id);
 
                 my $match_found = 0;
@@ -659,7 +668,10 @@ sub formulate_reply{
     
     #Get the cleartext password   
     my $password = '';
-    _ensure_dbh() or return RLM_MODULE_FAIL;
+    if(!_ensure_dbh()){
+        $return = RLM_MODULE_FAIL;
+        return;
+    }
     $stmt_password->execute($row->{'username'});     
     while(my $row = $stmt_password->fetchrow_hashref()){        
         $password = $row->{'value'};

@@ -279,9 +279,16 @@ class NasController extends AppController{
         }
             
         if($cdata['for_system'] == 1){
+            if (!$this->Aa->admin_check($this)) {
+                return;
+            }
 	    	$cdata['cloud_id'] = -1;
 	    }else{
 	    	$cdata['cloud_id'] = $this->request->getData('cloud_id');
+            if (!$this->Aa->canAccessCloud($user, $cdata['cloud_id'] !== null ? (int)$cdata['cloud_id'] : null)) {
+                $this->Aa->fail_no_rights();
+                return;
+            }
 	    }
           
         $modelEntity = $this->{$this->main_model}->newEntity($cdata);
@@ -326,6 +333,15 @@ class NasController extends AppController{
                 ->contain(['NaSettings'])
                 ->first();
             if($q_r){
+                if ($q_r->cloud_id == -1) {
+                    if (!$this->Aa->admin_check($this, false)) {
+                        $this->Aa->fail_no_rights();
+                        return;
+                    }
+                } elseif (!$this->Aa->canAccessCloud($user, $q_r->cloud_id !== null ? (int)$q_r->cloud_id : null)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
                 $data = $q_r;
                 if($q_r->cloud_id == -1){
                 	$data['for_system'] = true;
@@ -354,18 +370,17 @@ class NasController extends AppController{
         $cdata = $this->request->getData();
               
         //If cloud_id = -1 and the user is not root ...reject the action
-        if($user['group_name'] == Configure::read('group.ap')){
-        	$e_check = $this->{$this->main_model}->find()->where(['Nas.id' => $this->request->getData('id')])->first();
-        	if($e_check){       
-		    	if($e_check->cloud_id == -1){
-		    		$this->set([
-						'message' 	=> 'Not enough rights for action',
-						'success'	=> false
-					]);
-					$this->viewBuilder()->setOption('serialize', true);
-					return;
-		    	}
-		  	}
+        $e_check = $this->{$this->main_model}->find()->where(['Nas.id' => $this->request->getData('id')])->first();
+        if($e_check){
+            if($e_check->cloud_id == -1){
+                if(!$this->Aa->admin_check($this, false)){
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
+            }elseif(!$this->Aa->canAccessCloud($user, $e_check->cloud_id !== null ? (int)$e_check->cloud_id : null)){
+                $this->Aa->fail_no_rights();
+                return;
+            }
         }      
 
         if ($this->request->is('post')) {
@@ -385,12 +400,20 @@ class NasController extends AppController{
             }
             
             if($cdata['for_system'] == 1){
+                if (!$this->Aa->admin_check($this)) {
+                    return;
+                }
 		    	$cdata['cloud_id'] = -1;
 		    }else{
 		    	$cdata['cloud_id'] = $this->request->getData('cloud_id');
+                if (!$this->Aa->canAccessCloud($user, $cdata['cloud_id'] !== null ? (int)$cdata['cloud_id'] : null)) {
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
 		    }
 
             $modelEntity = $this->{$this->main_model}->get($cdata['id']);
+            $oldIp = (string)$modelEntity->nasname;
             // Update Entity with Request Data
             $modelEntity = $this->{$this->main_model}->patchEntity($modelEntity, $cdata);
                         
@@ -416,6 +439,11 @@ class NasController extends AppController{
             }
 
             if ($this->{$this->main_model}->save($modelEntity)) {
+                $sync = new \App\Service\Mdu\RadminClientSync();
+                $sync->evictClient($oldIp);
+                if ((string)$modelEntity->nasname !== $oldIp) {
+                    $sync->evictClient((string)$modelEntity->nasname);
+                }
             
             	$cdata['id'] = $modelEntity->id;
 				if($cdata['monitor'] == 'off'){   //Clear the last contact when off
@@ -454,10 +482,17 @@ class NasController extends AppController{
 				]);
 				$this->viewBuilder()->setOption('serialize', true);
 				return;
-	    	}          
+	    	}
+            if($entity->cloud_id != -1 && !$this->Aa->canAccessCloud($user, $entity->cloud_id !== null ? (int)$entity->cloud_id : null)){
+                $this->Aa->fail_no_rights();
+                return;
+            }
+            $ipToEvict = (string)$entity->nasname;
             $this->{$this->main_model}->delete($entity);
+            (new \App\Service\Mdu\RadminClientSync())->evictClient($ipToEvict);
 
         }else{ 
+            $entities = [];
             foreach($req_d as $d){
                 $entity     = $this->{$this->main_model}->get($d['id']);
                 if(($entity->cloud_id == -1)&&($ap_flag == true)){
@@ -467,8 +502,18 @@ class NasController extends AppController{
 						]);
 					$this->viewBuilder()->setOption('serialize', true);	
 					return;
-				}      
+				}
+                if($entity->cloud_id != -1 && !$this->Aa->canAccessCloud($user, $entity->cloud_id !== null ? (int)$entity->cloud_id : null)){
+                    $this->Aa->fail_no_rights();
+                    return;
+                }
+                $entities[] = $entity;
+            }
+            $sync = new \App\Service\Mdu\RadminClientSync();
+            foreach($entities as $entity){
+                $ipToEvict = (string)$entity->nasname;
                 $this->{$this->main_model}->delete($entity);
+                $sync->evictClient($ipToEvict);
             }
        	}
        	

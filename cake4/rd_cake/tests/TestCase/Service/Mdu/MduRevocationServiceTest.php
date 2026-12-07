@@ -245,9 +245,10 @@ class MduRevocationServiceTest extends TestCase
             ->where(['occupancy_id' => 'occ-corr-1'])->first();
         $this->assertSame('AUTHORIZED', $fence->authorization_state);
 
-        $allowed = $ppskSvc->ensureActive($this->ensurePayload('op-corr-3', 'occ-corr-1', 2));
+        $allowed = $ppskSvc->ensureActive($this->ensurePayload('op-corr-3', 'occ-corr-1', 2, 'user-occ-corr-1-g2', 'SuppliedPpskCorrG2'));
         $this->assertSame(201, $allowed['status']);
         $this->assertNotSame($credRef, $allowed['body']['credentialRef']);
+        $this->assertSame('user-occ-corr-1-g2', $allowed['body']['username']);
     }
 
     public function testReconnectInvalidatesStaleCoverageWithoutReopeningFence(): void
@@ -304,12 +305,14 @@ class MduRevocationServiceTest extends TestCase
         $this->assertSame('REVOKED', $fence->authorization_state);
     }
 
-    private function ensurePayload(string $opId, string $occId, int $gen = 1): array
+    private function ensurePayload(string $opId, string $occId, int $gen = 1, ?string $username = null, ?string $ppsk = null): array
     {
         return [
             'operationId' => $opId,
             'occupancyId' => $occId,
             'accessGeneration' => $gen,
+            'username' => $username ?? ('mdu_' . $occId . '_g' . $gen . '@rev-prop'),
+            'ppsk' => $ppsk ?? ('Ppsk_' . $occId . '_g' . $gen . '_secret'),
             'realmId' => $this->realmId,
             'realmVlanId' => $this->realmVlanId,
             'vlan' => 2201,

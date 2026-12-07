@@ -8,13 +8,11 @@ use Cake\Utility\Security;
 use RuntimeException;
 
 /**
- * Cryptographic helper for MDU PPSK generation, AES-256-GCM secret protection,
- * HMAC indexing, and canonical intent hashing.
+ * Cryptographic helper for AES-256-GCM PPSK persistence protection,
+ * HMAC indexing, internal RADIUS password generation, and canonical intent hashing.
  */
 class MduSecretCipher
 {
-    private const PPSK_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-
     private string $encryptionKey;
     private string $hmacKey;
 
@@ -33,21 +31,6 @@ class MduSecretCipher
 
         $this->encryptionKey = hash_hkdf('sha256', $masterKey, 32, 'mdu-ppsk-aes-256-gcm');
         $this->hmacKey = hash_hkdf('sha256', $masterKey, 32, 'mdu-ppsk-hmac-sha256');
-    }
-
-    public function generatePpsk(?int $length = null): string
-    {
-        $len = $length ?? (int)Configure::read('Mdu.ppskLength', 16);
-        if ($len < 8) {
-            $len = 8;
-        }
-        $alphabetLen = strlen(self::PPSK_ALPHABET);
-        $out = '';
-        for ($i = 0; $i < $len; $i++) {
-            $out .= self::PPSK_ALPHABET[random_int(0, $alphabetLen - 1)];
-        }
-
-        return $out;
     }
 
     public function generatePassword(int $bytes = 18): string

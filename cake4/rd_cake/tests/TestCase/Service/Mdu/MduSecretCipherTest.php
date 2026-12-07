@@ -12,8 +12,7 @@ class MduSecretCipherTest extends TestCase
     public function testEncryptDecryptWithAadAndTamperDetection(): void
     {
         $cipher = new MduSecretCipher('hex:' . str_repeat('ab', 32));
-        $secret = $cipher->generatePpsk(20);
-        $this->assertSame(20, strlen($secret));
+        $secret = 'OwprovSuppliedPpsk99';
 
         $aad = 'cred_1|occ_1';
         $enc = $cipher->encrypt($secret, $aad);
