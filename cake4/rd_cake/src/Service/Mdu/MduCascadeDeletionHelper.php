@@ -226,12 +226,16 @@ class MduCascadeDeletionHelper
                     $preservedCrossCloudDcIds[] = $dcId;
                 }
 
-                $remainingCount = $dcrTable->find()
+                $remainingRows = $dcrTable->find()
+                    ->select(['id', 'realm_id'])
                     ->where([
                         'dynamic_client_id' => $dcId,
                         'realm_id NOT IN' => $deletingRealmIds,
                     ])
-                    ->count();
+                    ->epilog('FOR UPDATE')
+                    ->all()
+                    ->toList();
+                $remainingCount = count($remainingRows);
 
                 if ($remainingCount === 0 && (int)$dc->active !== 0) {
                     $dc->active = 0;

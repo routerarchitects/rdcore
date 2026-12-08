@@ -370,6 +370,12 @@ verify_migration() {
                 AND table_name='mdu_nas_runtime_syncs'
                 AND column_name='sync_generation'") == 1 ]]
             ;;
+        mdu_historical_cloud_ownership)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND ((table_name='mdu_ppsk_operations' AND column_name='cloud_id')
+                  OR (table_name='mdu_occupancy_fences' AND column_name='cloud_id'))") == 2 ]]
+            ;;
         mdu_dynamic_client_default_key)
             [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
               WHERE table_schema='$(sql_escape "$DB_NAME")'

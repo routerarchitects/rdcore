@@ -2853,6 +2853,43 @@ PHP
             sort($statuses);
             $this->assertSame([200, 404], $statuses);
             $this->assertFalse($clouds->exists(['id' => $cDoubleDelId]));
+
+            // (g) Concurrent deletion of the final two Realm associations must
+            // serialize on the Dynamic Client and leave it fail-closed.
+            $rFinalA = $realms->saveOrFail($realms->newEntity([
+                'cloud_id' => $this->cloud10Id,
+                'name' => 'Conc-Final-A-' . uniqid(),
+                't_c_content' => '',
+            ]));
+            $rFinalB = $realms->saveOrFail($realms->newEntity([
+                'cloud_id' => $this->cloud10Id,
+                'name' => 'Conc-Final-B-' . uniqid(),
+                't_c_content' => '',
+            ]));
+            $dcFinal = $dcTable->saveOrFail($dcTable->newEntity([
+                'cloud_id' => $this->cloud10Id,
+                'name' => 'Conc-Final-DC-' . uniqid(),
+                'nasidentifier' => 'conc-final-' . bin2hex(random_bytes(6)),
+                'active' => 1,
+                'type' => 'private_psk',
+            ]));
+            $dcrTable->saveOrFail($dcrTable->newEntity([
+                'dynamic_client_id' => (int)$dcFinal->id,
+                'realm_id' => (int)$rFinalA->id,
+            ]));
+            $dcrTable->saveOrFail($dcrTable->newEntity([
+                'dynamic_client_id' => (int)$dcFinal->id,
+                'realm_id' => (int)$rFinalB->id,
+            ]));
+
+            $wFinalA = $spawn('delete_realm', (int)$rFinalA->id, [], $adminClient);
+            $wFinalB = $spawn('delete_realm', (int)$rFinalB->id, [], $adminClient);
+            $resFinalA = $collect($wFinalA);
+            $resFinalB = $collect($wFinalB);
+            $this->assertSame(200, $resFinalA['status']);
+            $this->assertSame(200, $resFinalB['status']);
+            $this->assertSame(0, $dcrTable->find()->where(['dynamic_client_id' => (int)$dcFinal->id])->count());
+            $this->assertSame(0, (int)$dcTable->get((int)$dcFinal->id)->active);
         } finally {
             @unlink($workerScript);
             @rmdir($tmpDir);

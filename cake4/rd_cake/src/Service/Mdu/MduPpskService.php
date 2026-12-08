@@ -71,11 +71,10 @@ class MduPpskService
         $op = $opsTable->find()->where(['MduPpskOperations.operation_id' => $operationId])->first();
         if ($op) {
             if ($clientContext !== null) {
-                $realm = $locator->get('Realms')->find()->where(['Realms.id' => $op->realm_id])->first();
-                $scopeErr = (new MduServiceAuth())->checkTenantScope(
+                $scopeErr = $this->checkHistoricalTenantScope(
                     $clientContext,
                     (int)$op->realm_id,
-                    $realm ? (int)$realm->cloud_id : null
+                    $op->cloud_id !== null ? (int)$op->cloud_id : null
                 );
                 if ($scopeErr !== null) {
                     return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
@@ -97,12 +96,11 @@ class MduPpskService
             $fence = $locator->get('MduOccupancyFences')->find()
                 ->where(['occupancy_id' => $revOp->occupancy_id])
                 ->first();
-            if ($clientContext !== null && $fence && $fence->realm_id !== null) {
-                $realm = $locator->get('Realms')->find()->where(['Realms.id' => $fence->realm_id])->first();
-                $scopeErr = (new MduServiceAuth())->checkTenantScope(
+            if ($clientContext !== null) {
+                $scopeErr = $this->checkHistoricalTenantScope(
                     $clientContext,
-                    (int)$fence->realm_id,
-                    $realm ? (int)$realm->cloud_id : null
+                    ($fence && $fence->realm_id !== null) ? (int)$fence->realm_id : null,
+                    ($fence && $fence->cloud_id !== null) ? (int)$fence->cloud_id : null
                 );
                 if ($scopeErr !== null) {
                     return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
@@ -631,6 +629,7 @@ class MduPpskService
                         'operation_type' => $operationType,
                         'occupancy_id' => $input['occupancyId'],
                         'access_generation' => $input['accessGeneration'],
+                        'cloud_id' => $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
                         'realm_id' => (int)$realm->id,
                         'realm_vlan_id' => (int)$realmVlan->id,
                         'vlan' => (int)$realmVlan->vlan,
@@ -856,6 +855,7 @@ class MduPpskService
 
             $fence->authorization_state = 'AUTHORIZED';
             $fence->access_generation = $input['accessGeneration'];
+            $fence->cloud_id = $realm->cloud_id !== null ? (int)$realm->cloud_id : null;
             $fence->realm_id = (int)$realm->id;
             $fence->realm_vlan_id = (int)$realmVlan->id;
             $fence->vlan = (int)$realmVlan->vlan;
@@ -871,6 +871,7 @@ class MduPpskService
                 'operation_type' => $operationType,
                 'occupancy_id' => $input['occupancyId'],
                 'access_generation' => $input['accessGeneration'],
+                'cloud_id' => $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
                 'realm_id' => (int)$realm->id,
                 'realm_vlan_id' => (int)$realmVlan->id,
                 'vlan' => (int)$realmVlan->vlan,
@@ -1041,6 +1042,7 @@ class MduPpskService
             'operation_type' => $operationType,
             'occupancy_id' => $input['occupancyId'],
             'access_generation' => $input['accessGeneration'],
+            'cloud_id' => $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
             'realm_id' => (int)$realm->id,
             'realm_vlan_id' => (int)$realmVlan->id,
             'vlan' => (int)$realmVlan->vlan,
@@ -1078,6 +1080,35 @@ class MduPpskService
         $opsTable->saveOrFail($entity);
 
         return $entity;
+    }
+
+    /**
+     * Historical records must fail closed for pinned clients when their stored
+     * ownership is unavailable; live Realm lookup is intentionally not used.
+     */
+    private function checkHistoricalTenantScope(array $client, ?int $realmId, ?int $cloudId): ?array
+    {
+        if ($client['realmId'] !== null
+            && ($realmId === null || (int)$client['realmId'] !== $realmId)
+        ) {
+            return [
+                'status' => 403,
+                'errorCode' => 'FORBIDDEN_REALM_SCOPE',
+                'message' => 'Service client is not authorized for the target realm.',
+            ];
+        }
+
+        if ($client['cloudId'] !== null
+            && ($cloudId === null || (int)$client['cloudId'] !== $cloudId)
+        ) {
+            return [
+                'status' => 403,
+                'errorCode' => 'FORBIDDEN_CLOUD_SCOPE',
+                'message' => 'Service client is not authorized for the target cloud.',
+            ];
+        }
+
+        return null;
     }
 
     private function parseMutationPayload(string $operationType, array $payload): array

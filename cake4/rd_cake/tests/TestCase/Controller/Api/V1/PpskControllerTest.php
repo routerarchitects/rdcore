@@ -15,12 +15,14 @@ class PpskControllerTest extends TestCase
     use IntegrationTestTrait;
 
     private int $realmId;
+    private int $cloudId;
     private int $realmVlanId;
     private int $vlan = 2101;
     private int $profileId;
     private string $fullToken = 'mdu_svc_full_test_token_001';
     private string $readOnlyToken = 'mdu_svc_readonly_test_token_002';
     private string $otherTenantToken = 'mdu_svc_other_tenant_token_003';
+    private string $otherCloudToken = 'mdu_svc_other_cloud_token_004';
 
     public function setUp(): void
     {
@@ -51,6 +53,7 @@ class PpskControllerTest extends TestCase
         $clouds = TableRegistry::getTableLocator()->get('Clouds');
         $cloud = $clouds->newEntity(['name' => 'MDU Test Cloud', 'description' => 'Test']);
         $clouds->saveOrFail($cloud);
+        $this->cloudId = (int)$cloud->id;
 
         $realms = TableRegistry::getTableLocator()->get('Realms');
         $realm = $realms->newEntity(['name' => 'mdu-prop-1', 'cloud_id' => $cloud->id, 't_c_content' => '']);
@@ -108,6 +111,82 @@ class PpskControllerTest extends TestCase
             'realm_id' => $this->realmId + 999,
             'active' => 1,
         ]));
+        $clients->saveOrFail($clients->newEntity([
+            'client_id' => 'mdu-other-cloud',
+            'name' => 'Other Cloud Client',
+            'token_hash' => hash('sha256', $this->otherCloudToken),
+            'token_prefix' => 'mdu_svc_cloud',
+            'scopes' => json_encode(['mdu:ppsk:read']),
+            'cloud_id' => $this->cloudId + 999,
+            'active' => 1,
+        ]));
+    }
+
+    public function testHistoricalOperationAuthorizationUsesStoredCloudOwnership(): void
+    {
+        $payload = $this->validEnsurePayload('op-historical-owner', 'occ-historical-owner');
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($payload));
+        $this->assertResponseCode(201);
+
+        $ops = TableRegistry::getTableLocator()->get('MduPpskOperations');
+        $fences = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+        $op = $ops->find()->where(['operation_id' => 'op-historical-owner'])->firstOrFail();
+        $fence = $fences->find()->where(['occupancy_id' => 'occ-historical-owner'])->firstOrFail();
+        $this->assertSame($this->cloudId, (int)$op->cloud_id);
+        $this->assertSame($this->cloudId, (int)$fence->cloud_id);
+
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/revoke', json_encode([
+            'operationId' => 'rev-historical-owner',
+            'occupancyId' => 'occ-historical-owner',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]));
+        $this->assertResponseCode(202);
+
+        // Simulate completed infrastructure deletion: historical ownership must not
+        // depend on the live Realm row remaining available.
+        ConnectionManager::get('default')->execute('DELETE FROM realms WHERE id = :id', ['id' => $this->realmId]);
+
+        $this->setAuthHeaders($this->fullToken);
+        $this->get('/api/v1/ppsk/operations/op-historical-owner');
+        $this->assertResponseCode(200);
+
+        $this->setAuthHeaders($this->otherCloudToken);
+        $this->get('/api/v1/ppsk/operations/op-historical-owner');
+        $this->assertResponseCode(403);
+        $this->assertSame('FORBIDDEN_CLOUD_SCOPE', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        $this->setAuthHeaders($this->fullToken);
+        $this->get('/api/v1/ppsk/operations/rev-historical-owner');
+        $this->assertResponseCode(200);
+
+        $this->setAuthHeaders($this->otherCloudToken);
+        $this->get('/api/v1/ppsk/operations/rev-historical-owner');
+        $this->assertResponseCode(403);
+        $this->assertSame('FORBIDDEN_CLOUD_SCOPE', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        $op->cloud_id = null;
+        $ops->saveOrFail($op);
+        $fence->cloud_id = null;
+        $fences->saveOrFail($fence);
+
+        $this->setAuthHeaders($this->fullToken);
+        $this->get('/api/v1/ppsk/operations/op-historical-owner');
+        $this->assertResponseCode(403);
+
+        $this->setAuthHeaders($this->fullToken);
+        $this->get('/api/v1/ppsk/operations/rev-historical-owner');
+        $this->assertResponseCode(403);
+
+        $this->setAuthHeaders($this->readOnlyToken);
+        $this->get('/api/v1/ppsk/operations/op-historical-owner');
+        $this->assertResponseCode(200);
+
+        $this->setAuthHeaders($this->readOnlyToken);
+        $this->get('/api/v1/ppsk/operations/rev-historical-owner');
+        $this->assertResponseCode(200);
     }
 
     public function testTransportSecurityAndScopedAuth(): void
