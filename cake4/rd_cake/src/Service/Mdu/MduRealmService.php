@@ -13,10 +13,12 @@ use Throwable;
 class MduRealmService
 {
     private MduServiceAuth $auth;
+    private MduCascadeDeletionHelper $cascadeHelper;
 
-    public function __construct(?MduServiceAuth $auth = null)
+    public function __construct(?MduServiceAuth $auth = null, ?MduCascadeDeletionHelper $cascadeHelper = null)
     {
         $this->auth = $auth ?? new MduServiceAuth();
+        $this->cascadeHelper = $cascadeHelper ?? new MduCascadeDeletionHelper();
     }
 
     public function ensureRealm(array $payload, array $client): array
@@ -241,6 +243,19 @@ class MduRealmService
 
     public function deleteRealm(int $realmId, array $client): array
     {
+        return $this->performDeleteRealm($realmId, $client);
+    }
+
+    /**
+     * Legacy ExtJS UI deletion entrypoint (after UI controller permission verification).
+     */
+    public function deleteRealmForLegacyUi(int $realmId): array
+    {
+        return $this->performDeleteRealm($realmId, null);
+    }
+
+    private function performDeleteRealm(int $realmId, ?array $client): array
+    {
         if ($realmId <= 0) {
             return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
         }
@@ -258,39 +273,37 @@ class MduRealmService
                 return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
             }
 
-            $scopeError = $this->auth->checkTenantScope(
-                $client,
-                (int)$entity->id,
-                $entity->cloud_id !== null ? (int)$entity->cloud_id : null
-            );
-            if ($scopeError !== null) {
-                return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
+            if ($client !== null) {
+                $scopeError = $this->auth->checkTenantScope(
+                    $client,
+                    (int)$entity->id,
+                    $entity->cloud_id !== null ? (int)$entity->cloud_id : null
+                );
+                if ($scopeError !== null) {
+                    return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
+                }
             }
 
-            $deps = [
-                'mduCredentials' => $this->lockedDependencyCount($conn, 'mdu_credentials', 'realm_id', $realmId),
-                'mduOccupancyFences' => $this->lockedDependencyCount($conn, 'mdu_occupancy_fences', 'realm_id', $realmId),
-                'permanentUsers' => $this->lockedDependencyCount($conn, 'permanent_users', 'realm_id', $realmId),
-                'dynamicClientRealms' => $this->lockedDependencyCount($conn, 'dynamic_client_realms', 'realm_id', $realmId),
+            $safetyError = $this->cascadeHelper->checkMduLifecycleSafety($conn, [$realmId], null);
+            if ($safetyError !== null) {
+                return $safetyError;
+            }
+
+            $cascadeResult = $this->cascadeHelper->deleteRealmEntitiesInTransaction($conn, $entity, null, false);
+
+            return [
+                'status' => 200,
+                'body' => [
+                    'success' => true,
+                    'realmId' => $realmId,
+                    'deleted' => true,
+                    'disabledDynamicClientIds' => $cascadeResult['disabledDynamicClientIds'],
+                    'deletedBindingsCount' => $cascadeResult['deletedBindingsCount'],
+                    'deletedPermanentUsersCount' => $cascadeResult['deletedPermanentUsersCount'],
+                    'deletedVouchersCount' => $cascadeResult['deletedVouchersCount'],
+                    'deletedDevicesCount' => $cascadeResult['deletedDevicesCount'],
+                ],
             ];
-            $blocking = array_filter($deps, static fn(int $cnt): bool => $cnt > 0);
-            if ($blocking !== []) {
-                return [
-                    'status' => 409,
-                    'body' => [
-                        'success' => false,
-                        'errorCode' => 'REALM_HAS_DEPENDENCIES',
-                        'message' => 'Cannot delete Realm while dependent credentials, fences, permanent users, or dynamic clients exist.',
-                        'dependencies' => $blocking,
-                    ],
-                ];
-            }
-
-            if (!$realms->delete($entity)) {
-                throw new \RuntimeException('Failed to delete Realm.');
-            }
-
-            return ['status' => 200, 'body' => ['success' => true, 'realmId' => $realmId, 'deleted' => true]];
         });
     }
 
@@ -439,26 +452,6 @@ class MduRealmService
         }
 
         return $out;
-    }
-
-    private function lockedDependencyCount($conn, string $table, string $column, int $parentId): int
-    {
-        $allowed = [
-            'mdu_credentials' => 'realm_id',
-            'mdu_occupancy_fences' => 'realm_id',
-            'permanent_users' => 'realm_id',
-            'dynamic_client_realms' => 'realm_id',
-        ];
-        if (!isset($allowed[$table]) || $allowed[$table] !== $column) {
-            throw new \InvalidArgumentException('Unsupported dependency check table.');
-        }
-
-        $row = $conn->execute(
-            sprintf('SELECT COUNT(*) AS cnt FROM `%s` WHERE `%s` = :parent_id LOCK IN SHARE MODE', $table, $column),
-            ['parent_id' => $parentId]
-        )->fetch('assoc');
-
-        return (int)($row['cnt'] ?? 0);
     }
 
     private function runSerializableTransaction($conn, callable $fn, int $maxAttempts = 3)

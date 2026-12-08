@@ -22,64 +22,15 @@ class MduDynamicClientService
 
     public function registerDynamicClient(array $payload, array $client): array
     {
-        $cloudId = (int)($payload['cloudId'] ?? 0);
-        $name = trim((string)($payload['name'] ?? ''));
-        $nasIdentifier = trim((string)($payload['nasIdentifier'] ?? ''));
-        $availableForAll = !empty($payload['availableForAll']);
-        $active = array_key_exists('active', $payload) ? (!empty($payload['active']) ? 1 : 0) : 1;
-        $type = trim((string)($payload['type'] ?? 'private_psk'));
-        $calledStationId = trim((string)($payload['calledStationId'] ?? ''));
-        $timezone = trim((string)($payload['timezone'] ?? 'UTC'));
-        if ($timezone === '') {
-            $timezone = 'UTC';
+        $parsed = $this->normalizeRegistrationConfig($payload, $client);
+        if (!$parsed['ok']) {
+            return $parsed['error'];
         }
-        $realmIds = $this->normalizeIntList($payload['realmIds'] ?? []);
-
-        if ($cloudId <= 0) {
-            return $this->error(422, 'INVALID_CLOUD_ID', 'cloudId is required.');
-        }
-        $scopeError = $this->auth->checkCloudScope($client, $cloudId);
-        if ($scopeError !== null) {
-            return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
-        }
-        if ($name === '' || strlen($name) > 64) {
-            return $this->error(422, 'INVALID_DYNAMIC_CLIENT_NAME', 'name is required and must be <= 64 characters.');
-        }
-        if ($nasIdentifier === '' || strlen($nasIdentifier) > 128) {
-            return $this->error(422, 'INVALID_NAS_IDENTIFIER', 'nasIdentifier is required and must be <= 128 characters.');
-        }
-        if (!$availableForAll && $realmIds === []) {
-            return $this->error(422, 'REALM_IDS_REQUIRED', 'realmIds must be provided unless availableForAll is true.');
-        }
-
-        if ($type === '' || strlen($type) > 30) {
-            return $this->error(422, 'INVALID_DYNAMIC_CLIENT_TYPE', 'type must be 1..30 characters.');
-        }
-
-        $defaultVlan = 100;
-        if (array_key_exists('defaultVlan', $payload) && $payload['defaultVlan'] !== null && $payload['defaultVlan'] !== '') {
-            if (is_bool($payload['defaultVlan']) || filter_var($payload['defaultVlan'], FILTER_VALIDATE_INT) === false) {
-                return $this->error(422, 'INVALID_DEFAULT_VLAN', 'defaultVlan must be between 0 and 4094.');
-            }
-            $defaultVlan = (int)$payload['defaultVlan'];
-            if ($defaultVlan < 0 || $defaultVlan > 4094) {
-                return $this->error(422, 'INVALID_DEFAULT_VLAN', 'defaultVlan must be between 0 and 4094.');
-            }
-        }
-
-        if (array_key_exists('ppskDefaultVlan', $payload) && $payload['ppskDefaultVlan'] !== null && $payload['ppskDefaultVlan'] !== '') {
-            if (is_bool($payload['ppskDefaultVlan']) || filter_var($payload['ppskDefaultVlan'], FILTER_VALIDATE_INT) === false) {
-                return $this->error(422, 'INVALID_PPSK_DEFAULT_VLAN', 'ppskDefaultVlan must be between 0 and 4094.');
-            }
-            $ppskVlan = (int)$payload['ppskDefaultVlan'];
-            if ($ppskVlan < 0 || $ppskVlan > 4094) {
-                return $this->error(422, 'INVALID_PPSK_DEFAULT_VLAN', 'ppskDefaultVlan must be between 0 and 4094.');
-            }
-        }
-
-        $defaultKey = array_key_exists('defaultKey', $payload) && $payload['defaultKey'] !== null
-            ? (string)$payload['defaultKey']
-            : '';
+        $config = $parsed['config'];
+        $cloudId = $config['cloudId'];
+        $name = $config['name'];
+        $nasIdentifier = $config['nasIdentifier'];
+        $effectiveRealmIds = $config['realmIds'];
 
         $locator = TableRegistry::getTableLocator();
         $cloudsTable = $locator->get('Clouds');
@@ -87,7 +38,6 @@ class MduDynamicClientService
         $dcTable = $locator->get('DynamicClients');
         $dcrTable = $locator->get('DynamicClientRealms');
         $dcsTable = $locator->get('DynamicClientSettings');
-        $effectiveRealmIds = $availableForAll ? [] : $realmIds;
         $conn = ConnectionManager::get('default');
 
         try {
@@ -100,14 +50,8 @@ class MduDynamicClientService
                 $cloudId,
                 $name,
                 $nasIdentifier,
-                $active,
-                $type,
-                $calledStationId,
-                $timezone,
-                $defaultVlan,
-                $defaultKey,
                 $effectiveRealmIds,
-                $payload
+                $config
             ) {
                 // Level 1 lock: parent Cloud (serialized with deleteCloud)
                 $lockedCloud = $cloudsTable->find()
@@ -154,17 +98,7 @@ class MduDynamicClientService
                     );
                     $existingSettings = $this->loadSettingsMap($dcsTable, (int)$existing->id);
 
-                    if ($this->matchesRequestedConfig(
-                        $existing,
-                        $assignedRealms,
-                        $existingSettings,
-                        $cloudId,
-                        $name,
-                        $active,
-                        $type,
-                        $effectiveRealmIds,
-                        $payload
-                    )) {
+                    if ($this->matchesRequestedConfig($existing, $assignedRealms, $existingSettings, $config)) {
                         return [
                             'status' => 200,
                             'body' => $this->formatDynamicClient($existing, $assignedRealms, false),
@@ -194,13 +128,13 @@ class MduDynamicClientService
                     'cloud_id' => $cloudId,
                     'name' => $name,
                     'nasidentifier' => $nasIdentifier,
-                    'calledstationid' => $calledStationId,
+                    'calledstationid' => $config['calledStationId'],
                     'last_contact_ip' => '',
-                    'timezone' => $timezone,
-                    'active' => $active,
-                    'type' => $type,
-                    'default_vlan' => $defaultVlan,
-                    'default_key' => $defaultKey,
+                    'timezone' => $config['timezone'],
+                    'active' => $config['active'],
+                    'type' => $config['type'],
+                    'default_vlan' => $config['defaultVlan'],
+                    'default_key' => $config['defaultKey'],
                 ]);
                 if (!$dcTable->save($dc)) {
                     $errors = $dc->getErrors();
@@ -211,7 +145,7 @@ class MduDynamicClientService
                 }
 
                 $this->syncRealms($dcrTable, (int)$dc->id, $effectiveRealmIds);
-                $this->syncPpskSettings($dcsTable, (int)$dc->id, $payload);
+                $this->syncPpskSettings($dcsTable, (int)$dc->id, $config['settings']);
 
                 return [
                     'status' => 201,
@@ -239,17 +173,7 @@ class MduDynamicClientService
                     );
                     $existingSettings = $this->loadSettingsMap($dcsTable, (int)$existing->id);
 
-                    if ($this->matchesRequestedConfig(
-                        $existing,
-                        $assignedRealms,
-                        $existingSettings,
-                        $cloudId,
-                        $name,
-                        $active,
-                        $type,
-                        $effectiveRealmIds,
-                        $payload
-                    )) {
+                    if ($this->matchesRequestedConfig($existing, $assignedRealms, $existingSettings, $config)) {
                         return [
                             'status' => 200,
                             'body' => $this->formatDynamicClient($existing, $assignedRealms, false),
@@ -322,63 +246,14 @@ class MduDynamicClientService
             return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
         }
 
-        $updatesPrecheck = [];
-        if (array_key_exists('name', $payload)) {
-            $name = trim((string)$payload['name']);
-            if ($name === '' || strlen($name) > 64) {
-                return $this->error(422, 'INVALID_DYNAMIC_CLIENT_NAME', 'name must be 1..64 characters.');
-            }
-            $updatesPrecheck['name'] = $name;
+        $parsedUpdate = $this->normalizeUpdateConfig($payload);
+        if (!$parsedUpdate['ok']) {
+            return $parsedUpdate['error'];
         }
-        if (array_key_exists('type', $payload)) {
-            $typeVal = trim((string)$payload['type']);
-            if ($typeVal === '' || strlen($typeVal) > 30) {
-                return $this->error(422, 'INVALID_DYNAMIC_CLIENT_TYPE', 'type must be 1..30 characters.');
-            }
-            $updatesPrecheck['type'] = $typeVal;
-        }
-        if (array_key_exists('active', $payload)) {
-            $updatesPrecheck['active'] = !empty($payload['active']) ? 1 : 0;
-        }
-        if (array_key_exists('calledStationId', $payload)) {
-            $updatesPrecheck['calledstationid'] = trim((string)($payload['calledStationId'] ?? ''));
-        }
-        if (array_key_exists('timezone', $payload)) {
-            $tz = trim((string)($payload['timezone'] ?? 'UTC'));
-            $updatesPrecheck['timezone'] = $tz !== '' ? $tz : 'UTC';
-        }
-        if (array_key_exists('defaultVlan', $payload) && $payload['defaultVlan'] !== null && $payload['defaultVlan'] !== '') {
-            if (is_bool($payload['defaultVlan']) || filter_var($payload['defaultVlan'], FILTER_VALIDATE_INT) === false) {
-                return $this->error(422, 'INVALID_DEFAULT_VLAN', 'defaultVlan must be between 0 and 4094.');
-            }
-            $defaultVlan = (int)$payload['defaultVlan'];
-            if ($defaultVlan < 0 || $defaultVlan > 4094) {
-                return $this->error(422, 'INVALID_DEFAULT_VLAN', 'defaultVlan must be between 0 and 4094.');
-            }
-            $updatesPrecheck['default_vlan'] = $defaultVlan;
-        }
-        if (array_key_exists('defaultKey', $payload)) {
-            $updatesPrecheck['default_key'] = (string)($payload['defaultKey'] ?? '');
-        }
-        if (array_key_exists('ppskDefaultVlan', $payload) && $payload['ppskDefaultVlan'] !== null && $payload['ppskDefaultVlan'] !== '') {
-            if (is_bool($payload['ppskDefaultVlan']) || filter_var($payload['ppskDefaultVlan'], FILTER_VALIDATE_INT) === false) {
-                return $this->error(422, 'INVALID_PPSK_DEFAULT_VLAN', 'ppskDefaultVlan must be between 0 and 4094.');
-            }
-            $ppskVlan = (int)$payload['ppskDefaultVlan'];
-            if ($ppskVlan < 0 || $ppskVlan > 4094) {
-                return $this->error(422, 'INVALID_PPSK_DEFAULT_VLAN', 'ppskDefaultVlan must be between 0 and 4094.');
-            }
-        }
-
-        $targetRealmIds = null;
-        if (!empty($payload['availableForAll'])) {
-            $targetRealmIds = [];
-        } elseif (array_key_exists('realmIds', $payload)) {
-            $targetRealmIds = $this->normalizeIntList($payload['realmIds']);
-            if ($targetRealmIds === []) {
-                return $this->error(422, 'REALM_IDS_REQUIRED', 'realmIds cannot be empty unless availableForAll is true.');
-            }
-        }
+        $updatesPrecheck = $parsedUpdate['updates'];
+        $settingsUpdate = $parsedUpdate['settings'];
+        $targetRealmIds = $parsedUpdate['targetRealmIds'];
+        $explicitAvailableForAll = $parsedUpdate['explicitAvailableForAll'];
 
         $conn = ConnectionManager::get('default');
         $cloudIdToLock = (int)$dcPreview->cloud_id;
@@ -393,9 +268,10 @@ class MduDynamicClientService
                 $dynamicClientId,
                 $cloudIdToLock,
                 $client,
-                $payload,
                 $updatesPrecheck,
-                $targetRealmIds
+                $settingsUpdate,
+                $targetRealmIds,
+                $explicitAvailableForAll
             ) {
                 // Level 1 lock: parent Cloud
                 $cloudsTable->find()->where(['Clouds.id' => $cloudIdToLock])->epilog('FOR UPDATE')->first();
@@ -430,6 +306,13 @@ class MduDynamicClientService
                     return $this->error($lockedScopeError['status'], $lockedScopeError['errorCode'], $lockedScopeError['message']);
                 }
 
+                if ($explicitAvailableForAll === false && $targetRealmIds === null) {
+                    $existingRealmCount = $dcrTable->find()->where(['dynamic_client_id' => $dc->id])->count();
+                    if ($existingRealmCount === 0) {
+                        return $this->error(422, 'REALM_IDS_REQUIRED', 'realmIds cannot be empty unless availableForAll is true.');
+                    }
+                }
+
                 if (isset($updatesPrecheck['name'])) {
                     $nameConflict = $dcTable->find()
                         ->where([
@@ -455,7 +338,7 @@ class MduDynamicClientService
                     $this->syncRealms($dcrTable, (int)$dc->id, $targetRealmIds);
                 }
 
-                $this->syncPpskSettings($dcsTable, (int)$dc->id, $payload);
+                $this->syncPpskSettings($dcsTable, (int)$dc->id, $settingsUpdate);
 
                 $currentRealms = $this->normalizeIntList(
                     $dcrTable->find()
@@ -507,23 +390,13 @@ class MduDynamicClientService
         }
     }
 
-    private function syncPpskSettings($dcsTable, int $dynamicClientId, array $payload): void
+    private function syncPpskSettings($dcsTable, int $dynamicClientId, array $normalizedSettings): void
     {
-        $map = [
-            'ppskDefaultVlan' => 'ppsk_default_vlan',
-            'ppskDefaultKey' => 'ppsk_default_key',
-            'ppskRecordMac' => 'ppsk_record_mac',
-        ];
-        foreach ($map as $key => $settingName) {
-            if (!array_key_exists($key, $payload)) {
-                continue;
-            }
-            $raw = $payload[$key];
-            if ($raw === null) {
+        foreach ($normalizedSettings as $settingName => $val) {
+            if ($val === null) {
                 $dcsTable->deleteAll(['dynamic_client_id' => $dynamicClientId, 'name' => $settingName]);
                 continue;
             }
-            $val = $this->normalizeSettingValue($settingName, $raw);
             $row = $dcsTable->find()
                 ->where(['dynamic_client_id' => $dynamicClientId, 'name' => $settingName])
                 ->first();
@@ -540,29 +413,429 @@ class MduDynamicClientService
         }
     }
 
-    private function normalizeSettingValue(string $settingName, $raw): string
+    private function normalizeRegistrationConfig(array $payload, array $client): array
+    {
+        $cloudId = (int)($payload['cloudId'] ?? 0);
+        if ($cloudId <= 0) {
+            return ['ok' => false, 'error' => $this->error(422, 'INVALID_CLOUD_ID', 'cloudId is required.')];
+        }
+        $scopeError = $this->auth->checkCloudScope($client, $cloudId);
+        if ($scopeError !== null) {
+            return ['ok' => false, 'error' => $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message'])];
+        }
+
+        $nameRes = $this->normalizeTrimmedString($payload['name'] ?? null, 1, 64, 'INVALID_DYNAMIC_CLIENT_NAME', 'name is required and must be <= 64 characters.');
+        if (!$nameRes['ok']) {
+            return $nameRes;
+        }
+        $nasIdRes = $this->normalizeTrimmedString($payload['nasIdentifier'] ?? null, 1, 128, 'INVALID_NAS_IDENTIFIER', 'nasIdentifier is required and must be <= 128 characters.');
+        if (!$nasIdRes['ok']) {
+            return $nasIdRes;
+        }
+
+        $availableForAll = false;
+        if (array_key_exists('availableForAll', $payload) && $payload['availableForAll'] !== null) {
+            $parsedAvail = $this->normalizeStrictBoolean($payload['availableForAll']);
+            if ($parsedAvail === null) {
+                return ['ok' => false, 'error' => $this->error(422, 'INVALID_AVAILABLE_FOR_ALL', 'availableForAll must be a boolean value.')];
+            }
+            $availableForAll = $parsedAvail;
+        }
+
+        $active = 1;
+        if (array_key_exists('active', $payload) && $payload['active'] !== null) {
+            $parsedActive = $this->normalizeStrictBoolean($payload['active']);
+            if ($parsedActive === null) {
+                return ['ok' => false, 'error' => $this->error(422, 'INVALID_ACTIVE_FLAG', 'active must be a boolean value.')];
+            }
+            $active = $parsedActive ? 1 : 0;
+        }
+
+        $typeRes = $this->normalizeTrimmedString(
+            array_key_exists('type', $payload) && $payload['type'] !== null ? $payload['type'] : 'private_psk',
+            1,
+            30,
+            'INVALID_DYNAMIC_CLIENT_TYPE',
+            'type must be 1..30 characters.'
+        );
+        if (!$typeRes['ok']) {
+            return $typeRes;
+        }
+
+        $calledStationRes = $this->normalizeTrimmedString(
+            $payload['calledStationId'] ?? '',
+            0,
+            128,
+            'INVALID_CALLED_STATION_ID',
+            'calledStationId must be <= 128 characters.',
+            ''
+        );
+        if (!$calledStationRes['ok']) {
+            return $calledStationRes;
+        }
+
+        $timezoneRes = $this->normalizeTrimmedString(
+            $payload['timezone'] ?? 'UTC',
+            1,
+            255,
+            'INVALID_TIMEZONE',
+            'timezone must be <= 255 characters.',
+            'UTC'
+        );
+        if (!$timezoneRes['ok']) {
+            return $timezoneRes;
+        }
+
+        $realmsRes = $this->normalizeRealmIdsInput($payload['realmIds'] ?? null);
+        if (!$realmsRes['ok']) {
+            return $realmsRes;
+        }
+        $realmIds = $realmsRes['value'];
+        if ($availableForAll && $realmIds !== []) {
+            return ['ok' => false, 'error' => $this->error(422, 'REALM_IDS_CONFLICT', 'realmIds cannot be specified when availableForAll is true.')];
+        }
+        if (!$availableForAll && $realmIds === []) {
+            return ['ok' => false, 'error' => $this->error(422, 'REALM_IDS_REQUIRED', 'realmIds must be provided unless availableForAll is true.')];
+        }
+
+        $defaultVlanRes = $this->normalizeVlanSetting($payload['defaultVlan'] ?? null, 100, 'INVALID_DEFAULT_VLAN', 'defaultVlan must be between 0 and 4094.');
+        if (!$defaultVlanRes['ok']) {
+            return $defaultVlanRes;
+        }
+
+        $defaultKeyRes = $this->normalizeOptionalKeyString($payload['defaultKey'] ?? null, 255, 'INVALID_DEFAULT_KEY', 'defaultKey must be a string <= 255 characters.');
+        if (!$defaultKeyRes['ok']) {
+            return $defaultKeyRes;
+        }
+
+        $ppskVlanRes = $this->normalizeVlanSetting($payload['ppskDefaultVlan'] ?? null, null, 'INVALID_PPSK_DEFAULT_VLAN', 'ppskDefaultVlan must be between 0 and 4094.');
+        if (!$ppskVlanRes['ok']) {
+            return $ppskVlanRes;
+        }
+
+        $ppskKeyRes = $this->normalizeOptionalKeyString($payload['ppskDefaultKey'] ?? null, 255, 'INVALID_PPSK_DEFAULT_KEY', 'ppskDefaultKey must be a string <= 255 characters.');
+        if (!$ppskKeyRes['ok']) {
+            return $ppskKeyRes;
+        }
+
+        $ppskRecordMac = null;
+        if (array_key_exists('ppskRecordMac', $payload) && $payload['ppskRecordMac'] !== null) {
+            $parsedMac = $this->normalizeStrictBoolean($payload['ppskRecordMac']);
+            if ($parsedMac === null) {
+                return ['ok' => false, 'error' => $this->error(422, 'INVALID_PPSK_RECORD_MAC', 'ppskRecordMac must be a boolean value.')];
+            }
+            $ppskRecordMac = $parsedMac ? '1' : '0';
+        }
+
+        return [
+            'ok' => true,
+            'config' => [
+                'cloudId' => $cloudId,
+                'name' => $nameRes['value'],
+                'nasIdentifier' => $nasIdRes['value'],
+                'active' => $active,
+                'type' => $typeRes['value'],
+                'calledStationId' => $calledStationRes['value'],
+                'timezone' => $timezoneRes['value'],
+                'defaultVlan' => $defaultVlanRes['value'],
+                'defaultKey' => $defaultKeyRes['value'] ?? '',
+                'availableForAll' => $availableForAll,
+                'realmIds' => $availableForAll ? [] : $realmIds,
+                'settings' => [
+                    'ppsk_default_vlan' => $ppskVlanRes['value'] !== null ? (string)$ppskVlanRes['value'] : null,
+                    'ppsk_default_key' => $ppskKeyRes['value'],
+                    'ppsk_record_mac' => $ppskRecordMac,
+                ],
+            ],
+        ];
+    }
+
+    private function normalizeUpdateConfig(array $payload): array
+    {
+        $updates = [];
+        $settings = [];
+
+        if (array_key_exists('name', $payload)) {
+            $res = $this->normalizeTrimmedString($payload['name'], 1, 64, 'INVALID_DYNAMIC_CLIENT_NAME', 'name must be 1..64 characters.');
+            if (!$res['ok']) {
+                return $res;
+            }
+            $updates['name'] = $res['value'];
+        }
+        if (array_key_exists('type', $payload)) {
+            $rawType = $payload['type'] === null ? 'private_psk' : $payload['type'];
+            $res = $this->normalizeTrimmedString($rawType, 1, 30, 'INVALID_DYNAMIC_CLIENT_TYPE', 'type must be 1..30 characters.');
+            if (!$res['ok']) {
+                return $res;
+            }
+            $updates['type'] = $res['value'];
+        }
+        if (array_key_exists('active', $payload)) {
+            if ($payload['active'] === null) {
+                $updates['active'] = 1;
+            } else {
+                $parsedActive = $this->normalizeStrictBoolean($payload['active']);
+                if ($parsedActive === null) {
+                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_ACTIVE_FLAG', 'active must be a boolean value.')];
+                }
+                $updates['active'] = $parsedActive ? 1 : 0;
+            }
+        }
+        if (array_key_exists('calledStationId', $payload)) {
+            $res = $this->normalizeTrimmedString($payload['calledStationId'], 0, 128, 'INVALID_CALLED_STATION_ID', 'calledStationId must be <= 128 characters.', '');
+            if (!$res['ok']) {
+                return $res;
+            }
+            $updates['calledstationid'] = $res['value'];
+        }
+        if (array_key_exists('timezone', $payload)) {
+            $res = $this->normalizeTrimmedString($payload['timezone'], 1, 255, 'INVALID_TIMEZONE', 'timezone must be <= 255 characters.', 'UTC');
+            if (!$res['ok']) {
+                return $res;
+            }
+            $updates['timezone'] = $res['value'];
+        }
+        if (array_key_exists('defaultVlan', $payload)) {
+            $res = $this->normalizeVlanSetting($payload['defaultVlan'], 100, 'INVALID_DEFAULT_VLAN', 'defaultVlan must be between 0 and 4094.');
+            if (!$res['ok']) {
+                return $res;
+            }
+            $updates['default_vlan'] = $res['value'];
+        }
+        if (array_key_exists('defaultKey', $payload)) {
+            $res = $this->normalizeOptionalKeyString($payload['defaultKey'], 255, 'INVALID_DEFAULT_KEY', 'defaultKey must be a string <= 255 characters.');
+            if (!$res['ok']) {
+                return $res;
+            }
+            $updates['default_key'] = $res['value'] ?? '';
+        }
+
+        if (array_key_exists('ppskDefaultVlan', $payload)) {
+            $res = $this->normalizeVlanSetting($payload['ppskDefaultVlan'], null, 'INVALID_PPSK_DEFAULT_VLAN', 'ppskDefaultVlan must be between 0 and 4094.');
+            if (!$res['ok']) {
+                return $res;
+            }
+            $settings['ppsk_default_vlan'] = $res['value'] !== null ? (string)$res['value'] : null;
+        }
+        if (array_key_exists('ppskDefaultKey', $payload)) {
+            $res = $this->normalizeOptionalKeyString($payload['ppskDefaultKey'], 255, 'INVALID_PPSK_DEFAULT_KEY', 'ppskDefaultKey must be a string <= 255 characters.');
+            if (!$res['ok']) {
+                return $res;
+            }
+            $settings['ppsk_default_key'] = $res['value'];
+        }
+        if (array_key_exists('ppskRecordMac', $payload)) {
+            if ($payload['ppskRecordMac'] === null) {
+                $settings['ppsk_record_mac'] = null;
+            } else {
+                $parsedMac = $this->normalizeStrictBoolean($payload['ppskRecordMac']);
+                if ($parsedMac === null) {
+                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_PPSK_RECORD_MAC', 'ppskRecordMac must be a boolean value.')];
+                }
+                $settings['ppsk_record_mac'] = $parsedMac ? '1' : '0';
+            }
+        }
+
+        $explicitAvailableForAll = null;
+        if (array_key_exists('availableForAll', $payload) && $payload['availableForAll'] !== null) {
+            $parsedAvail = $this->normalizeStrictBoolean($payload['availableForAll']);
+            if ($parsedAvail === null) {
+                return ['ok' => false, 'error' => $this->error(422, 'INVALID_AVAILABLE_FOR_ALL', 'availableForAll must be a boolean value.')];
+            }
+            $explicitAvailableForAll = $parsedAvail;
+        }
+
+        $targetRealmIds = null;
+        $hasRealmIds = array_key_exists('realmIds', $payload) && $payload['realmIds'] !== null;
+        $parsedRealmIds = [];
+        if ($hasRealmIds) {
+            $realmRes = $this->normalizeRealmIdsInput($payload['realmIds']);
+            if (!$realmRes['ok']) {
+                return $realmRes;
+            }
+            $parsedRealmIds = $realmRes['value'];
+        }
+
+        if ($explicitAvailableForAll === true) {
+            if ($parsedRealmIds !== []) {
+                return ['ok' => false, 'error' => $this->error(422, 'REALM_IDS_CONFLICT', 'realmIds cannot be specified when availableForAll is true.')];
+            }
+            $targetRealmIds = [];
+        } elseif ($hasRealmIds) {
+            if ($parsedRealmIds === []) {
+                return ['ok' => false, 'error' => $this->error(422, 'REALM_IDS_REQUIRED', 'realmIds cannot be empty unless availableForAll is true.')];
+            }
+            $targetRealmIds = $parsedRealmIds;
+        } elseif (array_key_exists('realmIds', $payload) && $payload['realmIds'] === null && $explicitAvailableForAll !== true) {
+            return ['ok' => false, 'error' => $this->error(422, 'REALM_IDS_REQUIRED', 'realmIds cannot be empty unless availableForAll is true.')];
+        }
+
+        return [
+            'ok' => true,
+            'updates' => $updates,
+            'settings' => $settings,
+            'targetRealmIds' => $targetRealmIds,
+            'explicitAvailableForAll' => $explicitAvailableForAll,
+        ];
+    }
+
+    private function normalizeStrictBoolean($raw): ?bool
+    {
+        if (is_bool($raw)) {
+            return $raw;
+        }
+        if (is_int($raw)) {
+            return match ($raw) {
+                1 => true,
+                0 => false,
+                default => null,
+            };
+        }
+        if (is_string($raw)) {
+            return match (strtolower(trim($raw))) {
+                '1', 'true' => true,
+                '0', 'false' => false,
+                default => null,
+            };
+        }
+
+        return null;
+    }
+
+    private function normalizeVlanSetting($raw, ?int $defaultOnNull, string $errorCode, string $message): array
+    {
+        if ($raw === null) {
+            return ['ok' => true, 'value' => $defaultOnNull];
+        }
+
+        $vlan = null;
+        if (is_int($raw)) {
+            $vlan = $raw;
+        } elseif (is_string($raw)) {
+            $trimmed = trim($raw);
+            if ($trimmed === '' || !preg_match('/^\d+$/', $trimmed)) {
+                return ['ok' => false, 'error' => $this->error(422, $errorCode, $message)];
+            }
+            $vlan = (int)$trimmed;
+        } else {
+            return ['ok' => false, 'error' => $this->error(422, $errorCode, $message)];
+        }
+
+        if ($vlan < 0 || $vlan > 4094) {
+            return ['ok' => false, 'error' => $this->error(422, $errorCode, $message)];
+        }
+
+        return ['ok' => true, 'value' => $vlan];
+    }
+
+    private function normalizeOptionalKeyString($raw, int $maxLen, string $errorCode, string $message): array
+    {
+        if ($raw === null) {
+            return ['ok' => true, 'value' => null];
+        }
+        if (is_bool($raw) || !is_scalar($raw)) {
+            return ['ok' => false, 'error' => $this->error(422, $errorCode, $message)];
+        }
+        $str = (string)$raw;
+        if ($str === '') {
+            return ['ok' => true, 'value' => null];
+        }
+        if (strlen($str) > $maxLen) {
+            return ['ok' => false, 'error' => $this->error(422, $errorCode, $message)];
+        }
+
+        return ['ok' => true, 'value' => $str];
+    }
+
+    private function normalizeTrimmedString(
+        $raw,
+        int $minLen,
+        int $maxLen,
+        string $errorCode,
+        string $message,
+        ?string $defaultOnEmpty = null
+    ): array {
+        if ($raw === null) {
+            if ($defaultOnEmpty !== null) {
+                return ['ok' => true, 'value' => $defaultOnEmpty];
+            }
+            if ($minLen === 0) {
+                return ['ok' => true, 'value' => ''];
+            }
+
+            return ['ok' => false, 'error' => $this->error(422, $errorCode, $message)];
+        }
+        if (is_bool($raw) || !is_scalar($raw)) {
+            return ['ok' => false, 'error' => $this->error(422, $errorCode, $message)];
+        }
+
+        $str = trim((string)$raw);
+        if ($str === '') {
+            if ($defaultOnEmpty !== null) {
+                return ['ok' => true, 'value' => $defaultOnEmpty];
+            }
+            if ($minLen === 0) {
+                return ['ok' => true, 'value' => ''];
+            }
+
+            return ['ok' => false, 'error' => $this->error(422, $errorCode, $message)];
+        }
+
+        if (strlen($str) < $minLen || strlen($str) > $maxLen) {
+            return ['ok' => false, 'error' => $this->error(422, $errorCode, $message)];
+        }
+
+        return ['ok' => true, 'value' => $str];
+    }
+
+    private function normalizeRealmIdsInput($raw): array
+    {
+        if ($raw === null) {
+            return ['ok' => true, 'value' => []];
+        }
+        if (!is_array($raw)) {
+            return ['ok' => false, 'error' => $this->error(422, 'INVALID_REALM_IDS', 'realmIds must be an array of positive integer IDs.')];
+        }
+
+        $out = [];
+        foreach ($raw as $item) {
+            $rid = null;
+            if (is_int($item)) {
+                $rid = $item;
+            } elseif (is_string($item)) {
+                $trimmed = trim($item);
+                if ($trimmed === '' || !preg_match('/^\d+$/', $trimmed)) {
+                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_REALM_IDS', 'realmIds must contain only positive integer IDs.')];
+                }
+                $rid = (int)$trimmed;
+            } else {
+                return ['ok' => false, 'error' => $this->error(422, 'INVALID_REALM_IDS', 'realmIds must contain only positive integer IDs.')];
+            }
+
+            if ($rid <= 0) {
+                return ['ok' => false, 'error' => $this->error(422, 'INVALID_REALM_IDS', 'realmIds must contain only positive integer IDs.')];
+            }
+            $out[] = $rid;
+        }
+
+        $unique = array_values(array_unique($out));
+        sort($unique);
+
+        return ['ok' => true, 'value' => $unique];
+    }
+
+    private function normalizeDbSettingValue(string $settingName, string $raw): ?string
     {
         if ($settingName === 'ppsk_record_mac') {
-            if (is_bool($raw)) {
-                return $raw ? '1' : '0';
-            }
-            if (is_int($raw)) {
-                return $raw !== 0 ? '1' : '0';
-            }
-            $lower = strtolower(trim((string)$raw));
-            if ($lower === 'true' || $lower === '1') {
-                return '1';
-            }
-            if ($lower === 'false' || $lower === '0' || $lower === '') {
-                return '0';
-            }
+            $parsed = $this->normalizeStrictBoolean($raw);
+            return $parsed === null ? null : ($parsed ? '1' : '0');
         }
-
         if ($settingName === 'ppsk_default_vlan') {
-            return (string)(int)$raw;
+            $res = $this->normalizeVlanSetting($raw, null, 'INVALID_PPSK_DEFAULT_VLAN', '');
+            return ($res['ok'] && $res['value'] !== null) ? (string)$res['value'] : null;
         }
 
-        return (string)$raw;
+        return $raw === '' ? null : $raw;
     }
 
     private function normalizeIntList($raw): array
@@ -642,60 +915,37 @@ class MduDynamicClientService
         $existing,
         array $assignedRealms,
         array $existingSettings,
-        int $cloudId,
-        string $name,
-        int $active,
-        string $type,
-        array $requestedRealmIds,
-        array $payload
+        array $config
     ): bool {
-        $expectedCalledStationId = trim((string)($payload['calledStationId'] ?? ''));
-        $expectedTimezone = trim((string)($payload['timezone'] ?? 'UTC'));
-        if ($expectedTimezone === '') {
-            $expectedTimezone = 'UTC';
-        }
-        $expectedDefaultVlan = (array_key_exists('defaultVlan', $payload) && $payload['defaultVlan'] !== null && $payload['defaultVlan'] !== '')
-            ? (int)$payload['defaultVlan']
-            : 100;
-        $expectedDefaultKey = (array_key_exists('defaultKey', $payload) && $payload['defaultKey'] !== null)
-            ? (string)$payload['defaultKey']
-            : '';
-
-        if ((int)$existing->cloud_id !== $cloudId
-            || (string)$existing->name !== $name
-            || (int)$existing->active !== $active
-            || (string)$existing->type !== $type
-            || (string)$existing->calledstationid !== $expectedCalledStationId
-            || (string)$existing->timezone !== $expectedTimezone
-            || (int)$existing->default_vlan !== $expectedDefaultVlan
-            || (string)$existing->default_key !== $expectedDefaultKey
+        if ((int)$existing->cloud_id !== $config['cloudId']
+            || (string)$existing->name !== $config['name']
+            || (int)$existing->active !== $config['active']
+            || (string)$existing->type !== $config['type']
+            || (string)$existing->calledstationid !== $config['calledStationId']
+            || (string)$existing->timezone !== $config['timezone']
+            || (int)$existing->default_vlan !== $config['defaultVlan']
+            || (string)$existing->default_key !== $config['defaultKey']
         ) {
             return false;
         }
 
         $actualSorted = $this->normalizeIntList($assignedRealms);
-        $expectedSorted = $this->normalizeIntList($requestedRealmIds);
+        $expectedSorted = $this->normalizeIntList($config['realmIds']);
         if ($actualSorted !== $expectedSorted) {
             return false;
         }
 
-        $settingMap = [
-            'ppskDefaultVlan' => 'ppsk_default_vlan',
-            'ppskDefaultKey' => 'ppsk_default_key',
-            'ppskRecordMac' => 'ppsk_record_mac',
-        ];
-        foreach ($settingMap as $payloadKey => $settingName) {
-            $actualPresent = array_key_exists($settingName, $existingSettings);
-            $actualVal = $actualPresent ? $this->normalizeSettingValue($settingName, $existingSettings[$settingName]) : null;
-            $hasRequested = array_key_exists($payloadKey, $payload) && $payload[$payloadKey] !== null && $payload[$payloadKey] !== '';
-            if (!$hasRequested) {
-                if ($actualPresent && $actualVal !== '') {
+        foreach ($config['settings'] as $settingName => $expectedVal) {
+            $actualVal = array_key_exists($settingName, $existingSettings)
+                ? $this->normalizeDbSettingValue($settingName, $existingSettings[$settingName])
+                : null;
+            if ($expectedVal === null) {
+                if ($actualVal !== null) {
                     return false;
                 }
                 continue;
             }
-            $expectedVal = $this->normalizeSettingValue($settingName, $payload[$payloadKey]);
-            if (!$actualPresent || $actualVal !== $expectedVal) {
+            if ($actualVal !== $expectedVal) {
                 return false;
             }
         }

@@ -1178,7 +1178,21 @@ class CloudsController extends AppController {
                     $this->Aa->fail_no_rights();
                     return;
                 }
-                $this->{$level}->delete($entity);
+                if ($level === 'Clouds') {
+                    $cloudService = new \App\Service\Mdu\MduCloudService();
+                    $result = $cloudService->deleteCloudForLegacyUi((int)$entity->id);
+                    if (empty($result['body']['deleted'])) {
+                        $this->set([
+                            'success' => false,
+                            'message' => $result['body']['message'] ?? __('Could not delete Cloud.'),
+                            'errorCode' => $result['body']['errorCode'] ?? null,
+                        ]);
+                        $this->viewBuilder()->setOption('serialize', true);
+                        return;
+                    }
+                } else {
+                    $this->{$level}->delete($entity);
+                }
             }
         }
         $this->set(array(

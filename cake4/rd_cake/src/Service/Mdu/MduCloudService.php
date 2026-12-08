@@ -13,10 +13,17 @@ use Throwable;
 class MduCloudService
 {
     private MduServiceAuth $auth;
+    private MduNasService $nasService;
+    private MduCascadeDeletionHelper $cascadeHelper;
 
-    public function __construct(?MduServiceAuth $auth = null)
-    {
+    public function __construct(
+        ?MduServiceAuth $auth = null,
+        ?MduNasService $nasService = null,
+        ?MduCascadeDeletionHelper $cascadeHelper = null
+    ) {
         $this->auth = $auth ?? new MduServiceAuth();
+        $this->nasService = $nasService ?? new MduNasService($this->auth);
+        $this->cascadeHelper = $cascadeHelper ?? new MduCascadeDeletionHelper();
     }
 
     public function ensureCloud(array $payload, array $client): array
@@ -203,6 +210,20 @@ class MduCloudService
         if ($scopeError !== null) {
             return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
         }
+
+        return $this->performDeleteCloud($cloudId, $client);
+    }
+
+    /**
+     * Legacy ExtJS UI deletion entrypoint (after UI controller permission verification).
+     */
+    public function deleteCloudForLegacyUi(int $cloudId): array
+    {
+        return $this->performDeleteCloud($cloudId, null);
+    }
+
+    private function performDeleteCloud(int $cloudId, ?array $client): array
+    {
         if ($cloudId <= 0) {
             return $this->error(404, 'CLOUD_NOT_FOUND', 'Cloud not found.');
         }
@@ -211,72 +232,94 @@ class MduCloudService
         $clouds = $locator->get('Clouds');
         $conn = ConnectionManager::get('default');
 
-        return $this->runSerializableTransaction($conn, function () use ($conn, $clouds, $cloudId, $client) {
+        $txResult = $this->runSerializableTransaction($conn, function () use ($conn, $clouds, $cloudId, $client) {
             $entity = $clouds->find()
                 ->where(['Clouds.id' => $cloudId])
                 ->epilog('FOR UPDATE')
                 ->first();
             if (!$entity) {
-                return $this->error(404, 'CLOUD_NOT_FOUND', 'Cloud not found.');
+                return ['response' => $this->error(404, 'CLOUD_NOT_FOUND', 'Cloud not found.')];
             }
 
-            $lockedScopeError = $this->auth->checkCloudScope($client, (int)$entity->id);
-            if ($lockedScopeError !== null) {
-                return $this->error($lockedScopeError['status'], $lockedScopeError['errorCode'], $lockedScopeError['message']);
+            if ($client !== null) {
+                $lockedScopeError = $this->auth->checkCloudScope($client, (int)$entity->id);
+                if ($lockedScopeError !== null) {
+                    return ['response' => $this->error($lockedScopeError['status'], $lockedScopeError['errorCode'], $lockedScopeError['message'])];
+                }
             }
 
-            $dependencies = [
-                'realms' => $this->lockedDependencyCount($conn, 'realms', 'cloud_id', $cloudId),
-                'nas' => $this->lockedDependencyCount($conn, 'nas', 'cloud_id', $cloudId),
-                'dynamicClients' => $this->lockedDependencyCount($conn, 'dynamic_clients', 'cloud_id', $cloudId),
-                'permanentUsers' => $this->lockedDependencyCount($conn, 'permanent_users', 'cloud_id', $cloudId),
-            ];
-            $blocking = array_filter($dependencies, static fn(int $cnt): bool => $cnt > 0);
-            if ($blocking !== []) {
-                return [
-                    'status' => 409,
-                    'body' => [
-                        'success' => false,
-                        'errorCode' => 'CLOUD_HAS_DEPENDENCIES',
-                        'message' => 'Cannot delete Cloud while dependent Realms, NAS, Dynamic Clients, or Permanent Users exist.',
-                        'dependencies' => $blocking,
-                    ],
-                ];
+            $cascadeResult = $this->cascadeHelper->deleteCloudResourcesInTransaction($conn, $entity, $this->nasService);
+            if (isset($cascadeResult['blocked'])) {
+                return ['response' => $cascadeResult['blocked']];
             }
 
-            if (!$clouds->delete($entity)) {
-                throw new \RuntimeException('Failed to delete Cloud.');
-            }
-
-            return [
-                'status' => 200,
-                'body' => [
-                    'success' => true,
-                    'cloudId' => $cloudId,
-                    'deleted' => true,
-                ],
-            ];
+            return ['cascadeResult' => $cascadeResult];
         });
-    }
 
-    private function lockedDependencyCount($conn, string $table, string $column, int $parentId): int
-    {
-        $allowed = [
-            'realms' => 'cloud_id',
-            'nas' => 'cloud_id',
-            'dynamic_clients' => 'cloud_id',
-            'permanent_users' => 'cloud_id',
-        ];
-        if (!isset($allowed[$table]) || $allowed[$table] !== $column) {
-            throw new \InvalidArgumentException('Unsupported dependency check table.');
+        if (isset($txResult['response'])) {
+            return $txResult['response'];
         }
 
-        $row = $conn->execute(
-            sprintf('SELECT COUNT(*) AS cnt FROM `%s` WHERE `%s` = :parent_id LOCK IN SHARE MODE', $table, $column),
-            ['parent_id' => $parentId]
-        )->fetch('assoc');
+        $cascade = $txResult['cascadeResult'];
+        $syncTasks = $cascade['syncTasks'] ?? [];
+        $syncOutcome = $this->nasService->executePostDeleteSyncTasks($syncTasks);
 
-        return (int)($row['cnt'] ?? 0);
+        $commonMeta = [
+            'cloudId' => $cloudId,
+            'deleted' => true,
+            'dbPersisted' => true,
+            'deletedRealmsCount' => $cascade['deletedRealmsCount'],
+            'deletedDynamicClientsCount' => $cascade['deletedDynamicClientsCount'],
+            'deletedNasCount' => $cascade['deletedNasCount'],
+            'deletedPermanentUsersCount' => $cascade['deletedPermanentUsersCount'],
+            'deletedVouchersCount' => $cascade['deletedVouchersCount'],
+            'deletedDevicesCount' => $cascade['deletedDevicesCount'],
+            'disabledCrossCloudDynamicClientIds' => $cascade['disabledCrossCloudDynamicClientIds'],
+            'preservedCrossCloudDynamicClientIds' => $cascade['preservedCrossCloudDynamicClientIds'],
+        ];
+
+        if (!$syncOutcome['runtimeSynced']) {
+            $pendingIps = $syncOutcome['pendingSyncIps'];
+            $superseded = (bool)$syncOutcome['superseded'];
+            $allDisabled = (bool)$syncOutcome['allDisabled'];
+            $onlySuperseded = $pendingIps === [] && $superseded;
+
+            return [
+                'status' => 503,
+                'body' => array_merge($commonMeta, [
+                    'success' => false,
+                    'errorCode' => $onlySuperseded
+                        ? 'CONFIGURATION_SUPERSEDED'
+                        : ($allDisabled ? 'RUNTIME_SYNC_DISABLED' : 'RUNTIME_SYNC_FAILED'),
+                    'message' => $onlySuperseded
+                        ? 'Cloud and NAS records deleted, but FreeRADIUS runtime eviction was superseded by a concurrent operation.'
+                        : ($allDisabled
+                            ? 'Cloud and NAS records deleted from database, but FreeRADIUS runtime synchronization is disabled by configuration.'
+                            : 'Cloud and NAS records deleted from database, but FreeRADIUS runtime cache eviction failed for one or more IPs.'),
+                    'runtimeSynced' => false,
+                    'operational' => false,
+                    'operationalStatus' => $onlySuperseded ? 'CONFIGURATION_SUPERSEDED' : 'DEGRADED_SYNC_PENDING',
+                    'superseded' => $superseded,
+                    'runtimeSyncDisabled' => $syncOutcome['runtimeSyncDisabled'],
+                    'retryable' => !$onlySuperseded,
+                    'pendingSyncIps' => $pendingIps,
+                    'retryEndpoint' => '/api/v1/mdu/nas/sync/retry',
+                    'runtimeSync' => $syncOutcome['runtimeSync'],
+                ]),
+            ];
+        }
+
+        return [
+            'status' => 200,
+            'body' => array_merge($commonMeta, [
+                'success' => true,
+                'runtimeSynced' => true,
+                'operational' => true,
+                'operationalStatus' => 'OPERATIONAL',
+                'pendingSyncIps' => [],
+                'runtimeSync' => $syncOutcome['runtimeSync'],
+            ]),
+        ];
     }
 
     private function runSerializableTransaction($conn, callable $fn, int $maxAttempts = 3)

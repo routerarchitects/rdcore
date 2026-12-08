@@ -328,6 +328,7 @@ class RealmsController extends AppController{
         }
         		
 		$req_d		= $this->request->getData();
+        $realmService = new \App\Service\Mdu\MduRealmService();
 			
 	    if(isset($req_d['id'])){   //Single item delete       
             $entity     = $this->{$this->main_model}->get($req_d['id']);   
@@ -335,8 +336,16 @@ class RealmsController extends AppController{
                 $this->Aa->fail_no_rights();
                 return;
             }
-            $this->{$this->main_model}->delete($entity);
-
+            $result = $realmService->deleteRealmForLegacyUi((int)$entity->id);
+            if (empty($result['body']['deleted'])) {
+                $this->set([
+                    'success' => false,
+                    'message' => $result['body']['message'] ?? __('Could not delete Realm.'),
+                    'errorCode' => $result['body']['errorCode'] ?? null,
+                ]);
+                $this->viewBuilder()->setOption('serialize', true);
+                return;
+            }
         }else{
             $entities = [];
             foreach($req_d as $d){
@@ -348,7 +357,16 @@ class RealmsController extends AppController{
                 $entities[] = $entity;
             }
             foreach($entities as $entity){
-                $this->{$this->main_model}->delete($entity);
+                $result = $realmService->deleteRealmForLegacyUi((int)$entity->id);
+                if (empty($result['body']['deleted'])) {
+                    $this->set([
+                        'success' => false,
+                        'message' => $result['body']['message'] ?? __('Could not delete Realm.'),
+                        'errorCode' => $result['body']['errorCode'] ?? null,
+                    ]);
+                    $this->viewBuilder()->setOption('serialize', true);
+                    return;
+                }
             }
         }         
         $this->set([

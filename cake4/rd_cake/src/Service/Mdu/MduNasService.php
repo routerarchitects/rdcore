@@ -468,6 +468,94 @@ class MduNasService
     }
 
     /**
+     * Atomically delete all NAS rows belonging to a Cloud inside the caller's
+     * open transaction and enqueue DELETE runtime sync tasks before lock release.
+     *
+     * @return array{deletedNasCount:int,deletedNasIds:int[],deletedIps:string[],syncTasks:array<int,array{id:int,ip:string,syncGeneration:int}>}
+     */
+    public function deleteCloudNasInTransaction($conn, int $cloudId): array
+    {
+        $nasTable = TableRegistry::getTableLocator()->get('Nas');
+        $nasEntities = $nasTable->find()
+            ->where(['Nas.cloud_id' => $cloudId])
+            ->order(['Nas.id' => 'ASC'])
+            ->epilog('FOR UPDATE')
+            ->all()
+            ->toList();
+
+        $deletedNasIds = [];
+        $deletedIps = [];
+        $syncTasksById = [];
+
+        foreach ($nasEntities as $entity) {
+            $nasId = (int)$entity->id;
+            $ip = (string)$entity->nasname;
+
+            if (!$nasTable->delete($entity, ['atomic' => false])) {
+                throw new \RuntimeException(sprintf('Failed to delete NAS registration %d.', $nasId));
+            }
+
+            $deletedNasIds[] = $nasId;
+            if ($ip !== '') {
+                $deletedIps[] = $ip;
+                $taskRef = $this->upsertSyncTask($conn, $nasId, $cloudId, $ip, 'DELETE');
+                $syncTasksById[$taskRef['id']] = $taskRef;
+                foreach ($this->collectPendingTaskRefsForNas($conn, $nasId, $ip) as $pendingRef) {
+                    $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
+                }
+            } else {
+                foreach ($this->collectPendingTaskRefsForNas($conn, $nasId) as $pendingRef) {
+                    $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
+                }
+            }
+        }
+
+        return [
+            'deletedNasCount' => count($deletedNasIds),
+            'deletedNasIds' => $deletedNasIds,
+            'deletedIps' => array_values(array_unique($deletedIps)),
+            'syncTasks' => array_values($syncTasksById),
+        ];
+    }
+
+    /**
+     * Execute post-commit DELETE runtime sync tasks outside any DB lock/transaction.
+     *
+     * @param array<int, array{id:int,ip:string,syncGeneration:int}> $syncTasks
+     */
+    public function executePostDeleteSyncTasks(array $syncTasks): array
+    {
+        if ($syncTasks === []) {
+            return [
+                'runtimeSynced' => true,
+                'pendingSyncIps' => [],
+                'superseded' => false,
+                'runtimeSyncDisabled' => false,
+                'allDisabled' => false,
+                'runtimeSync' => [],
+            ];
+        }
+
+        $taskIds = array_map(static fn(array $t): int => (int)$t['id'], $syncTasks);
+        $syncResults = $this->executeSyncTasks($syncTasks);
+        $remainingFailed = array_values(array_filter(
+            $this->loadTasksByIds($taskIds),
+            static fn($t): bool => in_array((string)$t->status, ['PENDING', 'FAILED'], true)
+        ));
+        $pendingIps = array_values(array_map(static fn($t): string => (string)$t->ip_address, $remainingFailed));
+        $superseded = $this->hasSupersededSyncResult($syncResults);
+
+        return [
+            'runtimeSynced' => $pendingIps === [] && !$superseded,
+            'pendingSyncIps' => $pendingIps,
+            'superseded' => $superseded,
+            'runtimeSyncDisabled' => $this->hasDisabledSyncResult($syncResults),
+            'allDisabled' => $pendingIps !== [] && $this->areResultsDisabledOnly($syncResults),
+            'runtimeSync' => $syncResults,
+        ];
+    }
+
+    /**
      * Retry failed/pending runtime cache synchronization without repeating DB NAS writes.
      */
     public function retrySync(array $payload, array $client): array
