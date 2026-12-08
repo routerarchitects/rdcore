@@ -381,4 +381,167 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertSame('OWPROV_DISCONNECT', $endpoint['deliveryMethod']);
         $this->assertSame('ap-nat-01', $endpoint['details']['nasidentifier']);
     }
+
+    public function testDynamicClientRollbackOnRealmOrSettingsFailureAndNoFalseSuccess(): void
+    {
+        // Setup Realm under Seed Cloud 10
+        $realms = TableRegistry::getTableLocator()->get('Realms');
+        $realm = $realms->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'RD02-Realm-A', 't_c_content' => '']);
+        $realms->saveOrFail($realm);
+        $realm2 = $realms->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'RD02-Realm-B', 't_c_content' => '']);
+        $realms->saveOrFail($realm2);
+
+        // 1. Successful initial registration
+        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'name' => 'AP-RD02-Init',
+            'nasIdentifier' => 'ap-rd02-01',
+            'cloudId' => $this->cloud10Id,
+            'realmIds' => [(int)$realm->id],
+            'active' => true,
+            'type' => 'private_psk',
+            'ppskDefaultVlan' => '101',
+        ]));
+        $this->assertResponseCode(201);
+
+        // 2. Inject failure during syncRealms -> MUST NOT return 200 false success and MUST roll back name/type change
+        $dcrTable = TableRegistry::getTableLocator()->get('DynamicClientRealms');
+        $realmFailListener = function () {
+            throw new \RuntimeException('Simulated Realm sync failure');
+        };
+        $dcrTable->getEventManager()->on('Model.beforeSave', $realmFailListener);
+        try {
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+                'name' => 'AP-RD02-ShouldRollback',
+                'nasIdentifier' => 'ap-rd02-01',
+                'cloudId' => $this->cloud10Id,
+                'realmIds' => [(int)$realm2->id],
+                'active' => false,
+                'type' => 'private_psk',
+            ]));
+            $this->assertResponseCode(500);
+            $errBody = json_decode((string)$this->_response->getBody(), true);
+            $this->assertFalse($errBody['success']);
+            $this->assertSame('DYNAMIC_CLIENT_REGISTER_FAILED', $errBody['errorCode']);
+        } finally {
+            $dcrTable->getEventManager()->off('Model.beforeSave', $realmFailListener);
+        }
+
+        // Verify previous configuration was untouched (transaction rolled back cleanly)
+        $dc = TableRegistry::getTableLocator()->get('DynamicClients')
+            ->find()->where(['nasidentifier' => 'ap-rd02-01'])->firstOrFail();
+        $this->assertSame('AP-RD02-Init', (string)$dc->name);
+        $this->assertSame(1, (int)$dc->active);
+        $savedRealms = $dcrTable->find()->where(['dynamic_client_id' => $dc->id])->all()->extract('realm_id')->toList();
+        $this->assertSame([(int)$realm->id], array_map('intval', $savedRealms));
+
+        // 3. Inject failure during syncPpskSettings on BOTH existing and brand-new clients -> full rollback & 500
+        $dcsTable = TableRegistry::getTableLocator()->get('DynamicClientSettings');
+        $settingsFailListener = function () {
+            throw new \PDOException('Simulated PPSK settings failure');
+        };
+        $dcsTable->getEventManager()->on('Model.beforeSave', $settingsFailListener);
+        try {
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+                'name' => 'AP-RD02-SettingsFailExisting',
+                'nasIdentifier' => 'ap-rd02-01',
+                'cloudId' => $this->cloud10Id,
+                'realmIds' => [(int)$realm->id],
+                'ppskDefaultVlan' => '202',
+            ]));
+            $this->assertResponseCode(500);
+
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+                'name' => 'AP-RD02-NewRollback',
+                'nasIdentifier' => 'ap-rd02-new-fail',
+                'cloudId' => $this->cloud10Id,
+                'realmIds' => [(int)$realm->id],
+                'ppskDefaultVlan' => '202',
+            ]));
+            $this->assertResponseCode(500);
+        } finally {
+            $dcsTable->getEventManager()->off('Model.beforeSave', $settingsFailListener);
+        }
+
+        // Neither partial update nor new client was persisted
+        $dcAfter = TableRegistry::getTableLocator()->get('DynamicClients')
+            ->find()->where(['nasidentifier' => 'ap-rd02-01'])->firstOrFail();
+        $this->assertSame('AP-RD02-Init', (string)$dcAfter->name);
+        $this->assertFalse(
+            TableRegistry::getTableLocator()->get('DynamicClients')->exists(['nasidentifier' => 'ap-rd02-new-fail'])
+        );
+    }
+
+    public function testDynamicClientConcurrentRaceAndCrossCloudRealmAssociation(): void
+    {
+        // Create Cloud 20 with a Realm to verify cross-Cloud Realm association remains supported
+        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->post('/api/v1/mdu/clouds/ensure', json_encode([
+            'externalEntityId' => 'entity-rd02-cross',
+            'name' => 'Cross-Cloud-20',
+        ]));
+        $this->assertResponseCode(201);
+        $cloud20 = json_decode((string)$this->_response->getBody(), true);
+        $cloud20Id = (int)$cloud20['cloudId'];
+
+        $realms = TableRegistry::getTableLocator()->get('Realms');
+        $crossRealm = $realms->newEntity(['cloud_id' => $cloud20Id, 'name' => 'Shared-Campus-Realm', 't_c_content' => '']);
+        $realms->saveOrFail($crossRealm);
+        $crossRealmId = (int)$crossRealm->id;
+
+        // Valid cross-Cloud Realm association (Cloud 10 Dynamic Client associated with Cloud 20 Realm)
+        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'name' => 'AP-CrossCloud',
+            'nasIdentifier' => 'ap-cross-01',
+            'cloudId' => $this->cloud10Id,
+            'realmIds' => [$crossRealmId],
+            'active' => true,
+            'type' => 'private_psk',
+            'ppskDefaultVlan' => '150',
+        ]));
+        $this->assertResponseCode(201);
+
+        // Simulate concurrent SQLSTATE[23000]/1062 duplicate race on uk_dynamic_clients_nasidentifier_unique
+        $dcTable = TableRegistry::getTableLocator()->get('DynamicClients');
+        $dupListener = function () {
+            $e = new \PDOException('SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry');
+            $e->errorInfo = ['23000', 1062, "Duplicate entry 'ap-cross-01' for key 'uk_dynamic_clients_nasidentifier_unique'"];
+            throw $e;
+        };
+        $dcTable->getEventManager()->on('Model.beforeSave', $dupListener);
+        try {
+            // Matching effective config -> idempotent 200
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+                'name' => 'AP-CrossCloud',
+                'nasIdentifier' => 'ap-cross-01',
+                'cloudId' => $this->cloud10Id,
+                'realmIds' => [$crossRealmId],
+                'active' => true,
+                'type' => 'private_psk',
+                'ppskDefaultVlan' => '150',
+            ]));
+            $this->assertResponseCode(200);
+
+            // Conflicting concurrent payload (different realm or active/settings) -> 409 conflict (NOT 200)
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+                'name' => 'AP-CrossCloud-Changed',
+                'nasIdentifier' => 'ap-cross-01',
+                'cloudId' => $this->cloud10Id,
+                'realmIds' => [$crossRealmId],
+                'active' => true,
+                'type' => 'private_psk',
+            ]));
+            $this->assertResponseCode(409);
+            $conflictBody = json_decode((string)$this->_response->getBody(), true);
+            $this->assertSame('DYNAMIC_CLIENT_CONFLICT', $conflictBody['errorCode']);
+        } finally {
+            $dcTable->getEventManager()->off('Model.beforeSave', $dupListener);
+        }
+    }
 }
