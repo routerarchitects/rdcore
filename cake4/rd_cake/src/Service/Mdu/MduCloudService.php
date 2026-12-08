@@ -203,45 +203,102 @@ class MduCloudService
         if ($scopeError !== null) {
             return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
         }
-
-        $locator = TableRegistry::getTableLocator();
-        $clouds = $locator->get('Clouds');
-        $entity = $clouds->find()->where(['Clouds.id' => $cloudId])->first();
-        if (!$entity) {
+        if ($cloudId <= 0) {
             return $this->error(404, 'CLOUD_NOT_FOUND', 'Cloud not found.');
         }
 
-        $dependencies = [
-            'realms' => $locator->get('Realms')->find()->where(['cloud_id' => $cloudId])->count(),
-            'nas' => $locator->get('Nas')->find()->where(['cloud_id' => $cloudId])->count(),
-            'dynamicClients' => $locator->get('DynamicClients')->find()->where(['cloud_id' => $cloudId])->count(),
-            'permanentUsers' => $locator->get('PermanentUsers')->find()->where(['cloud_id' => $cloudId])->count(),
-        ];
-        $blocking = array_filter($dependencies, static fn(int $cnt): bool => $cnt > 0);
-        if ($blocking !== []) {
+        $locator = TableRegistry::getTableLocator();
+        $clouds = $locator->get('Clouds');
+        $conn = ConnectionManager::get('default');
+
+        return $this->runSerializableTransaction($conn, function () use ($conn, $clouds, $cloudId, $client) {
+            $entity = $clouds->find()
+                ->where(['Clouds.id' => $cloudId])
+                ->epilog('FOR UPDATE')
+                ->first();
+            if (!$entity) {
+                return $this->error(404, 'CLOUD_NOT_FOUND', 'Cloud not found.');
+            }
+
+            $lockedScopeError = $this->auth->checkCloudScope($client, (int)$entity->id);
+            if ($lockedScopeError !== null) {
+                return $this->error($lockedScopeError['status'], $lockedScopeError['errorCode'], $lockedScopeError['message']);
+            }
+
+            $dependencies = [
+                'realms' => $this->lockedDependencyCount($conn, 'realms', 'cloud_id', $cloudId),
+                'nas' => $this->lockedDependencyCount($conn, 'nas', 'cloud_id', $cloudId),
+                'dynamicClients' => $this->lockedDependencyCount($conn, 'dynamic_clients', 'cloud_id', $cloudId),
+                'permanentUsers' => $this->lockedDependencyCount($conn, 'permanent_users', 'cloud_id', $cloudId),
+            ];
+            $blocking = array_filter($dependencies, static fn(int $cnt): bool => $cnt > 0);
+            if ($blocking !== []) {
+                return [
+                    'status' => 409,
+                    'body' => [
+                        'success' => false,
+                        'errorCode' => 'CLOUD_HAS_DEPENDENCIES',
+                        'message' => 'Cannot delete Cloud while dependent Realms, NAS, Dynamic Clients, or Permanent Users exist.',
+                        'dependencies' => $blocking,
+                    ],
+                ];
+            }
+
+            if (!$clouds->delete($entity)) {
+                throw new \RuntimeException('Failed to delete Cloud.');
+            }
+
             return [
-                'status' => 409,
+                'status' => 200,
                 'body' => [
-                    'success' => false,
-                    'errorCode' => 'CLOUD_HAS_DEPENDENCIES',
-                    'message' => 'Cannot delete Cloud while dependent Realms, NAS, Dynamic Clients, or Permanent Users exist.',
-                    'dependencies' => $blocking,
+                    'success' => true,
+                    'cloudId' => $cloudId,
+                    'deleted' => true,
                 ],
             ];
-        }
+        });
+    }
 
-        if (!$clouds->delete($entity)) {
-            return $this->error(500, 'CLOUD_DELETE_FAILED', 'Failed to delete Cloud.');
-        }
-
-        return [
-            'status' => 200,
-            'body' => [
-                'success' => true,
-                'cloudId' => $cloudId,
-                'deleted' => true,
-            ],
+    private function lockedDependencyCount($conn, string $table, string $column, int $parentId): int
+    {
+        $allowed = [
+            'realms' => 'cloud_id',
+            'nas' => 'cloud_id',
+            'dynamic_clients' => 'cloud_id',
+            'permanent_users' => 'cloud_id',
         ];
+        if (!isset($allowed[$table]) || $allowed[$table] !== $column) {
+            throw new \InvalidArgumentException('Unsupported dependency check table.');
+        }
+
+        $row = $conn->execute(
+            sprintf('SELECT COUNT(*) AS cnt FROM `%s` WHERE `%s` = :parent_id LOCK IN SHARE MODE', $table, $column),
+            ['parent_id' => $parentId]
+        )->fetch('assoc');
+
+        return (int)($row['cnt'] ?? 0);
+    }
+
+    private function runSerializableTransaction($conn, callable $fn, int $maxAttempts = 3)
+    {
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            try {
+                return $conn->transactional($fn);
+            } catch (\PDOException $e) {
+                $sqlState = (string)($e->errorInfo[0] ?? $e->getCode());
+                $driverCode = (int)($e->errorInfo[1] ?? 0);
+                $retryable = $sqlState === '40001'
+                    || $driverCode === 1020
+                    || $driverCode === 1213
+                    || str_contains($e->getMessage(), '1020 Record has changed')
+                    || str_contains($e->getMessage(), '1213 Deadlock');
+                if (!$retryable || $attempt >= $maxAttempts) {
+                    throw $e;
+                }
+            }
+        }
+
+        return $conn->transactional($fn);
     }
 
     private function error(int $status, string $code, string $message, array $details = []): array

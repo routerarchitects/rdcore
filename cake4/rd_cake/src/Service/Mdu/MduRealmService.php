@@ -41,15 +41,20 @@ class MduRealmService
 
         $locator = TableRegistry::getTableLocator();
         $clouds = $locator->get('Clouds');
-        if (!$clouds->exists(['Clouds.id' => $cloudId])) {
-            return $this->error(404, 'CLOUD_NOT_FOUND', 'Target Cloud does not exist.');
-        }
-
         $realms = $locator->get('Realms');
         $conn = ConnectionManager::get('default');
 
         try {
-            return $conn->transactional(function () use ($locator, $realms, $cloudId, $name, $externalReference, $payload) {
+            return $this->runSerializableTransaction($conn, function () use ($locator, $clouds, $realms, $cloudId, $name, $externalReference, $payload) {
+                // Level 1 lock: parent Cloud (serialized with deleteCloud)
+                $lockedCloud = $clouds->find()
+                    ->where(['Clouds.id' => $cloudId])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$lockedCloud) {
+                    return $this->error(404, 'CLOUD_NOT_FOUND', 'Target Cloud does not exist.');
+                }
+
                 $existing = null;
                 if ($externalReference !== '') {
                     $existing = $realms->find()
@@ -57,6 +62,7 @@ class MduRealmService
                             'Realms.cloud_id' => $cloudId,
                             'Realms.external_reference' => $externalReference,
                         ])
+                        ->epilog('FOR UPDATE')
                         ->first();
                 } else {
                     $existing = $realms->find()
@@ -64,6 +70,7 @@ class MduRealmService
                             'Realms.cloud_id' => $cloudId,
                             'Realms.name' => $name,
                         ])
+                        ->epilog('FOR UPDATE')
                         ->first();
                 }
 
@@ -114,7 +121,7 @@ class MduRealmService
                 ];
             });
         } catch (Throwable $e) {
-            if ($externalReference !== '') {
+            if ($externalReference !== '' && $this->isDuplicateConstraintException($e)) {
                 $existing = $realms->find()
                     ->where(['Realms.cloud_id' => $cloudId, 'Realms.external_reference' => $externalReference])
                     ->first();
@@ -234,54 +241,63 @@ class MduRealmService
 
     public function deleteRealm(int $realmId, array $client): array
     {
-        $locator = TableRegistry::getTableLocator();
-        $realms = $locator->get('Realms');
-        $entity = $realms->find()->where(['Realms.id' => $realmId])->first();
-        if (!$entity) {
+        if ($realmId <= 0) {
             return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
         }
 
-        $scopeError = $this->auth->checkTenantScope($client, $realmId, (int)$entity->cloud_id);
-        if ($scopeError !== null) {
-            return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
-        }
+        $locator = TableRegistry::getTableLocator();
+        $realms = $locator->get('Realms');
+        $conn = ConnectionManager::get('default');
 
-        $deps = [
-            'mduCredentials' => $locator->get('MduCredentials')->find()->where(['realm_id' => $realmId])->count(),
-            'mduOccupancyFences' => $locator->get('MduOccupancyFences')->find()->where(['realm_id' => $realmId])->count(),
-            'permanentUsers' => $locator->get('PermanentUsers')->find()->where(['realm_id' => $realmId])->count(),
-            'dynamicClientRealms' => $locator->get('DynamicClientRealms')->find()->where(['realm_id' => $realmId])->count(),
-        ];
-        $blocking = array_filter($deps, static fn(int $cnt): bool => $cnt > 0);
-        if ($blocking !== []) {
-            return [
-                'status' => 409,
-                'body' => [
-                    'success' => false,
-                    'errorCode' => 'REALM_HAS_DEPENDENCIES',
-                    'message' => 'Cannot delete Realm while dependent credentials, fences, permanent users, or dynamic clients exist.',
-                    'dependencies' => $blocking,
-                ],
+        return $this->runSerializableTransaction($conn, function () use ($conn, $realms, $realmId, $client) {
+            $entity = $realms->find()
+                ->where(['Realms.id' => $realmId])
+                ->epilog('FOR UPDATE')
+                ->first();
+            if (!$entity) {
+                return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
+            }
+
+            $scopeError = $this->auth->checkTenantScope(
+                $client,
+                (int)$entity->id,
+                $entity->cloud_id !== null ? (int)$entity->cloud_id : null
+            );
+            if ($scopeError !== null) {
+                return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
+            }
+
+            $deps = [
+                'mduCredentials' => $this->lockedDependencyCount($conn, 'mdu_credentials', 'realm_id', $realmId),
+                'mduOccupancyFences' => $this->lockedDependencyCount($conn, 'mdu_occupancy_fences', 'realm_id', $realmId),
+                'permanentUsers' => $this->lockedDependencyCount($conn, 'permanent_users', 'realm_id', $realmId),
+                'dynamicClientRealms' => $this->lockedDependencyCount($conn, 'dynamic_client_realms', 'realm_id', $realmId),
             ];
-        }
+            $blocking = array_filter($deps, static fn(int $cnt): bool => $cnt > 0);
+            if ($blocking !== []) {
+                return [
+                    'status' => 409,
+                    'body' => [
+                        'success' => false,
+                        'errorCode' => 'REALM_HAS_DEPENDENCIES',
+                        'message' => 'Cannot delete Realm while dependent credentials, fences, permanent users, or dynamic clients exist.',
+                        'dependencies' => $blocking,
+                    ],
+                ];
+            }
 
-        if (!$realms->delete($entity)) {
-            return $this->error(500, 'REALM_DELETE_FAILED', 'Failed to delete Realm.');
-        }
+            if (!$realms->delete($entity)) {
+                throw new \RuntimeException('Failed to delete Realm.');
+            }
 
-        return ['status' => 200, 'body' => ['success' => true, 'realmId' => $realmId, 'deleted' => true]];
+            return ['status' => 200, 'body' => ['success' => true, 'realmId' => $realmId, 'deleted' => true]];
+        });
     }
 
     public function ensureSsid(int $realmId, array $payload, array $client): array
     {
-        $realms = TableRegistry::getTableLocator()->get('Realms');
-        $realm = $realms->find()->where(['Realms.id' => $realmId])->first();
-        if (!$realm) {
+        if ($realmId <= 0) {
             return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
-        }
-        $scopeError = $this->auth->checkTenantScope($client, $realmId, (int)$realm->cloud_id);
-        if ($scopeError !== null) {
-            return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
         }
 
         $ssidName = trim((string)($payload['name'] ?? ''));
@@ -289,38 +305,47 @@ class MduRealmService
             return $this->error(422, 'INVALID_SSID_NAME', 'SSID name is required and must be <= 32 characters.');
         }
 
-        $ssids = TableRegistry::getTableLocator()->get('RealmSsids');
-        $existing = $ssids->find()->where(['RealmSsids.realm_id' => $realmId, 'RealmSsids.name' => $ssidName])->first();
-        if ($existing) {
+        $locator = TableRegistry::getTableLocator();
+        $realms = $locator->get('Realms');
+        $ssids = $locator->get('RealmSsids');
+        $conn = ConnectionManager::get('default');
+
+        return $this->runSerializableTransaction($conn, function () use ($realms, $ssids, $realmId, $ssidName, $payload, $client) {
+            $realm = $realms->find()->where(['Realms.id' => $realmId])->epilog('FOR UPDATE')->first();
+            if (!$realm) {
+                return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
+            }
+            $scopeError = $this->auth->checkTenantScope($client, $realmId, $realm->cloud_id !== null ? (int)$realm->cloud_id : null);
+            if ($scopeError !== null) {
+                return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
+            }
+
+            $existing = $ssids->find()->where(['RealmSsids.realm_id' => $realmId, 'RealmSsids.name' => $ssidName])->first();
+            if ($existing) {
+                return [
+                    'status' => 200,
+                    'body' => ['success' => true, 'created' => false, 'realmSsidId' => (int)$existing->id, 'realmId' => $realmId, 'name' => (string)$existing->name],
+                ];
+            }
+
+            $entity = $ssids->newEntity([
+                'realm_id' => $realmId,
+                'name' => $ssidName,
+                'ssid_type' => (string)($payload['ssidType'] ?? 'standalone'),
+            ]);
+            $ssids->saveOrFail($entity);
+
             return [
-                'status' => 200,
-                'body' => ['success' => true, 'created' => false, 'realmSsidId' => (int)$existing->id, 'realmId' => $realmId, 'name' => (string)$existing->name],
+                'status' => 201,
+                'body' => ['success' => true, 'created' => true, 'realmSsidId' => (int)$entity->id, 'realmId' => $realmId, 'name' => (string)$entity->name],
             ];
-        }
-
-        $entity = $ssids->newEntity([
-            'realm_id' => $realmId,
-            'name' => $ssidName,
-            'ssid_type' => (string)($payload['ssidType'] ?? 'standalone'),
-        ]);
-        $ssids->saveOrFail($entity);
-
-        return [
-            'status' => 201,
-            'body' => ['success' => true, 'created' => true, 'realmSsidId' => (int)$entity->id, 'realmId' => $realmId, 'name' => (string)$entity->name],
-        ];
+        });
     }
 
     public function ensureVlan(int $realmId, array $payload, array $client): array
     {
-        $realms = TableRegistry::getTableLocator()->get('Realms');
-        $realm = $realms->find()->where(['Realms.id' => $realmId])->first();
-        if (!$realm) {
+        if ($realmId <= 0) {
             return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
-        }
-        $scopeError = $this->auth->checkTenantScope($client, $realmId, (int)$realm->cloud_id);
-        if ($scopeError !== null) {
-            return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
         }
 
         $vlan = (int)($payload['vlan'] ?? 0);
@@ -328,28 +353,43 @@ class MduRealmService
             return $this->error(422, 'INVALID_VLAN', 'vlan must be between 1 and 4094.');
         }
 
-        $vlans = TableRegistry::getTableLocator()->get('RealmVlans');
-        $existing = $vlans->find()->where(['RealmVlans.realm_id' => $realmId, 'RealmVlans.vlan' => $vlan])->first();
-        if ($existing) {
+        $locator = TableRegistry::getTableLocator();
+        $realms = $locator->get('Realms');
+        $vlans = $locator->get('RealmVlans');
+        $conn = ConnectionManager::get('default');
+
+        return $this->runSerializableTransaction($conn, function () use ($realms, $vlans, $realmId, $vlan, $payload, $client) {
+            $realm = $realms->find()->where(['Realms.id' => $realmId])->epilog('FOR UPDATE')->first();
+            if (!$realm) {
+                return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
+            }
+            $scopeError = $this->auth->checkTenantScope($client, $realmId, $realm->cloud_id !== null ? (int)$realm->cloud_id : null);
+            if ($scopeError !== null) {
+                return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
+            }
+
+            $existing = $vlans->find()->where(['RealmVlans.realm_id' => $realmId, 'RealmVlans.vlan' => $vlan])->first();
+            if ($existing) {
+                return [
+                    'status' => 200,
+                    'body' => ['success' => true, 'created' => false, 'realmVlanId' => (int)$existing->id, 'realmId' => $realmId, 'vlan' => (int)$existing->vlan, 'name' => (string)$existing->name],
+                ];
+            }
+
+            $vName = trim((string)($payload['name'] ?? ('VLAN-' . $vlan)));
+            $entity = $vlans->newEntity([
+                'realm_id' => $realmId,
+                'vlan' => $vlan,
+                'name' => substr($vName, 0, 100),
+                'comment' => substr(trim((string)($payload['comment'] ?? '')), 0, 255),
+            ]);
+            $vlans->saveOrFail($entity);
+
             return [
-                'status' => 200,
-                'body' => ['success' => true, 'created' => false, 'realmVlanId' => (int)$existing->id, 'realmId' => $realmId, 'vlan' => (int)$existing->vlan, 'name' => (string)$existing->name],
+                'status' => 201,
+                'body' => ['success' => true, 'created' => true, 'realmVlanId' => (int)$entity->id, 'realmId' => $realmId, 'vlan' => (int)$entity->vlan, 'name' => (string)$entity->name],
             ];
-        }
-
-        $vName = trim((string)($payload['name'] ?? ('VLAN-' . $vlan)));
-        $entity = $vlans->newEntity([
-            'realm_id' => $realmId,
-            'vlan' => $vlan,
-            'name' => substr($vName, 0, 100),
-            'comment' => substr(trim((string)($payload['comment'] ?? '')), 0, 255),
-        ]);
-        $vlans->saveOrFail($entity);
-
-        return [
-            'status' => 201,
-            'body' => ['success' => true, 'created' => true, 'realmVlanId' => (int)$entity->id, 'realmId' => $realmId, 'vlan' => (int)$entity->vlan, 'name' => (string)$entity->name],
-        ];
+        });
     }
 
     private function ensurePrerequisites($locator, $realm, array $payload): array
@@ -399,6 +439,67 @@ class MduRealmService
         }
 
         return $out;
+    }
+
+    private function lockedDependencyCount($conn, string $table, string $column, int $parentId): int
+    {
+        $allowed = [
+            'mdu_credentials' => 'realm_id',
+            'mdu_occupancy_fences' => 'realm_id',
+            'permanent_users' => 'realm_id',
+            'dynamic_client_realms' => 'realm_id',
+        ];
+        if (!isset($allowed[$table]) || $allowed[$table] !== $column) {
+            throw new \InvalidArgumentException('Unsupported dependency check table.');
+        }
+
+        $row = $conn->execute(
+            sprintf('SELECT COUNT(*) AS cnt FROM `%s` WHERE `%s` = :parent_id LOCK IN SHARE MODE', $table, $column),
+            ['parent_id' => $parentId]
+        )->fetch('assoc');
+
+        return (int)($row['cnt'] ?? 0);
+    }
+
+    private function runSerializableTransaction($conn, callable $fn, int $maxAttempts = 3)
+    {
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            try {
+                return $conn->transactional($fn);
+            } catch (\PDOException $e) {
+                $sqlState = (string)($e->errorInfo[0] ?? $e->getCode());
+                $driverCode = (int)($e->errorInfo[1] ?? 0);
+                $retryable = $sqlState === '40001'
+                    || $driverCode === 1020
+                    || $driverCode === 1213
+                    || str_contains($e->getMessage(), '1020 Record has changed')
+                    || str_contains($e->getMessage(), '1213 Deadlock');
+                if (!$retryable || $attempt >= $maxAttempts) {
+                    throw $e;
+                }
+            }
+        }
+
+        return $conn->transactional($fn);
+    }
+
+    private function isDuplicateConstraintException(Throwable $e): bool
+    {
+        for ($cur = $e; $cur !== null; $cur = $cur->getPrevious()) {
+            if ($cur instanceof \PDOException) {
+                $sqlState = (string)($cur->errorInfo[0] ?? $cur->getCode());
+                $driverCode = (int)($cur->errorInfo[1] ?? 0);
+                if ($sqlState === '23000' || $driverCode === 1062) {
+                    return true;
+                }
+            }
+            $msg = strtolower($cur->getMessage());
+            if (str_contains($msg, 'duplicate entry') || str_contains($msg, '1062') || str_contains($msg, 'unique constraint')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function error(int $status, string $code, string $message, array $details = []): array

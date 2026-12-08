@@ -379,10 +379,43 @@ class MduPpskService
 
         $intentHash = $this->buildIntentHash($operationType, $input, (int)$realm->id, (int)$realmVlan->id, (int)$realmVlan->vlan);
 
-        $conn->begin();
-        try {
-            // 1. Check matching replay / conflicting operationId BEFORE mutation-only guards.
-            $existingOp = $this->findOperationForUpdate($opsTable, $input['operationId']);
+        for ($attempt = 1; $attempt <= 3; $attempt++) {
+            $conn->begin();
+            try {
+                // Level 1 & Level 2 parent locks: serialize credential creation with deleteCloud / deleteRealm
+                if ($realm->cloud_id !== null) {
+                    $lockedCloud = $locator->get('Clouds')->find()
+                        ->where(['Clouds.id' => (int)$realm->cloud_id])
+                        ->epilog('FOR UPDATE')
+                        ->first();
+                    if (!$lockedCloud) {
+                        $conn->rollback();
+
+                        return $this->errorResult(422, 'REALM_NOT_FOUND', 'Target realm parent cloud no longer exists.');
+                    }
+                }
+
+                $lockedRealm = $realmsTable->find()
+                    ->where(['Realms.id' => (int)$realm->id])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$lockedRealm) {
+                    $conn->rollback();
+
+                    return $this->errorResult(422, 'REALM_NOT_FOUND', 'Target realm does not exist.');
+                }
+                $realm = $lockedRealm;
+
+                $lockedVlan = $this->resolveRealmVlan($realmVlansTable, (int)$realm->id, $input['realmVlanId'], $input['vlan']);
+                if (!$lockedVlan) {
+                    $conn->rollback();
+
+                    return $this->errorResult(422, 'VLAN_NOT_FOUND', 'Target apartment VLAN does not exist in realm.');
+                }
+                $realmVlan = $lockedVlan;
+
+                // 1. Check matching replay / conflicting operationId BEFORE mutation-only guards.
+                $existingOp = $this->findOperationForUpdate($opsTable, $input['operationId']);
             if ($existingOp !== null) {
                 return $this->handleExistingOperation($conn, $existingOp, $intentHash);
             }
@@ -862,18 +895,23 @@ class MduPpskService
                 ]),
             ]);
 
-            $conn->commit();
-        } catch (Throwable $e) {
-            if ($conn->inTransaction()) {
-                $conn->rollback();
-            }
-            if ($this->isUniqueConstraintViolation($e, 'uk_mdu_op_id')) {
-                $raced = $opsTable->find()->where(['operation_id' => $input['operationId']])->first();
-                if ($raced) {
-                    return $this->handleExistingOperation(null, $raced, $intentHash);
+                $conn->commit();
+                break;
+            } catch (Throwable $e) {
+                if ($conn->inTransaction()) {
+                    $conn->rollback();
                 }
+                if ($this->isUniqueConstraintViolation($e, 'uk_mdu_op_id')) {
+                    $raced = $opsTable->find()->where(['operation_id' => $input['operationId']])->first();
+                    if ($raced) {
+                        return $this->handleExistingOperation(null, $raced, $intentHash);
+                    }
+                }
+                if ($attempt < 3 && $this->isTransientSerializationException($e)) {
+                    continue;
+                }
+                throw $e;
             }
-            throw $e;
         }
 
         $body = $this->formatPpskOperationResponse($op, $fence, $credEntity);
@@ -1279,6 +1317,25 @@ class MduPpskService
         $msg = $e->getMessage();
 
         return str_contains($msg, '23000') && str_contains($msg, $indexName);
+    }
+
+    private function isTransientSerializationException(Throwable $e): bool
+    {
+        for ($cur = $e; $cur !== null; $cur = $cur->getPrevious()) {
+            if ($cur instanceof \PDOException) {
+                $sqlState = (string)($cur->errorInfo[0] ?? $cur->getCode());
+                $driverCode = (int)($cur->errorInfo[1] ?? 0);
+                if ($sqlState === '40001' || $driverCode === 1020 || $driverCode === 1213) {
+                    return true;
+                }
+            }
+            $msg = $cur->getMessage();
+            if (str_contains($msg, '1020 Record has changed') || str_contains($msg, '1213 Deadlock')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function parseUtcTime($value): ?FrozenTime

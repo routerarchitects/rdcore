@@ -446,7 +446,9 @@ class MduProvisioningControllerTest extends TestCase
         ]));
         $this->assertResponseCode(201);
 
-        // 2. Inject failure during syncRealms -> MUST NOT return 200 false success and MUST roll back name/type change
+        // 2. Inject failure during syncRealms on PATCH update -> rolls back name/active/realms cleanly
+        $dc = TableRegistry::getTableLocator()->get('DynamicClients')
+            ->find()->where(['nasidentifier' => 'ap-rd02-01'])->firstOrFail();
         $dcrTable = TableRegistry::getTableLocator()->get('DynamicClientRealms');
         $realmFailListener = function () {
             throw new \RuntimeException('Simulated Realm sync failure');
@@ -454,10 +456,8 @@ class MduProvisioningControllerTest extends TestCase
         $dcrTable->getEventManager()->on('Model.beforeSave', $realmFailListener);
         try {
             $this->setAuthRequest($this->cloud10Token);
-            $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            $this->patch('/api/v1/mdu/dynamic-clients/' . (int)$dc->id, json_encode([
                 'name' => 'AP-RD02-ShouldRollback',
-                'nasIdentifier' => 'ap-rd02-01',
-                'cloudId' => $this->cloud10Id,
                 'realmIds' => [(int)$realm2->id],
                 'active' => false,
                 'type' => 'private_psk',
@@ -465,20 +465,34 @@ class MduProvisioningControllerTest extends TestCase
             $this->assertResponseCode(500);
             $errBody = json_decode((string)$this->_response->getBody(), true);
             $this->assertFalse($errBody['success']);
-            $this->assertSame('DYNAMIC_CLIENT_REGISTER_FAILED', $errBody['errorCode']);
+            $this->assertSame('DYNAMIC_CLIENT_UPDATE_FAILED', $errBody['errorCode']);
+
+            // Also verify brand-new registration rolls back atomically on Realm failure
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+                'name' => 'AP-RD02-NewRealmFail',
+                'nasIdentifier' => 'ap-rd02-realm-fail',
+                'cloudId' => $this->cloud10Id,
+                'realmIds' => [(int)$realm2->id],
+                'type' => 'private_psk',
+            ]));
+            $this->assertResponseCode(500);
         } finally {
             $dcrTable->getEventManager()->off('Model.beforeSave', $realmFailListener);
         }
 
-        // Verify previous configuration was untouched (transaction rolled back cleanly)
+        // Verify previous configuration was untouched and failed new client was not persisted
         $dc = TableRegistry::getTableLocator()->get('DynamicClients')
             ->find()->where(['nasidentifier' => 'ap-rd02-01'])->firstOrFail();
         $this->assertSame('AP-RD02-Init', (string)$dc->name);
         $this->assertSame(1, (int)$dc->active);
         $savedRealms = $dcrTable->find()->where(['dynamic_client_id' => $dc->id])->all()->extract('realm_id')->toList();
         $this->assertSame([(int)$realm->id], array_map('intval', $savedRealms));
+        $this->assertFalse(
+            TableRegistry::getTableLocator()->get('DynamicClients')->exists(['nasidentifier' => 'ap-rd02-realm-fail'])
+        );
 
-        // 3. Inject failure during syncPpskSettings on BOTH existing and brand-new clients -> full rollback & 500
+        // 3. Inject failure during syncPpskSettings on PATCH existing and POST brand-new client -> full rollback & 500
         $dcsTable = TableRegistry::getTableLocator()->get('DynamicClientSettings');
         $settingsFailListener = function () {
             throw new \PDOException('Simulated PPSK settings failure');
@@ -486,11 +500,8 @@ class MduProvisioningControllerTest extends TestCase
         $dcsTable->getEventManager()->on('Model.beforeSave', $settingsFailListener);
         try {
             $this->setAuthRequest($this->cloud10Token);
-            $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            $this->patch('/api/v1/mdu/dynamic-clients/' . (int)$dc->id, json_encode([
                 'name' => 'AP-RD02-SettingsFailExisting',
-                'nasIdentifier' => 'ap-rd02-01',
-                'cloudId' => $this->cloud10Id,
-                'realmIds' => [(int)$realm->id],
                 'ppskDefaultVlan' => '202',
             ]));
             $this->assertResponseCode(500);
@@ -817,7 +828,21 @@ class MduProvisioningControllerTest extends TestCase
         $ppskKeyRow = $dcsTable->find()->where(['dynamic_client_id' => $dc2->id, 'name' => 'ppsk_default_key'])->firstOrFail();
         $this->assertSame('ExplicitPpskFallback#1', (string)$ppskKeyRow->value);
 
-        // 3. Ordinary repeated registration omitting defaultKey / ppskDefaultKey preserves existing keys
+        // 3. Strictly idempotent retry with matching keys returns 200; omitting keys on POST returns 409;
+        //    updating via PATCH omitting defaultKey / ppskDefaultKey preserves existing keys.
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'name' => 'AP-ExplicitDefaultKey',
+            'nasIdentifier' => 'ap-exp-def-02',
+            'cloudId' => $this->cloud10Id,
+            'realmIds' => [(int)$realm->id],
+            'type' => 'private_psk',
+            'defaultKey' => 'ExplicitLobbyKey#1',
+            'ppskDefaultKey' => 'ExplicitPpskFallback#1',
+            'ppskDefaultVlan' => '999',
+        ]));
+        $this->assertResponseCode(200);
+
         $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-ExplicitDefaultKey',
@@ -826,9 +851,17 @@ class MduProvisioningControllerTest extends TestCase
             'realmIds' => [(int)$realm->id],
             'type' => 'private_psk',
         ]));
+        $this->assertResponseCode(409);
+        $this->assertSame('DYNAMIC_CLIENT_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        $this->setAuthRequest($this->cloud10Token);
+        $this->patch('/api/v1/mdu/dynamic-clients/' . (int)$dc2->id, json_encode([
+            'name' => 'AP-ExplicitDefaultKey-Patched',
+        ]));
         $this->assertResponseCode(200);
 
         $dc2After = $dcTable->find()->where(['nasidentifier' => 'ap-exp-def-02'])->firstOrFail();
+        $this->assertSame('AP-ExplicitDefaultKey-Patched', (string)$dc2After->name);
         $this->assertSame('ExplicitLobbyKey#1', (string)$dc2After->default_key);
         $ppskKeyAfter = $dcsTable->find()->where(['dynamic_client_id' => $dc2After->id, 'name' => 'ppsk_default_key'])->firstOrFail();
         $this->assertSame('ExplicitPpskFallback#1', (string)$ppskKeyAfter->value);
@@ -1663,6 +1696,641 @@ PHP
             Configure::write('Mdu.nas.disableRuntimeSync', false);
             @unlink($workerScript);
             @unlink($evictLog);
+            @rmdir($tmpDir);
+        }
+    }
+
+    public function testNasRuntimeSyncPreEvictionGenerationCheck(): void
+    {
+        $syncTable = TableRegistry::getTableLocator()->get('MduNasRuntimeSyncs');
+        $dbCfg = ConnectionManager::getConfig('default');
+        $extPdo = new \PDO(
+            sprintf('mysql:host=%s;dbname=%s;charset=utf8', $dbCfg['host'], $dbCfg['database']),
+            $dbCfg['username'],
+            $dbCfg['password'],
+            [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
+        );
+
+        $countingSync = new class implements RadiusRuntimeSyncInterface {
+            public array $calls = [];
+            public bool $failNext = false;
+            public function evictClient(string $ipAddress): array
+            {
+                $this->calls[] = $ipAddress;
+                if ($this->failNext) {
+                    return ['ok' => false, 'status' => 'failed', 'alreadyAbsent' => false, 'exitCode' => 2, 'output' => 'simulated error'];
+                }
+                return ['ok' => true, 'status' => 'evicted', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => ''];
+            }
+        };
+
+        Configure::write('Mdu.nas.disableRuntimeSync', false);
+        Configure::write('Mdu.nas.runtimeSyncInstance', $countingSync);
+
+        try {
+            // Seed failing task so retrySync picks up taskRef (id, gen=1)
+            $countingSync->failNext = true;
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'PreCheck-NAS',
+                'publicIp' => '198.51.100.130',
+                'sharedSecret' => 'PreCheck1',
+            ]));
+            $this->assertResponseCode(503);
+            $nasId = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+            $countingSync->failNext = false;
+
+            // Create a multi-task retry scenario by adding a second failing IP
+            $countingSync->failNext = true;
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'PreCheck-NAS-2',
+                'publicIp' => '198.51.100.131',
+                'sharedSecret' => 'PreCheck2',
+            ]));
+            $this->assertResponseCode(503);
+            $countingSync->failNext = false;
+
+            // Hook triggered while evicting 198.51.100.130 modifies 198.51.100.131 BEFORE executeSyncTasks reaches it:
+            // First mutate 198.51.100.131's sync_generation -> 2 PENDING (superseded before eviction -> MUST skip eviction!)
+            $hookSupersededBefore = new class($extPdo) implements RadiusRuntimeSyncInterface {
+                public array $calls = [];
+                private \PDO $pdo;
+                public function __construct(\PDO $pdo)
+                {
+                    $this->pdo = $pdo;
+                }
+                public function evictClient(string $ipAddress): array
+                {
+                    $this->calls[] = $ipAddress;
+                    if ($ipAddress === '198.51.100.130') {
+                        $this->pdo->prepare(
+                            "UPDATE mdu_nas_runtime_syncs SET status = 'PENDING', sync_generation = sync_generation + 1 WHERE ip_address = '198.51.100.131'"
+                        )->execute();
+                    }
+                    return ['ok' => true, 'status' => 'evicted', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => ''];
+                }
+            };
+            Configure::write('Mdu.nas.runtimeSyncInstance', $hookSupersededBefore);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['cloudId' => $this->cloud10Id]));
+            $this->assertResponseCode(503);
+            $retryBody1 = json_decode((string)$this->_response->getBody(), true);
+            $this->assertSame(['198.51.100.130'], $hookSupersededBefore->calls);
+            $this->assertTrue($retryBody1['runtimeSync']['198.51.100.131']['superseded']);
+            $this->assertTrue($retryBody1['runtimeSync']['198.51.100.131']['skipped']);
+            $this->assertSame('PENDING', (string)$syncTable->find()->where(['ip_address' => '198.51.100.131'])->firstOrFail()->status);
+            $this->assertSame(1, (int)$syncTable->find()->where(['ip_address' => '198.51.100.131'])->firstOrFail()->attempts);
+
+            // Second: re-fail .130 and .131, then while evicting .130 have concurrent worker mark .131 SYNCED at same generation
+            // -> executeSyncTasks MUST skip redundant eviction on .131!
+            $extPdo->exec("UPDATE mdu_nas_runtime_syncs SET status = 'FAILED' WHERE ip_address IN ('198.51.100.130', '198.51.100.131')");
+            $hookAlreadySynced = new class($extPdo) implements RadiusRuntimeSyncInterface {
+                public array $calls = [];
+                private \PDO $pdo;
+                public function __construct(\PDO $pdo)
+                {
+                    $this->pdo = $pdo;
+                }
+                public function evictClient(string $ipAddress): array
+                {
+                    $this->calls[] = $ipAddress;
+                    if ($ipAddress === '198.51.100.130') {
+                        $this->pdo->prepare(
+                            "UPDATE mdu_nas_runtime_syncs SET status = 'SYNCED', last_error = NULL, synced_at = UTC_TIMESTAMP(6) WHERE ip_address = '198.51.100.131'"
+                        )->execute();
+                    }
+                    return ['ok' => true, 'status' => 'evicted', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => ''];
+                }
+            };
+            Configure::write('Mdu.nas.runtimeSyncInstance', $hookAlreadySynced);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['cloudId' => $this->cloud10Id]));
+            $this->assertResponseCode(200);
+            $retryBody2 = json_decode((string)$this->_response->getBody(), true);
+            $this->assertSame(['198.51.100.130'], $hookAlreadySynced->calls);
+            $this->assertTrue($retryBody2['runtimeSync']['198.51.100.131']['alreadySynced']);
+            $this->assertTrue($retryBody2['runtimeSync']['198.51.100.131']['skipped']);
+            $this->assertSame('already_synced', $retryBody2['runtimeSync']['198.51.100.131']['status']);
+
+            // Third: normal pending generation invokes evictClient(), and generation bumped during eviction still fenced
+            $countingSync->calls = [];
+            Configure::write('Mdu.nas.runtimeSyncInstance', $countingSync);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['sharedSecret' => 'PreCheck1New']));
+            $this->assertResponseCode(200);
+            $this->assertSame(['198.51.100.130'], $countingSync->calls);
+        } finally {
+            Configure::delete('Mdu.nas.runtimeSyncInstance');
+            Configure::write('Mdu.nas.disableRuntimeSync', false);
+        }
+    }
+
+    public function testDynamicClientStrictIdempotencyAndConcurrentRegistration(): void
+    {
+        $realms = TableRegistry::getTableLocator()->get('Realms');
+        $realmA = $realms->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'RD0905-Realm-A', 't_c_content' => '']);
+        $realmB = $realms->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'RD0905-Realm-B', 't_c_content' => '']);
+        $realms->saveOrFail($realmA);
+        $realms->saveOrFail($realmB);
+        $realmAId = (int)$realmA->id;
+        $realmBId = (int)$realmB->id;
+
+        $clouds = TableRegistry::getTableLocator()->get('Clouds');
+        $cloud20 = $clouds->newEntity(['name' => 'RD0905-Cloud-20', 'external_entity_id' => 'rd0905-c20', 'description' => 'C20']);
+        $clouds->saveOrFail($cloud20);
+        $cloud20Id = (int)$cloud20->id;
+        $crossRealm = $realms->newEntity(['cloud_id' => $cloud20Id, 'name' => 'RD0905-CrossRealm', 't_c_content' => '']);
+        $realms->saveOrFail($crossRealm);
+        $crossRealmId = (int)$crossRealm->id;
+
+        $basePayload = [
+            'cloudId' => $this->cloud10Id,
+            'name' => 'AP-Strict-Idemp',
+            'nasIdentifier' => 'ap-strict-01',
+            'active' => true,
+            'type' => 'private_psk',
+            'realmIds' => [$realmBId, $crossRealmId, $realmAId],
+            'availableForAll' => false,
+            'calledStationId' => 'AA-BB-CC-DD-EE-01',
+            'timezone' => 'Asia/Kolkata',
+            'defaultVlan' => 110,
+            'defaultKey' => 'LobbyFallback#1',
+            'ppskDefaultVlan' => '210',
+            'ppskDefaultKey' => 'PpskFallback#1',
+            'ppskRecordMac' => true,
+        ];
+
+        // 1. Initial registration -> 201 Created (cross-Cloud Realm included)
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode($basePayload));
+        $this->assertResponseCode(201);
+        $created = json_decode((string)$this->_response->getBody(), true);
+        $dcId = (int)$created['dynamicClientId'];
+        $this->assertTrue($created['created']);
+
+        // 2. Identical retry with reordered realmIds -> 200 OK without DB mutations
+        $reordered = $basePayload;
+        $reordered['realmIds'] = [$crossRealmId, $realmAId, $realmBId, $realmAId];
+        $reordered['ppskRecordMac'] = '1';
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode($reordered));
+        $this->assertResponseCode(200);
+        $replay = json_decode((string)$this->_response->getBody(), true);
+        $this->assertFalse($replay['created']);
+        $this->assertSame($dcId, (int)$replay['dynamicClientId']);
+
+        // 3. Conflicting registration payloads across every field -> 409 DYNAMIC_CLIENT_CONFLICT with zero DB mutation
+        $conflictMutations = [
+            ['name' => 'AP-Strict-Renamed'],
+            ['active' => false],
+            ['type' => 'hotspot'],
+            ['realmIds' => [$realmAId]],
+            ['availableForAll' => true, 'realmIds' => []],
+            ['calledStationId' => 'AA-BB-CC-DD-EE-99'],
+            ['timezone' => 'UTC'],
+            ['defaultVlan' => 120],
+            ['defaultKey' => 'OtherFallback#2'],
+            ['ppskDefaultVlan' => '220'],
+            ['ppskDefaultKey' => 'OtherPpsk#2'],
+            ['ppskRecordMac' => false],
+        ];
+        foreach ($conflictMutations as $diff) {
+            $bad = array_merge($basePayload, $diff);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/dynamic-clients/register', json_encode($bad));
+            $this->assertResponseCode(409);
+            $this->assertSame('DYNAMIC_CLIENT_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+        }
+        // Omitted optional key compared against configured values -> 409 DYNAMIC_CLIENT_CONFLICT
+        $omittedDefaultKey = $basePayload;
+        unset($omittedDefaultKey['defaultKey']);
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode($omittedDefaultKey));
+        $this->assertResponseCode(409);
+
+        // Cross-Cloud nasIdentifier conflict -> 409 NAS_IDENTIFIER_CONFLICT
+        $this->setAuthRequest($this->adminProvToken);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode(array_merge($basePayload, ['cloudId' => $cloud20Id])));
+        $this->assertResponseCode(409);
+        $this->assertSame('NAS_IDENTIFIER_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // 4. PATCH & PUT modify Dynamic Client cleanly; subsequent stale POST retry returns 409 and never overwrites
+        $this->setAuthRequest($this->cloud10Token);
+        $this->patch('/api/v1/mdu/dynamic-clients/' . $dcId, json_encode([
+            'name' => 'AP-Strict-Patched',
+            'ppskDefaultVlan' => '310',
+        ]));
+        $this->assertResponseCode(200);
+
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode($basePayload));
+        $this->assertResponseCode(409);
+
+        $this->setAuthRequest($this->cloud10Token);
+        $this->put('/api/v1/mdu/dynamic-clients/' . $dcId, json_encode([
+            'ppskDefaultKey' => 'UpdatedViaPut#9',
+        ]));
+        $this->assertResponseCode(200);
+
+        $dcTable = TableRegistry::getTableLocator()->get('DynamicClients');
+        $dcsTable = TableRegistry::getTableLocator()->get('DynamicClientSettings');
+        $dcCheck = $dcTable->find()->where(['id' => $dcId])->firstOrFail();
+        $this->assertSame('AP-Strict-Patched', (string)$dcCheck->name);
+        $this->assertSame('UpdatedViaPut#9', (string)$dcsTable->find()->where(['dynamic_client_id' => $dcId, 'name' => 'ppsk_default_key'])->firstOrFail()->value);
+
+        // 5. Real concurrent registrations across independent DB connections (proc_open)
+        $tmpDir = sys_get_temp_dir() . '/mdu_dc_conc_' . uniqid('', true);
+        mkdir($tmpDir, 0777, true);
+        $workerScript = $tmpDir . '/dc_worker.php';
+        file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\nrequire " . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n" . <<<'PHP'
+use App\Service\Mdu\MduDynamicClientService;
+$payload = json_decode($argv[1], true);
+$client = json_decode($argv[2], true);
+$svc = new MduDynamicClientService();
+echo json_encode($svc->registerDynamicClient($payload, $client));
+PHP
+        );
+        $spawnDc = static function (array $payload, array $client) use ($workerScript) {
+            $proc = proc_open(
+                ['php', $workerScript, json_encode($payload), json_encode($client)],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes
+            );
+            fclose($pipes[0]);
+            return ['proc' => $proc, 'stdout' => $pipes[1], 'stderr' => $pipes[2]];
+        };
+        $collectDc = function (array $h): array {
+            $out = stream_get_contents($h['stdout']);
+            $err = stream_get_contents($h['stderr']);
+            fclose($h['stdout']);
+            fclose($h['stderr']);
+            $code = proc_close($h['proc']);
+            $this->assertSame(0, $code, $err . ' / ' . $out);
+            return json_decode((string)$out, true);
+        };
+        $cloud10Client = ['id' => 'c10', 'scopes' => ['*'], 'cloudId' => $this->cloud10Id, 'realmId' => null];
+        $adminClient = ['id' => 'adm', 'scopes' => ['*'], 'cloudId' => null, 'realmId' => null];
+
+        try {
+            // Two concurrent equivalent registrations -> 1 row, [200, 201]
+            $samePayload = [
+                'cloudId' => $this->cloud10Id,
+                'name' => 'AP-Conc-Eq',
+                'nasIdentifier' => 'ap-conc-eq-01',
+                'realmIds' => [$realmAId, $realmBId],
+                'type' => 'private_psk',
+            ];
+            $p1 = $spawnDc($samePayload, $cloud10Client);
+            $p2 = $spawnDc(array_merge($samePayload, ['realmIds' => [$realmBId, $realmAId]]), $cloud10Client);
+            $r1 = $collectDc($p1);
+            $r2 = $collectDc($p2);
+            $st = [$r1['status'], $r2['status']];
+            sort($st);
+            $this->assertSame([200, 201], $st);
+            $this->assertSame(1, $dcTable->find()->where(['nasidentifier' => 'ap-conc-eq-01'])->count());
+
+            // Two concurrent conflicting registrations (same Cloud) -> 1 created (201), 1 conflict (409)
+            $conf1 = $spawnDc([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'AP-Conc-Diff-A',
+                'nasIdentifier' => 'ap-conc-diff-01',
+                'realmIds' => [$realmAId],
+                'ppskDefaultVlan' => '111',
+            ], $cloud10Client);
+            $conf2 = $spawnDc([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'AP-Conc-Diff-B',
+                'nasIdentifier' => 'ap-conc-diff-01',
+                'realmIds' => [$realmBId],
+                'ppskDefaultVlan' => '222',
+            ], $cloud10Client);
+            $cr1 = $collectDc($conf1);
+            $cr2 = $collectDc($conf2);
+            $cst = [$cr1['status'], $cr2['status']];
+            sort($cst);
+            $this->assertSame([201, 409], $cst);
+            $this->assertSame(1, $dcTable->find()->where(['nasidentifier' => 'ap-conc-diff-01'])->count());
+
+            // Two concurrent conflicting registrations (different Clouds) -> 1 created (201), 1 conflict (409)
+            $x1 = $spawnDc([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'AP-Conc-X10',
+                'nasIdentifier' => 'ap-conc-xcloud-01',
+                'realmIds' => [$realmAId],
+            ], $adminClient);
+            $x2 = $spawnDc([
+                'cloudId' => $cloud20Id,
+                'name' => 'AP-Conc-X20',
+                'nasIdentifier' => 'ap-conc-xcloud-01',
+                'realmIds' => [$crossRealmId],
+            ], $adminClient);
+            $xr1 = $collectDc($x1);
+            $xr2 = $collectDc($x2);
+            $xst = [$xr1['status'], $xr2['status']];
+            sort($xst);
+            $this->assertSame([201, 409], $xst);
+            $this->assertSame(1, $dcTable->find()->where(['nasidentifier' => 'ap-conc-xcloud-01'])->count());
+        } finally {
+            @unlink($workerScript);
+            @rmdir($tmpDir);
+        }
+    }
+
+    public function testCloudAndRealmDeletionConcurrencyAndDependencyProtection(): void
+    {
+        $clouds = TableRegistry::getTableLocator()->get('Clouds');
+        $realms = TableRegistry::getTableLocator()->get('Realms');
+        $nasTable = TableRegistry::getTableLocator()->get('Nas');
+        $dcTable = TableRegistry::getTableLocator()->get('DynamicClients');
+        $dcrTable = TableRegistry::getTableLocator()->get('DynamicClientRealms');
+        $puTable = TableRegistry::getTableLocator()->get('PermanentUsers');
+        $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+        $credsTable = TableRegistry::getTableLocator()->get('MduCredentials');
+
+        $dbCfg = ConnectionManager::getConfig('default');
+        $pdo = new \PDO(
+            sprintf('mysql:host=%s;dbname=%s;charset=utf8', $dbCfg['host'], $dbCfg['database']),
+            $dbCfg['username'],
+            $dbCfg['password'],
+            [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
+        );
+
+        // 1. Verify Cloud deletion fails with 409 for EACH protected dependency table:
+        //    realms, nas, dynamic_clients, permanent_users
+        foreach (['realm', 'nas', 'dc', 'pu'] as $depType) {
+            $c = $clouds->newEntity(['name' => 'Dep-Cloud-' . $depType, 'external_entity_id' => 'dep-c-' . $depType, 'description' => 'Dep']);
+            $clouds->saveOrFail($c);
+            $cid = (int)$c->id;
+            if ($depType === 'realm') {
+                $realms->saveOrFail($realms->newEntity(['cloud_id' => $cid, 'name' => 'Dep-Realm-' . $cid, 't_c_content' => '']));
+            } elseif ($depType === 'nas') {
+                $nasTable->saveOrFail($nasTable->newEntity(['cloud_id' => $cid, 'nasname' => '198.51.100.210', 'shortname' => 'DepNas', 'secret' => 'Sec', 'active' => 1]));
+            } elseif ($depType === 'dc') {
+                $dcTable->saveOrFail($dcTable->newEntity(['cloud_id' => $cid, 'name' => 'DepDC', 'nasidentifier' => 'dep-dc-' . $cid, 'active' => 1, 'type' => 'private_psk']));
+            } else {
+                $puTable->saveOrFail($puTable->newEntity(['cloud_id' => $cid, 'realm_id' => 1, 'username' => 'dep-pu-' . $cid, 'password' => 'p', 'token' => '', 'auth_type' => 'sql', 'active' => 1, 'admin_state' => 'active', 'ppsk' => 'DepPpsk1']));
+            }
+
+            $this->setAuthRequest($this->adminProvToken);
+            $this->delete('/api/v1/mdu/clouds/' . $cid);
+            $this->assertResponseCode(409);
+            $this->assertSame('CLOUD_HAS_DEPENDENCIES', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+        }
+
+        // Empty Cloud deletes cleanly
+        $emptyCloud = $clouds->newEntity(['name' => 'Empty-Cloud', 'external_entity_id' => 'empty-c-1', 'description' => 'Empty']);
+        $clouds->saveOrFail($emptyCloud);
+        $this->setAuthRequest($this->adminProvToken);
+        $this->delete('/api/v1/mdu/clouds/' . (int)$emptyCloud->id);
+        $this->assertResponseCode(200);
+
+        // 2. Verify Realm deletion fails with 409 for EACH protected dependency table:
+        //    mdu_credentials, mdu_occupancy_fences, permanent_users, dynamic_client_realms
+        foreach (['cred', 'fence', 'pu', 'dcr'] as $rDepType) {
+            $r = $realms->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'Dep-R-' . $rDepType, 't_c_content' => '']);
+            $realms->saveOrFail($r);
+            $rid = (int)$r->id;
+            if ($rDepType === 'cred') {
+                $credsTable->saveOrFail($credsTable->newEntity([
+                    'credential_ref' => 'cred_dep_' . $rid,
+                    'occupancy_id' => 'occ_dep_c_' . $rid,
+                    'access_generation' => 1,
+                    'username' => 'depcred_' . $rid,
+                    'permanent_user_id' => 1,
+                    'realm_id' => $rid,
+                    'realm_vlan_id' => 1,
+                    'vlan' => 100,
+                    'ppsk_ciphertext' => 'ct',
+                    'ppsk_iv' => 'iv',
+                    'ppsk_tag' => 'tag',
+                    'ppsk_hmac' => 'hmac_' . $rid,
+                    'key_version' => 1,
+                    'status' => 'ACTIVE',
+                    'created_operation_id' => 'op_dep_' . $rid,
+                ]));
+            } elseif ($rDepType === 'fence') {
+                $fencesTable->saveOrFail($fencesTable->newEntity([
+                    'occupancy_id' => 'occ_dep_f_' . $rid,
+                    'authorization_state' => 'AUTHORIZED',
+                    'access_generation' => 1,
+                    'realm_id' => $rid,
+                ]));
+            } elseif ($rDepType === 'pu') {
+                $puTable->saveOrFail($puTable->newEntity(['cloud_id' => $this->cloud10Id, 'realm_id' => $rid, 'username' => 'dep-r-pu-' . $rid, 'password' => 'p', 'token' => '', 'auth_type' => 'sql', 'active' => 1, 'admin_state' => 'active', 'ppsk' => 'DepRPpsk1']));
+            } else {
+                $dcForR = $dcTable->saveOrFail($dcTable->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'DepDCR-' . $rid, 'nasidentifier' => 'dep-dcr-' . $rid, 'active' => 1, 'type' => 'private_psk']));
+                $dcrTable->saveOrFail($dcrTable->newEntity(['dynamic_client_id' => (int)$dcForR->id, 'realm_id' => $rid]));
+            }
+
+            $this->setAuthRequest($this->adminProvToken);
+            $this->delete('/api/v1/mdu/realms/' . $rid);
+            $this->assertResponseCode(409);
+            $this->assertSame('REALM_HAS_DEPENDENCIES', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+        }
+
+        // Unreferenced Realm deletes cleanly
+        $emptyRealm = $realms->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'Empty-Realm', 't_c_content' => '']);
+        $realms->saveOrFail($emptyRealm);
+        $this->setAuthRequest($this->adminProvToken);
+        $this->delete('/api/v1/mdu/realms/' . (int)$emptyRealm->id);
+        $this->assertResponseCode(200);
+
+        // 3. Real concurrent parent-deletion vs dependent-creation tests using independent DB connections (proc_open + PDO lock barriers)
+        $tmpDir = sys_get_temp_dir() . '/mdu_del_conc_' . uniqid('', true);
+        mkdir($tmpDir, 0777, true);
+        $workerScript = $tmpDir . '/del_worker.php';
+        file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\nrequire " . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n" . <<<'PHP'
+use App\Service\Mdu\MduCloudService;
+use App\Service\Mdu\MduDynamicClientService;
+use App\Service\Mdu\MduNasService;
+use App\Service\Mdu\MduPpskService;
+use App\Service\Mdu\MduRealmService;
+use App\Service\Mdu\RadiusRuntimeSyncInterface;
+use Cake\Core\Configure;
+
+$op = $argv[1];
+$id = (int)$argv[2];
+$payload = json_decode($argv[3], true);
+$client = json_decode($argv[4], true);
+
+Configure::write('Mdu.nas.disableRuntimeSync', false);
+$mockSync = new class implements RadiusRuntimeSyncInterface {
+    public function evictClient(string $ipAddress): array
+    {
+        return ['ok' => true, 'status' => 'evicted', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => ''];
+    }
+};
+
+if ($op === 'delete_cloud') {
+    $res = (new MduCloudService())->deleteCloud($id, $client);
+} elseif ($op === 'delete_realm') {
+    $res = (new MduRealmService())->deleteRealm($id, $client);
+} elseif ($op === 'ensure_realm') {
+    $res = (new MduRealmService())->ensureRealm($payload, $client);
+} elseif ($op === 'register_nas') {
+    $res = (new MduNasService(null, $mockSync))->registerNas($payload, $client);
+} elseif ($op === 'register_dc') {
+    $res = (new MduDynamicClientService())->registerDynamicClient($payload, $client);
+} elseif ($op === 'ensure_ppsk') {
+    $res = (new MduPpskService())->ensureActive($payload, $client);
+} else {
+    throw new \InvalidArgumentException('Unknown op: ' . $op);
+}
+echo json_encode($res);
+PHP
+        );
+
+        $spawn = static function (string $op, int $id, array $payload, array $client) use ($workerScript) {
+            $proc = proc_open(
+                ['php', $workerScript, $op, (string)$id, json_encode($payload), json_encode($client)],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes
+            );
+            fclose($pipes[0]);
+            return ['proc' => $proc, 'stdout' => $pipes[1], 'stderr' => $pipes[2]];
+        };
+        $collect = function (array $h): array {
+            $out = stream_get_contents($h['stdout']);
+            $err = stream_get_contents($h['stderr']);
+            fclose($h['stdout']);
+            fclose($h['stderr']);
+            $code = proc_close($h['proc']);
+            $this->assertSame(0, $code, $err . ' / ' . $out);
+            return json_decode((string)$out, true);
+        };
+        $adminClient = ['id' => 'adm', 'scopes' => ['*'], 'cloudId' => null, 'realmId' => null];
+
+        try {
+            // (a) Concurrent deleteCloud vs ensureRealm (ensureRealm starts while parent lock is held by creator -> deleteCloud MUST return 409;
+            //     and when deleteCloud commits first -> ensureRealm MUST return 404, zero orphans!)
+            $cRealmRace = $clouds->saveOrFail($clouds->newEntity(['name' => 'Conc-C-Realm', 'external_entity_id' => 'conc-c-r1', 'description' => 'R']));
+            $cRealmRaceId = (int)$cRealmRace->id;
+            $pdo->beginTransaction();
+            $pdo->prepare('SELECT id FROM clouds WHERE id = ? FOR UPDATE')->execute([$cRealmRaceId]);
+            $wDelCloud = $spawn('delete_cloud', $cRealmRaceId, [], $adminClient);
+            usleep(160000);
+            $pdo->prepare("INSERT INTO realms (cloud_id, name, t_c_content, created, modified) VALUES (?, ?, '', NOW(), NOW())")
+                ->execute([$cRealmRaceId, 'Conc-R-First-' . $cRealmRaceId]);
+            $pdo->commit();
+            $delCloudRes = $collect($wDelCloud);
+            $this->assertSame(409, $delCloudRes['status']);
+            $this->assertSame('CLOUD_HAS_DEPENDENCIES', $delCloudRes['body']['errorCode']);
+
+            // Reverse order: deleteCloud commits first -> ensureRealm MUST see 404 CLOUD_NOT_FOUND
+            $cRealmDelFirst = $clouds->saveOrFail($clouds->newEntity(['name' => 'Conc-C-DelFirst', 'external_entity_id' => 'conc-c-r2', 'description' => 'R2']));
+            $cRealmDelFirstId = (int)$cRealmDelFirst->id;
+            $pdo->beginTransaction();
+            $pdo->prepare('SELECT id FROM clouds WHERE id = ? FOR UPDATE')->execute([$cRealmDelFirstId]);
+            $wEnsureRealm = $spawn('ensure_realm', 0, ['cloudId' => $cRealmDelFirstId, 'name' => 'Should-Fail-After-Del'], $adminClient);
+            usleep(160000);
+            $pdo->prepare('DELETE FROM clouds WHERE id = ?')->execute([$cRealmDelFirstId]);
+            $pdo->commit();
+            $ensureRealmRes = $collect($wEnsureRealm);
+            $this->assertSame(404, $ensureRealmRes['status']);
+            $this->assertSame('CLOUD_NOT_FOUND', $ensureRealmRes['body']['errorCode']);
+            $this->assertSame(0, $realms->find()->where(['cloud_id' => $cRealmDelFirstId])->count());
+
+            // (b) Concurrent deleteCloud vs registerNas & registerDynamicClient:
+            //     deleteCloud commits first -> NAS / DC registration fails 404 with zero orphans!
+            $cInfraDel = $clouds->saveOrFail($clouds->newEntity(['name' => 'Conc-C-Infra', 'external_entity_id' => 'conc-c-inf', 'description' => 'Inf']));
+            $cInfraId = (int)$cInfraDel->id;
+            $pdo->beginTransaction();
+            $pdo->prepare('SELECT id FROM clouds WHERE id = ? FOR UPDATE')->execute([$cInfraId]);
+            $wNasReg = $spawn('register_nas', 0, ['cloudId' => $cInfraId, 'name' => 'OrphanNas', 'publicIp' => '198.51.100.220', 'sharedSecret' => 'Sec220'], $adminClient);
+            $wDcReg = $spawn('register_dc', 0, ['cloudId' => $cInfraId, 'name' => 'OrphanDC', 'nasIdentifier' => 'orphan-dc-220', 'availableForAll' => true], $adminClient);
+            usleep(180000);
+            $pdo->prepare('DELETE FROM clouds WHERE id = ?')->execute([$cInfraId]);
+            $pdo->commit();
+            $nasRegRes = $collect($wNasReg);
+            $dcRegRes = $collect($wDcReg);
+            $this->assertSame(404, $nasRegRes['status']);
+            $this->assertSame(404, $dcRegRes['status']);
+            $this->assertSame(0, $nasTable->find()->where(['cloud_id' => $cInfraId])->count());
+            $this->assertSame(0, $dcTable->find()->where(['cloud_id' => $cInfraId])->count());
+
+            // (c) Concurrent deleteRealm vs MduPpskService::ensureActive:
+            //     deleteRealm commits first -> ensureActive fails 422 REALM_NOT_FOUND with zero orphaned credentials/fences/users!
+            $realmPpsk = $realms->saveOrFail($realms->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'Conc-R-PPSK', 't_c_content' => '']));
+            $realmPpskId = (int)$realmPpsk->id;
+            $rvTable = TableRegistry::getTableLocator()->get('RealmVlans');
+            $rv = $rvTable->saveOrFail($rvTable->newEntity(['realm_id' => $realmPpskId, 'vlan' => 150, 'name' => 'VLAN-150', 'comment' => '']));
+            $profilesTable = TableRegistry::getTableLocator()->get('Profiles');
+            $prof = $profilesTable->saveOrFail($profilesTable->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'Conc-PPSK-Prof']));
+
+            $pdo->beginTransaction();
+            $pdo->prepare('SELECT id FROM realms WHERE id = ? FOR UPDATE')->execute([$realmPpskId]);
+            $wPpsk = $spawn('ensure_ppsk', 0, [
+                'operationId' => 'op_conc_del_realm_1',
+                'occupancyId' => 'occ_conc_del_realm_1',
+                'accessGeneration' => 1,
+                'billingResourceVersion' => 1,
+                'accessValidUntil' => gmdate('c', time() + 86400),
+                'gatewayPolicyRef' => 'gw-ref-1',
+                'gatewayAppliedAt' => gmdate('c'),
+                'gatewayEvidenceHash' => str_repeat('a', 64),
+                'realmId' => $realmPpskId,
+                'realmVlanId' => (int)$rv->id,
+                'profileId' => (int)$prof->id,
+                'username' => 'conc_ppsk_user_1',
+                'ppsk' => 'SuppliedPpsk!123',
+            ], $adminClient);
+            usleep(180000);
+            $pdo->prepare('DELETE FROM realms WHERE id = ?')->execute([$realmPpskId]);
+            $pdo->commit();
+            $ppskRes = $collect($wPpsk);
+            $this->assertSame(422, $ppskRes['status']);
+            $this->assertSame('REALM_NOT_FOUND', $ppskRes['body']['errorCode']);
+            $this->assertSame(0, $credsTable->find()->where(['realm_id' => $realmPpskId])->count());
+            $this->assertSame(0, $fencesTable->find()->where(['realm_id' => $realmPpskId])->count());
+            $this->assertSame(0, $puTable->find()->where(['realm_id' => $realmPpskId])->count());
+
+            // (d) Concurrent deleteRealm vs Dynamic Client cross-Cloud Realm association:
+            //     deleteRealm wins -> registerDynamicClient returns 422 REALM_NOT_FOUND, zero orphans!
+            $cCross = $clouds->saveOrFail($clouds->newEntity(['name' => 'Conc-Cross-C20', 'external_entity_id' => 'conc-xc-20', 'description' => 'XC']));
+            $rCross = $realms->saveOrFail($realms->newEntity(['cloud_id' => (int)$cCross->id, 'name' => 'Conc-Cross-Realm', 't_c_content' => '']));
+            $rCrossId = (int)$rCross->id;
+            $pdo->beginTransaction();
+            $pdo->prepare('SELECT id FROM realms WHERE id = ? FOR UPDATE')->execute([$rCrossId]);
+            $wDcCross = $spawn('register_dc', 0, [
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Orphan-Cross-DC',
+                'nasIdentifier' => 'orphan-xc-01',
+                'realmIds' => [$rCrossId],
+            ], $adminClient);
+            usleep(180000);
+            $pdo->prepare('DELETE FROM realms WHERE id = ?')->execute([$rCrossId]);
+            $pdo->commit();
+            $dcCrossRes = $collect($wDcCross);
+            $this->assertSame(422, $dcCrossRes['status']);
+            $this->assertSame('REALM_NOT_FOUND', $dcCrossRes['body']['errorCode']);
+            $this->assertSame(0, $dcrTable->find()->where(['realm_id' => $rCrossId])->count());
+            $this->assertSame(0, $dcTable->find()->where(['nasidentifier' => 'orphan-xc-01'])->count());
+
+            // (e) Real multi-worker race where neither holds a test barrier: ensure_realm vs delete_cloud
+            $cRaceAuto = $clouds->saveOrFail($clouds->newEntity(['name' => 'Conc-Auto-Race', 'external_entity_id' => 'conc-auto-1', 'description' => 'Auto']));
+            $cRaceAutoId = (int)$cRaceAuto->id;
+            $wa = $spawn('ensure_realm', 0, ['cloudId' => $cRaceAutoId, 'name' => 'AutoRace-Realm'], $adminClient);
+            $wb = $spawn('delete_cloud', $cRaceAutoId, [], $adminClient);
+            $ra = $collect($wa);
+            $rb = $collect($wb);
+            $cloudStillExists = $clouds->exists(['Clouds.id' => $cRaceAutoId]);
+            $realmCreated = $realms->exists(['Realms.cloud_id' => $cRaceAutoId]);
+            // Invariant: NEVER orphaned Realm without Cloud, and NEVER deleted Cloud while Realm exists!
+            $this->assertFalse(!$cloudStillExists && $realmCreated, 'Orphaned Realm created for deleted Cloud!');
+            if ($ra['status'] === 201 && $rb['status'] === 409) {
+                $this->assertTrue($cloudStillExists);
+                $this->assertTrue($realmCreated);
+            } elseif ($rb['status'] === 200 && $ra['status'] === 404) {
+                $this->assertFalse($cloudStillExists);
+                $this->assertFalse($realmCreated);
+            } else {
+                $this->fail(sprintf('Unexpected outcome ensure=%d delete=%d', $ra['status'], $rb['status']));
+            }
+        } finally {
+            @unlink($workerScript);
             @rmdir($tmpDir);
         }
     }

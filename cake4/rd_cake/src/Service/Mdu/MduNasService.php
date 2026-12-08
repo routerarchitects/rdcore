@@ -67,6 +67,14 @@ class MduNasService
                 $payload,
                 $client
             ) {
+                $lockedCloud = $cloudsTable->find()
+                    ->where(['Clouds.id' => $cloudId])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$lockedCloud) {
+                    return $this->error(404, 'CLOUD_NOT_FOUND', 'Target Cloud does not exist.');
+                }
+
                 $existingByIp = $nasTable->find()
                     ->where(['Nas.nasname' => $publicIp])
                     ->order(['Nas.id' => 'ASC'])
@@ -124,10 +132,6 @@ class MduNasService
                         'created' => false,
                         'syncTasks' => array_values($syncTasksById),
                     ];
-                }
-
-                if (!$cloudsTable->exists(['Clouds.id' => $cloudId])) {
-                    return $this->error(404, 'CLOUD_NOT_FOUND', 'Target Cloud does not exist.');
                 }
 
                 $entity = $nasTable->newEntity([
@@ -851,6 +855,47 @@ class MduNasService
             $taskId = (int)$taskRef['id'];
             $ip = (string)$taskRef['ip'];
             $expectedGen = (int)$taskRef['syncGeneration'];
+
+            $currentBefore = $conn->execute(
+                'SELECT status, sync_generation FROM mdu_nas_runtime_syncs WHERE id = :id',
+                ['id' => $taskId]
+            )->fetch('assoc');
+
+            if (!is_array($currentBefore) || (int)$currentBefore['sync_generation'] !== $expectedGen) {
+                $syncResults[$ip] = [
+                    'ok' => false,
+                    'status' => 'superseded',
+                    'skipped' => true,
+                    'alreadyAbsent' => false,
+                    'disabled' => false,
+                    'exitCode' => 0,
+                    'output' => 'Skipped runtime eviction because sync generation was superseded before execution.',
+                    'expectedGeneration' => $expectedGen,
+                    'currentGeneration' => is_array($currentBefore) ? (int)$currentBefore['sync_generation'] : null,
+                    'applied' => false,
+                    'alreadySynced' => false,
+                    'superseded' => true,
+                ];
+                continue;
+            }
+
+            if ((string)$currentBefore['status'] === 'SYNCED') {
+                $syncResults[$ip] = [
+                    'ok' => true,
+                    'status' => 'already_synced',
+                    'skipped' => true,
+                    'alreadyAbsent' => false,
+                    'disabled' => false,
+                    'exitCode' => 0,
+                    'output' => 'Skipped redundant runtime eviction because generation is already SYNCED.',
+                    'expectedGeneration' => $expectedGen,
+                    'currentGeneration' => $expectedGen,
+                    'applied' => false,
+                    'alreadySynced' => true,
+                    'superseded' => false,
+                ];
+                continue;
+            }
 
             $res = $syncClient->evictClient($ip);
             $nowStr = FrozenTime::now('UTC')->format('Y-m-d H:i:s.u');
