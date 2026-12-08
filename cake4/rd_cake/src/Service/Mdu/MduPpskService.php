@@ -67,11 +67,12 @@ class MduPpskService
         $locator = TableRegistry::getTableLocator();
         $opsTable = $locator->get('MduPpskOperations');
         $revTable = $locator->get('MduRevocationOperations');
+        $auth = new MduServiceAuth();
 
         $op = $opsTable->find()->where(['MduPpskOperations.operation_id' => $operationId])->first();
         if ($op) {
             if ($clientContext !== null) {
-                $scopeErr = $this->checkHistoricalTenantScope(
+                $scopeErr = $auth->checkHistoricalTenantScope(
                     $clientContext,
                     (int)$op->realm_id,
                     $op->cloud_id !== null ? (int)$op->cloud_id : null
@@ -97,7 +98,7 @@ class MduPpskService
                 ->where(['occupancy_id' => $revOp->occupancy_id])
                 ->first();
             if ($clientContext !== null) {
-                $scopeErr = $this->checkHistoricalTenantScope(
+                $scopeErr = $auth->checkHistoricalTenantScope(
                     $clientContext,
                     ($fence && $fence->realm_id !== null) ? (int)$fence->realm_id : null,
                     ($fence && $fence->cloud_id !== null) ? (int)$fence->cloud_id : null
@@ -125,7 +126,22 @@ class MduPpskService
 
         $occupancyId = trim((string)($options['occupancyId'] ?? ''));
         if ($occupancyId !== '') {
-            $body['currentStatus'] = $this->readCurrentOccupancyStatus($occupancyId);
+            $fence = $locator->get('MduOccupancyFences')->find()
+                ->where(['occupancy_id' => $occupancyId])
+                ->first();
+
+            if ($clientContext !== null) {
+                $scopeErr = $auth->checkHistoricalTenantScope(
+                    $clientContext,
+                    ($fence && $fence->realm_id !== null) ? (int)$fence->realm_id : null,
+                    ($fence && $fence->cloud_id !== null) ? (int)$fence->cloud_id : null
+                );
+                if ($scopeErr !== null) {
+                    return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                }
+            }
+
+            $body['currentStatus'] = $this->readCurrentOccupancyStatus($occupancyId, $fence);
         }
 
         return [
@@ -1080,35 +1096,6 @@ class MduPpskService
         $opsTable->saveOrFail($entity);
 
         return $entity;
-    }
-
-    /**
-     * Historical records must fail closed for pinned clients when their stored
-     * ownership is unavailable; live Realm lookup is intentionally not used.
-     */
-    private function checkHistoricalTenantScope(array $client, ?int $realmId, ?int $cloudId): ?array
-    {
-        if ($client['realmId'] !== null
-            && ($realmId === null || (int)$client['realmId'] !== $realmId)
-        ) {
-            return [
-                'status' => 403,
-                'errorCode' => 'FORBIDDEN_REALM_SCOPE',
-                'message' => 'Service client is not authorized for the target realm.',
-            ];
-        }
-
-        if ($client['cloudId'] !== null
-            && ($cloudId === null || (int)$client['cloudId'] !== $cloudId)
-        ) {
-            return [
-                'status' => 403,
-                'errorCode' => 'FORBIDDEN_CLOUD_SCOPE',
-                'message' => 'Service client is not authorized for the target cloud.',
-            ];
-        }
-
-        return null;
     }
 
     private function parseMutationPayload(string $operationType, array $payload): array

@@ -52,18 +52,11 @@ class MduRevocationService
         $revTable = $locator->get('MduRevocationOperations');
         $fencesTable = $locator->get('MduOccupancyFences');
 
-        // Enforce tenant scope if an occupancy fence already knows its realm.
+        // Enforce historical tenant scope using persisted occupancy fence ownership.
         $existingFence = $fencesTable->find()->where(['occupancy_id' => $input['occupancyId']])->first();
-        if ($clientContext !== null && $existingFence && $existingFence->realm_id !== null) {
-            $realm = $locator->get('Realms')->find()->where(['Realms.id' => $existingFence->realm_id])->first();
-            $scopeErr = (new MduServiceAuth())->checkTenantScope(
-                $clientContext,
-                (int)$existingFence->realm_id,
-                $realm ? (int)$realm->cloud_id : null
-            );
-            if ($scopeErr !== null) {
-                return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
-            }
+        $scopeErr = $this->authorizeHistoricalFence($clientContext, $existingFence);
+        if ($scopeErr !== null) {
+            return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
         }
 
         $intentHash = $this->cipher->canonicalHash([
@@ -83,6 +76,13 @@ class MduRevocationService
                 ->first();
 
             if ($existing) {
+                $fence = $fencesTable->find()->where(['occupancy_id' => $existing->occupancy_id])->first();
+                $scopeErr = $this->authorizeHistoricalFence($clientContext, $fence);
+                if ($scopeErr !== null) {
+                    $conn->rollback();
+
+                    return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                }
                 if (!hash_equals((string)$existing->request_intent_hash, $intentHash)) {
                     $conn->rollback();
 
@@ -92,7 +92,6 @@ class MduRevocationService
                         'operationId was already used with a different revocation scope or target.'
                     );
                 }
-                $fence = $fencesTable->find()->where(['occupancy_id' => $existing->occupancy_id])->first();
                 $conn->commit();
 
                 return [
@@ -116,6 +115,15 @@ class MduRevocationService
                     ->epilog('FOR UPDATE')
                     ->first();
                 if ($existingAfterLock) {
+                    $afterLockFence = ((string)$existingAfterLock->occupancy_id === (string)$lockedFence->occupancy_id)
+                        ? $lockedFence
+                        : $fencesTable->find()->where(['occupancy_id' => $existingAfterLock->occupancy_id])->first();
+                    $scopeErr = $this->authorizeHistoricalFence($clientContext, $afterLockFence);
+                    if ($scopeErr !== null) {
+                        $conn->rollback();
+
+                        return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                    }
                     if (!hash_equals((string)$existingAfterLock->request_intent_hash, $intentHash)) {
                         $conn->rollback();
 
@@ -129,8 +137,15 @@ class MduRevocationService
 
                     return [
                         'status' => $existingAfterLock->aggregate_status === 'COMPLETED' ? 200 : 202,
-                        'body' => $this->ppskService->formatRevocationStatusResponse($existingAfterLock, $lockedFence, false),
+                        'body' => $this->ppskService->formatRevocationStatusResponse($existingAfterLock, $afterLockFence, false),
                     ];
+                }
+
+                $scopeErr = $this->authorizeHistoricalFence($clientContext, $lockedFence);
+                if ($scopeErr !== null) {
+                    $conn->rollback();
+
+                    return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
                 }
 
                 if ($lockedFence->authorization_state === 'AUTHORIZED'
@@ -143,6 +158,17 @@ class MduRevocationService
                         'STALE_GENERATION',
                         'Revocation accessGeneration is older than the current authorized occupancy generation.'
                     );
+                }
+            } elseif ($clientContext !== null) {
+                $lockedFence = $fencesTable->find()
+                    ->where(['occupancy_id' => $input['occupancyId']])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                $scopeErr = $this->authorizeHistoricalFence($clientContext, $lockedFence);
+                if ($scopeErr !== null) {
+                    $conn->rollback();
+
+                    return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
                 }
             }
 
@@ -181,6 +207,11 @@ class MduRevocationService
                     ->contain(['MduRevocationTargets'])
                     ->first();
                 if ($raced) {
+                    $fence = $fencesTable->find()->where(['occupancy_id' => $raced->occupancy_id])->first();
+                    $scopeErr = $this->authorizeHistoricalFence($clientContext, $fence);
+                    if ($scopeErr !== null) {
+                        return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                    }
                     if (!hash_equals((string)$raced->request_intent_hash, $intentHash)) {
                         return $this->errorResult(
                             409,
@@ -188,7 +219,6 @@ class MduRevocationService
                             'operationId was already used with a different revocation scope or target.'
                         );
                     }
-                    $fence = $fencesTable->find()->where(['occupancy_id' => $raced->occupancy_id])->first();
 
                     return [
                         'status' => $raced->aggregate_status === 'COMPLETED' ? 200 : 202,
@@ -214,6 +244,19 @@ class MduRevocationService
             'status' => 202,
             'body' => $this->ppskService->formatRevocationStatusResponse($reloaded, $fence, false),
         ];
+    }
+
+    private function authorizeHistoricalFence(?array $clientContext, $fence): ?array
+    {
+        if ($clientContext === null) {
+            return null;
+        }
+
+        return (new MduServiceAuth())->checkHistoricalTenantScope(
+            $clientContext,
+            ($fence && $fence->realm_id !== null) ? (int)$fence->realm_id : null,
+            ($fence && $fence->cloud_id !== null) ? (int)$fence->cloud_id : null
+        );
     }
 
     /**
@@ -249,18 +292,15 @@ class MduRevocationService
             }
 
             $fence = $fencesTable->find()->where(['occupancy_id' => $revOp->occupancy_id])->first();
-            if ($clientContext !== null && $fence && $fence->realm_id !== null) {
-                $realm = $locator->get('Realms')->find()->where(['Realms.id' => $fence->realm_id])->first();
-                $scopeErr = (new MduServiceAuth())->checkTenantScope(
-                    $clientContext,
-                    (int)$fence->realm_id,
-                    $realm ? (int)$realm->cloud_id : null
-                );
-                if ($scopeErr !== null) {
-                    $conn->rollback();
+            $scopeErr = $this->authorizeHistoricalFence($clientContext, $fence);
+            if ($scopeErr !== null) {
+                $conn->rollback();
 
-                    return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
-                }
+                return $this->errorResult(
+                    $scopeErr['status'],
+                    $scopeErr['errorCode'],
+                    $scopeErr['message']
+                );
             }
 
             if ($revOp->phase === 'COMPLETED' && $revOp->execution_status === 'SUCCEEDED' && (bool)$revOp->evidence_valid) {

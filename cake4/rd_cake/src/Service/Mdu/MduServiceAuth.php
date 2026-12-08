@@ -109,6 +109,38 @@ class MduServiceAuth
     }
 
     /**
+     * Verify tenant (realm / cloud) scope against historical ownership stored on
+     * MDU records. Fails closed for pinned clients when stored ownership is
+     * unavailable; live Realm lookup is intentionally not used.
+     *
+     * @return array{status:int,errorCode:string,message:string}|null
+     */
+    public function checkHistoricalTenantScope(array $client, ?int $realmId, ?int $cloudId): ?array
+    {
+        if ($client['realmId'] !== null
+            && ($realmId === null || (int)$client['realmId'] !== $realmId)
+        ) {
+            return [
+                'status' => 403,
+                'errorCode' => 'FORBIDDEN_REALM_SCOPE',
+                'message' => 'Service client is not authorized for the target realm.',
+            ];
+        }
+
+        if ($client['cloudId'] !== null
+            && ($cloudId === null || (int)$client['cloudId'] !== $cloudId)
+        ) {
+            return [
+                'status' => 403,
+                'errorCode' => 'FORBIDDEN_CLOUD_SCOPE',
+                'message' => 'Service client is not authorized for the target cloud.',
+            ];
+        }
+
+        return null;
+    }
+
+    /**
      * Verify cloud-level scope without fabricating a realm ID.
      * Realm-pinned service clients cannot manage cloud-level resources or unrelated clouds.
      *

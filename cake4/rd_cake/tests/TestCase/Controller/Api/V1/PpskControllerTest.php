@@ -23,6 +23,8 @@ class PpskControllerTest extends TestCase
     private string $readOnlyToken = 'mdu_svc_readonly_test_token_002';
     private string $otherTenantToken = 'mdu_svc_other_tenant_token_003';
     private string $otherCloudToken = 'mdu_svc_other_cloud_token_004';
+    private string $globalToken = 'mdu_svc_global_test_token_005';
+    private string $cloudOnlyToken = 'mdu_svc_cloud_only_test_token_006';
 
     public function setUp(): void
     {
@@ -116,8 +118,25 @@ class PpskControllerTest extends TestCase
             'name' => 'Other Cloud Client',
             'token_hash' => hash('sha256', $this->otherCloudToken),
             'token_prefix' => 'mdu_svc_cloud',
-            'scopes' => json_encode(['mdu:ppsk:read']),
+            'scopes' => json_encode(['mdu:ppsk:read', 'mdu:ppsk:write', 'mdu:ppsk:revoke']),
             'cloud_id' => $this->cloudId + 999,
+            'active' => 1,
+        ]));
+        $clients->saveOrFail($clients->newEntity([
+            'client_id' => 'mdu-global',
+            'name' => 'MDU Global Service Client',
+            'token_hash' => hash('sha256', $this->globalToken),
+            'token_prefix' => 'mdu_svc_glob',
+            'scopes' => json_encode(['mdu:ppsk:read', 'mdu:ppsk:write', 'mdu:ppsk:revoke', 'mdu:ppsk:secret:read']),
+            'active' => 1,
+        ]));
+        $clients->saveOrFail($clients->newEntity([
+            'client_id' => 'mdu-cloud-only',
+            'name' => 'MDU Same Cloud Unpinned Realm Client',
+            'token_hash' => hash('sha256', $this->cloudOnlyToken),
+            'token_prefix' => 'mdu_svc_co',
+            'scopes' => json_encode(['mdu:ppsk:read', 'mdu:ppsk:write', 'mdu:ppsk:revoke']),
+            'cloud_id' => $cloud->id,
             'active' => 1,
         ]));
     }
@@ -187,6 +206,156 @@ class PpskControllerTest extends TestCase
         $this->setAuthHeaders($this->readOnlyToken);
         $this->get('/api/v1/ppsk/operations/rev-historical-owner');
         $this->assertResponseCode(200);
+    }
+
+    public function testRevocationAndOccupancyStatusFallbackAuthorization(): void
+    {
+        $fences = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+        $revOps = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+
+        // 1. Provision an occupancy bound to $this->cloudId / $this->realmId.
+        $payload = $this->validEnsurePayload('op-authz-1', 'occ-authz-1');
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($payload));
+        $this->assertResponseCode(201);
+
+        // Before Realm deletion: different Cloud & different Realm clients are rejected on fallback status check (without disclosing currentStatus).
+        foreach ([$this->otherCloudToken, $this->otherTenantToken] as $badToken) {
+            $this->setAuthHeaders($badToken);
+            $this->get('/api/v1/ppsk/operations/missing-op-1?occupancyId=occ-authz-1');
+            $this->assertResponseCode(403);
+            $err = json_decode((string)$this->_response->getBody(), true);
+            $this->assertArrayNotHasKey('currentStatus', $err);
+        }
+
+        // Before Realm deletion: authorized client gets 404 with currentStatus on fallback status check.
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->get('/api/v1/ppsk/operations/missing-op-1?occupancyId=occ-authz-1');
+        $this->assertResponseCode(404);
+        $okFallback = json_decode((string)$this->_response->getBody(), true);
+        $this->assertFalse($okFallback['operationFound']);
+        $this->assertSame('AUTHORIZED', $okFallback['currentStatus']['authorizationState']);
+
+        // 2. Delete the Realm row (simulating completed infrastructure deletion) so live Realm lookup would return null.
+        ConnectionManager::get('default')->execute('DELETE FROM realms WHERE id = :id', ['id' => $this->realmId]);
+
+        // After Realm deletion: different Cloud client is STILL rejected (403 FORBIDDEN_CLOUD_SCOPE) on:
+        //  (a) fallback status check
+        $this->setAuthHeaders($this->otherCloudToken);
+        $this->get('/api/v1/ppsk/operations/missing-op-2?occupancyId=occ-authz-1');
+        $this->assertResponseCode(403);
+        $this->assertSame('FORBIDDEN_CLOUD_SCOPE', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        //  (b) different Realm client on fallback status check
+        $this->setAuthHeaders($this->otherTenantToken);
+        $this->get('/api/v1/ppsk/operations/missing-op-2?occupancyId=occ-authz-1');
+        $this->assertResponseCode(403);
+        $this->assertSame('FORBIDDEN_REALM_SCOPE', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        //  (c) revocation initiation by wrong Cloud or wrong Realm client -> 403, fence & revOps untouched
+        $this->setAuthHeaders($this->otherCloudToken);
+        $this->post('/api/v1/ppsk/revoke', json_encode([
+            'operationId' => 'rev-authz-denied',
+            'occupancyId' => 'occ-authz-1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]));
+        $this->assertResponseCode(403);
+        $this->assertSame('FORBIDDEN_CLOUD_SCOPE', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+        $this->assertFalse($revOps->exists(['operation_id' => 'rev-authz-denied']));
+        $this->assertSame('AUTHORIZED', $fences->find()->where(['occupancy_id' => 'occ-authz-1'])->firstOrFail()->authorization_state);
+
+        // Authorized Cloud client CAN initiate revocation & fallback status check even after Realm deletion.
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->get('/api/v1/ppsk/operations/missing-op-2?occupancyId=occ-authz-1');
+        $this->assertResponseCode(404);
+        $this->assertSame('AUTHORIZED', json_decode((string)$this->_response->getBody(), true)['currentStatus']['authorizationState']);
+
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->post('/api/v1/ppsk/revoke', json_encode([
+            'operationId' => 'rev-authz-allowed',
+            'occupancyId' => 'occ-authz-1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]));
+        $this->assertResponseCode(202);
+
+        // Put revocation op into FAILED state with retry_count=2 to verify unauthorized retry leaves DB untouched.
+        $revRow = $revOps->find()->where(['operation_id' => 'rev-authz-allowed'])->firstOrFail();
+        $revRow->execution_status = 'FAILED';
+        $revRow->aggregate_status = 'FAILED';
+        $revRow->retry_count = 2;
+        $revRow->worker_id = 'w-orig';
+        $revOps->saveOrFail($revRow);
+
+        // Different Cloud client cannot replay revocation initiation (neither matching nor mismatched intent) OR retry revocation!
+        $this->setAuthHeaders($this->otherCloudToken);
+        $this->post('/api/v1/ppsk/revoke', json_encode([
+            'operationId' => 'rev-authz-allowed',
+            'occupancyId' => 'occ-authz-1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]));
+        $this->assertResponseCode(403);
+
+        $this->setAuthHeaders($this->otherCloudToken);
+        $this->post('/api/v1/ppsk/revocations/rev-authz-allowed/retry', '{}');
+        $this->assertResponseCode(403);
+        $this->assertSame('FORBIDDEN_CLOUD_SCOPE', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Verify unauthorized retry did NOT modify execution_status, aggregate_status, retry_count, or worker_id
+        $unchangedRev = $revOps->find()->where(['operation_id' => 'rev-authz-allowed'])->firstOrFail();
+        $this->assertSame('FAILED', (string)$unchangedRev->execution_status);
+        $this->assertSame('FAILED', (string)$unchangedRev->aggregate_status);
+        $this->assertSame(2, (int)$unchangedRev->retry_count);
+        $this->assertSame('w-orig', (string)$unchangedRev->worker_id);
+
+        // Authorized Cloud client CAN replay and retry after Realm deletion.
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->post('/api/v1/ppsk/revoke', json_encode([
+            'operationId' => 'rev-authz-allowed',
+            'occupancyId' => 'occ-authz-1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]));
+        $this->assertResponseCode(202);
+
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->post('/api/v1/ppsk/revocations/rev-authz-allowed/retry', '{}');
+        $this->assertResponseCode(202);
+        $retriedRev = $revOps->find()->where(['operation_id' => 'rev-authz-allowed'])->firstOrFail();
+        $this->assertSame('PENDING', (string)$retriedRev->execution_status);
+
+        // 3. Missing historical ownership fails closed for scoped clients across initiation, retry, and fallback status.
+        $fenceRow = $fences->find()->where(['occupancy_id' => 'occ-authz-1'])->firstOrFail();
+        $fenceRow->cloud_id = null;
+        $fenceRow->realm_id = null;
+        $fences->saveOrFail($fenceRow);
+
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->post('/api/v1/ppsk/revoke', json_encode([
+            'operationId' => 'rev-authz-allowed',
+            'occupancyId' => 'occ-authz-1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]));
+        $this->assertResponseCode(403);
+
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->post('/api/v1/ppsk/revocations/rev-authz-allowed/retry', '{}');
+        $this->assertResponseCode(403);
+
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->get('/api/v1/ppsk/operations/missing-op-2?occupancyId=occ-authz-1');
+        $this->assertResponseCode(403);
+
+        // Global client still succeeds when historical ownership is missing.
+        $this->setAuthHeaders($this->globalToken);
+        $this->post('/api/v1/ppsk/revocations/rev-authz-allowed/retry', '{}');
+        $this->assertResponseCode(202);
+        $this->setAuthHeaders($this->readOnlyToken);
+        $this->get('/api/v1/ppsk/operations/missing-op-2?occupancyId=occ-authz-1');
+        $this->assertResponseCode(404);
     }
 
     public function testTransportSecurityAndScopedAuth(): void
@@ -434,8 +603,18 @@ class PpskControllerTest extends TestCase
 
     public function testTerminalRevocationBeforeAndAfterCreationAndLegacyGuard(): void
     {
-        // Case A: Revoke before any credential exists (fence persists even with no credential).
+        // Case A: Scoped client cannot revoke an unestablished occupancy (missing historical ownership fails closed);
+        // authorized global MDU client CAN perform revocation-before-creation.
         $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/revoke', json_encode([
+            'operationId' => 'rev-before-create-scoped-denied',
+            'occupancyId' => 'occ-rev-early',
+            'accessGeneration' => 1,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]));
+        $this->assertResponseCode(403);
+
+        $this->setAuthHeaders($this->globalToken);
         $this->post('/api/v1/ppsk/revoke', json_encode([
             'operationId' => 'rev-before-create',
             'occupancyId' => 'occ-rev-early',
