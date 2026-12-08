@@ -364,6 +364,16 @@ verify_migration() {
               WHERE table_schema='$(sql_escape "$DB_NAME")'
                 AND table_name='mdu_nas_runtime_syncs'") == 1 ]]
             ;;
+        mdu_dynamic_client_default_key)
+            [[ $(db_query "SELECT COALESCE(COLUMN_DEFAULT, '__NULL__') FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='dynamic_clients'
+                AND column_name='default_key'") != "'12345678'" && \
+               $(db_query "SELECT COLUMN_DEFAULT FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='dynamic_clients'
+                AND column_name='default_key'") == "" ]]
+            ;;
         *) echo "Unknown migration verifier: $1" >&2; return 1 ;;
     esac
 }

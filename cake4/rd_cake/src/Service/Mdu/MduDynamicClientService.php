@@ -117,7 +117,7 @@ class MduDynamicClientService
                         'active' => $active,
                         'type' => $type,
                         'default_vlan' => isset($payload['defaultVlan']) ? (int)$payload['defaultVlan'] : (int)$existing->default_vlan,
-                        'default_key' => isset($payload['defaultKey']) ? (string)$payload['defaultKey'] : (string)$existing->default_key,
+                        'default_key' => array_key_exists('defaultKey', $payload) ? (string)($payload['defaultKey'] ?? '') : (string)$existing->default_key,
                     ]);
                     if (!$dcTable->save($existing)) {
                         throw new \RuntimeException('DYNAMIC_CLIENT_VALIDATION_FAILED:' . json_encode($existing->getErrors()));
@@ -134,7 +134,7 @@ class MduDynamicClientService
                         'active' => $active,
                         'type' => $type,
                         'default_vlan' => (int)($payload['defaultVlan'] ?? 100),
-                        'default_key' => (string)($payload['defaultKey'] ?? '12345678'),
+                        'default_key' => array_key_exists('defaultKey', $payload) ? (string)($payload['defaultKey'] ?? '') : '',
                     ]);
                     if (!$dcTable->save($dc)) {
                         $errors = $dc->getErrors();

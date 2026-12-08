@@ -161,11 +161,11 @@ RADIUSdesk_ppsk_defaults {
         if(&control:Rd-Ppsk-Flag == 1){       
             if(!&reply:Tunnel-Password){
                 update control {
-                    Rd-Ppsk-Vlan := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_client_settings.name = 'ppsk_default_vlan'),0)}"
+                    Rd-Ppsk-Vlan := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_clients.active = 1 AND dynamic_client_settings.name = 'ppsk_default_vlan'),0)}"
                     # Do NOT invent a hardcoded default key when ppsk_default_key is unconfigured.
-                    Rd-Ppsk-Key := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_client_settings.name = 'ppsk_default_key'),'')}"
+                    Rd-Ppsk-Key := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_clients.active = 1 AND dynamic_client_settings.name = 'ppsk_default_key'),'')}"
                     # Check if we need to record out MAC Address
-                    Rd-Ppsk-Mac := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_client_settings.name = 'ppsk_record_mac'),0)}"
+                    Rd-Ppsk-Mac := "%{sql:SELECT IFNULL((SELECT dynamic_client_settings.value FROM dynamic_client_settings LEFT JOIN dynamic_clients ON dynamic_client_settings.dynamic_client_id=dynamic_clients.id WHERE dynamic_clients.nasidentifier ='%{request:NAS-Identifier}' AND dynamic_clients.type = 'private_psk' AND dynamic_clients.active = 1 AND dynamic_client_settings.name = 'ppsk_record_mac'),0)}"
                 }
                 if(&control:Rd-Ppsk-Key != ''){
                     if(&control:Rd-Ppsk-Vlan != 0){

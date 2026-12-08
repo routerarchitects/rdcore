@@ -728,4 +728,63 @@ class MduProvisioningControllerTest extends TestCase
             Configure::write('Mdu.nas.disableRuntimeSync', true);
         }
     }
+
+    public function testDynamicClientDefaultKeyRemovalAndPreservation(): void
+    {
+        $realms = TableRegistry::getTableLocator()->get('Realms');
+        $realm = $realms->newEntity(['cloud_id' => $this->cloud10Id, 'name' => 'RD04-Realm', 't_c_content' => '']);
+        $realms->saveOrFail($realm);
+
+        // 1. Registration without defaultKey or ppskDefaultKey leaves both unconfigured (never '12345678')
+        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'name' => 'AP-NoDefaultKey',
+            'nasIdentifier' => 'ap-no-def-01',
+            'cloudId' => $this->cloud10Id,
+            'realmIds' => [(int)$realm->id],
+            'type' => 'private_psk',
+        ]));
+        $this->assertResponseCode(201);
+
+        $dcTable = TableRegistry::getTableLocator()->get('DynamicClients');
+        $dcsTable = TableRegistry::getTableLocator()->get('DynamicClientSettings');
+        $dc1 = $dcTable->find()->where(['nasidentifier' => 'ap-no-def-01'])->firstOrFail();
+        $this->assertSame('', (string)$dc1->default_key);
+        $this->assertFalse($dcsTable->exists(['dynamic_client_id' => $dc1->id, 'name' => 'ppsk_default_key']));
+
+        // 2. Registration WITH explicit defaultKey & ppskDefaultKey persists both
+        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'name' => 'AP-ExplicitDefaultKey',
+            'nasIdentifier' => 'ap-exp-def-02',
+            'cloudId' => $this->cloud10Id,
+            'realmIds' => [(int)$realm->id],
+            'type' => 'private_psk',
+            'defaultKey' => 'ExplicitLobbyKey#1',
+            'ppskDefaultKey' => 'ExplicitPpskFallback#1',
+            'ppskDefaultVlan' => '999',
+        ]));
+        $this->assertResponseCode(201);
+
+        $dc2 = $dcTable->find()->where(['nasidentifier' => 'ap-exp-def-02'])->firstOrFail();
+        $this->assertSame('ExplicitLobbyKey#1', (string)$dc2->default_key);
+        $ppskKeyRow = $dcsTable->find()->where(['dynamic_client_id' => $dc2->id, 'name' => 'ppsk_default_key'])->firstOrFail();
+        $this->assertSame('ExplicitPpskFallback#1', (string)$ppskKeyRow->value);
+
+        // 3. Ordinary repeated registration omitting defaultKey / ppskDefaultKey preserves existing keys
+        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'name' => 'AP-ExplicitDefaultKey',
+            'nasIdentifier' => 'ap-exp-def-02',
+            'cloudId' => $this->cloud10Id,
+            'realmIds' => [(int)$realm->id],
+            'type' => 'private_psk',
+        ]));
+        $this->assertResponseCode(200);
+
+        $dc2After = $dcTable->find()->where(['nasidentifier' => 'ap-exp-def-02'])->firstOrFail();
+        $this->assertSame('ExplicitLobbyKey#1', (string)$dc2After->default_key);
+        $ppskKeyAfter = $dcsTable->find()->where(['dynamic_client_id' => $dc2After->id, 'name' => 'ppsk_default_key'])->firstOrFail();
+        $this->assertSame('ExplicitPpskFallback#1', (string)$ppskKeyAfter->value);
+    }
 }
