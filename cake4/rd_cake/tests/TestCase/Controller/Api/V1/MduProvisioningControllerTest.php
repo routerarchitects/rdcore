@@ -1290,4 +1290,380 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertFalse($delDisabled['operational']);
         $this->assertTrue($delDisabled['runtimeSyncDisabled']);
     }
+
+    public function testConcurrentNasMutationsSerializeSafelyWithRowLocks(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/mdu_nas_conc_' . uniqid('', true);
+        mkdir($tmpDir, 0777, true);
+        $workerScript = $tmpDir . '/worker.php';
+        $evictLog = $tmpDir . '/evicts.log';
+
+        file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\nrequire " . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n" . <<<'PHP'
+use App\Service\Mdu\MduNasService;
+use App\Service\Mdu\RadiusRuntimeSyncInterface;
+use Cake\Core\Configure;
+use Cake\Datasource\ConnectionManager;
+
+$action = $argv[1];
+$argId = (int)$argv[2];
+$payload = json_decode($argv[3], true);
+$client = json_decode($argv[4], true);
+$logFile = $argv[5];
+
+$sync = new class($logFile) implements RadiusRuntimeSyncInterface {
+    private string $logFile;
+    public function __construct(string $logFile)
+    {
+        $this->logFile = $logFile;
+    }
+    public function evictClient(string $ipAddress): array
+    {
+        $inTx = ConnectionManager::get('default')->inTransaction();
+        file_put_contents(
+            $this->logFile,
+            json_encode(['ip' => $ipAddress, 'inTx' => $inTx, 'ts' => microtime(true)]) . "\n",
+            FILE_APPEND | LOCK_EX
+        );
+        return [
+            'ok' => true,
+            'status' => 'evicted',
+            'alreadyAbsent' => false,
+            'disabled' => false,
+            'exitCode' => 0,
+            'output' => '',
+        ];
+    }
+};
+
+Configure::write('Mdu.nas.disableRuntimeSync', false);
+$svc = new MduNasService(null, $sync);
+if ($action === 'register') {
+    $res = $svc->registerNas($payload, $client);
+} elseif ($action === 'update') {
+    $res = $svc->updateNas($argId, $payload, $client);
+} elseif ($action === 'delete') {
+    $res = $svc->deleteNas($argId, $client);
+} else {
+    throw new \InvalidArgumentException('Unknown action: ' . $action);
+}
+echo json_encode($res);
+PHP
+        );
+
+        $syncTable = TableRegistry::getTableLocator()->get('MduNasRuntimeSyncs');
+        $nasTable = TableRegistry::getTableLocator()->get('Nas');
+        $clouds = TableRegistry::getTableLocator()->get('Clouds');
+        $cloud20 = $clouds->newEntity([
+            'name' => 'Concurrency Cloud 20',
+            'external_entity_id' => 'conc-entity-20',
+            'description' => 'Concurrency Cloud 20',
+        ]);
+        $clouds->saveOrFail($cloud20);
+        $cloud20Id = (int)$cloud20->id;
+
+        $dbCfg = ConnectionManager::getConfig('default');
+        $newPdo = static function () use ($dbCfg): \PDO {
+            return new \PDO(
+                sprintf('mysql:host=%s;dbname=%s;charset=utf8', $dbCfg['host'], $dbCfg['database']),
+                $dbCfg['username'],
+                $dbCfg['password'],
+                [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
+            );
+        };
+
+        $spawnWorker = static function (string $action, int $id, array $payload, array $client) use ($workerScript, $evictLog) {
+            $cmd = [
+                'php',
+                $workerScript,
+                $action,
+                (string)$id,
+                json_encode($payload),
+                json_encode($client),
+                $evictLog,
+            ];
+            $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            fclose($pipes[0]);
+            return ['proc' => $proc, 'stdout' => $pipes[1], 'stderr' => $pipes[2]];
+        };
+
+        $collectWorker = function (array $handle): array {
+            $out = stream_get_contents($handle['stdout']);
+            $err = stream_get_contents($handle['stderr']);
+            fclose($handle['stdout']);
+            fclose($handle['stderr']);
+            $code = proc_close($handle['proc']);
+            $this->assertSame(0, $code, 'Worker failed: ' . $err . ' / ' . $out);
+            $decoded = json_decode((string)$out, true);
+            $this->assertIsArray($decoded, 'Invalid worker JSON: ' . $out);
+            return $decoded;
+        };
+
+        $adminClient = ['id' => 'prov-admin', 'scopes' => ['*'], 'cloudId' => null, 'realmId' => null];
+        $cloud10Client = ['id' => 'cloud10-client', 'scopes' => ['*'], 'cloudId' => $this->cloud10Id, 'realmId' => null];
+        $cloud20Client = ['id' => 'cloud20-client', 'scopes' => ['*'], 'cloudId' => $cloud20Id, 'realmId' => null];
+
+        try {
+            // 1. Concurrent initial registrations (same Cloud) produce exactly 1 NAS row and zero deadlocks
+            $w1 = $spawnWorker('register', 0, [
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Conc-Init-Same',
+                'publicIp' => '198.51.100.120',
+                'sharedSecret' => 'InitConc1',
+            ], $cloud10Client);
+            $w2 = $spawnWorker('register', 0, [
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Conc-Init-Same',
+                'publicIp' => '198.51.100.120',
+                'sharedSecret' => 'InitConc1',
+            ], $cloud10Client);
+            $r1 = $collectWorker($w1);
+            $r2 = $collectWorker($w2);
+            $statuses = [$r1['status'], $r2['status']];
+            sort($statuses);
+            $this->assertSame([200, 201], $statuses);
+            $this->assertTrue($r1['body']['operational']);
+            $this->assertTrue($r2['body']['operational']);
+            $this->assertSame(1, $nasTable->find()->where(['nasname' => '198.51.100.120'])->count());
+
+            // Concurrent initial registrations (different Clouds) -> 1 created (201), 1 conflict (409)
+            $c1 = $spawnWorker('register', 0, [
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Conc-Init-C10',
+                'publicIp' => '198.51.100.121',
+                'sharedSecret' => 'DiffCloud1',
+            ], $adminClient);
+            $c2 = $spawnWorker('register', 0, [
+                'cloudId' => $cloud20Id,
+                'name' => 'Conc-Init-C20',
+                'publicIp' => '198.51.100.121',
+                'sharedSecret' => 'DiffCloud2',
+            ], $adminClient);
+            $cr1 = $collectWorker($c1);
+            $cr2 = $collectWorker($c2);
+            $cStatuses = [$cr1['status'], $cr2['status']];
+            sort($cStatuses);
+            $this->assertSame([201, 409], $cStatuses);
+            $this->assertSame(1, $nasTable->find()->where(['nasname' => '198.51.100.121'])->count());
+
+            // 2. Concurrent public-IP updates: IP-A -> IP-B and IP-A -> IP-C must evict IP-A, IP-B, AND IP-C
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Conc-IP-ABC',
+                'publicIp' => '198.51.100.101',
+                'sharedSecret' => 'AbcSecret1',
+            ]));
+            $this->assertResponseCode(201);
+            $nasAbcId = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+
+            @unlink($evictLog);
+            $pdo = $newPdo();
+            $pdo->beginTransaction();
+            $pdo->prepare('SELECT id, nasname FROM nas WHERE id = ? FOR UPDATE')->execute([$nasAbcId]);
+
+            // Launch worker requesting update to IP-C while DB still holds IP-A under exclusive lock
+            $wIpC = $spawnWorker('update', $nasAbcId, ['publicIp' => '198.51.100.103'], $cloud10Client);
+            usleep(180000);
+
+            // Commit IP-A -> IP-B with pending sync tasks for IP-A and IP-B
+            $pdo->prepare("UPDATE nas SET nasname = '198.51.100.102' WHERE id = ?")->execute([$nasAbcId]);
+            $pdo->prepare(
+                "INSERT INTO mdu_nas_runtime_syncs (nas_id, cloud_id, ip_address, operation, status, sync_generation, attempts, created, modified)
+                 VALUES (?, ?, '198.51.100.101', 'UPDATE_IP_OLD', 'PENDING', 1, 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                 ON DUPLICATE KEY UPDATE nas_id=VALUES(nas_id), operation='UPDATE_IP_OLD', status='PENDING', sync_generation=sync_generation+1"
+            )->execute([$nasAbcId, $this->cloud10Id]);
+            $pdo->prepare(
+                "INSERT INTO mdu_nas_runtime_syncs (nas_id, cloud_id, ip_address, operation, status, sync_generation, attempts, created, modified)
+                 VALUES (?, ?, '198.51.100.102', 'UPDATE_IP_NEW', 'PENDING', 1, 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                 ON DUPLICATE KEY UPDATE nas_id=VALUES(nas_id), operation='UPDATE_IP_NEW', status='PENDING', sync_generation=sync_generation+1"
+            )->execute([$nasAbcId, $this->cloud10Id]);
+            $pdo->commit();
+
+            $resIpC = $collectWorker($wIpC);
+            $this->assertSame(200, $resIpC['status']);
+            $this->assertTrue($resIpC['body']['operational']);
+            $this->assertSame('198.51.100.103', $resIpC['body']['publicIp']);
+
+            $evictLines = array_map(
+                static fn(string $line): array => json_decode($line, true),
+                file($evictLog, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []
+            );
+            $evictedIps = array_column($evictLines, 'ip');
+            $this->assertContains('198.51.100.101', $evictedIps);
+            $this->assertContains('198.51.100.102', $evictedIps);
+            $this->assertContains('198.51.100.103', $evictedIps);
+            foreach ($evictLines as $entry) {
+                $this->assertFalse($entry['inTx'], 'External cache eviction ran inside DB transaction');
+            }
+            $this->assertSame('SYNCED', (string)$syncTable->find()->where(['ip_address' => '198.51.100.101'])->firstOrFail()->status);
+            $this->assertSame('SYNCED', (string)$syncTable->find()->where(['ip_address' => '198.51.100.102'])->firstOrFail()->status);
+            $this->assertSame('SYNCED', (string)$syncTable->find()->where(['ip_address' => '198.51.100.103'])->firstOrFail()->status);
+
+            // 3. Concurrent public-IP update (IP-D -> IP-E) and shared-secret rotation must target IP-E (locked latest IP)
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Conc-Secret-IP',
+                'publicIp' => '198.51.100.104',
+                'sharedSecret' => 'SecOrig1',
+            ]));
+            $this->assertResponseCode(201);
+            $nasSecId = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+
+            @unlink($evictLog);
+            $pdo->beginTransaction();
+            $pdo->prepare('SELECT id FROM nas WHERE id = ? FOR UPDATE')->execute([$nasSecId]);
+            $wSecret = $spawnWorker('update', $nasSecId, ['sharedSecret' => 'SecRotated99'], $cloud10Client);
+            usleep(180000);
+
+            $pdo->prepare("UPDATE nas SET nasname = '198.51.100.105' WHERE id = ?")->execute([$nasSecId]);
+            $pdo->prepare(
+                "INSERT INTO mdu_nas_runtime_syncs (nas_id, cloud_id, ip_address, operation, status, sync_generation, attempts, created, modified)
+                 VALUES (?, ?, '198.51.100.104', 'UPDATE_IP_OLD', 'PENDING', 1, 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                 ON DUPLICATE KEY UPDATE nas_id=VALUES(nas_id), operation='UPDATE_IP_OLD', status='PENDING', sync_generation=sync_generation+1"
+            )->execute([$nasSecId, $this->cloud10Id]);
+            $pdo->commit();
+
+            $resSecret = $collectWorker($wSecret);
+            $this->assertSame(200, $resSecret['status']);
+            $this->assertSame('198.51.100.105', $resSecret['body']['publicIp']);
+            $evictedSecretIps = array_column(
+                array_map(static fn(string $l): array => json_decode($l, true), file($evictLog, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []),
+                'ip'
+            );
+            $this->assertContains('198.51.100.104', $evictedSecretIps);
+            $this->assertContains('198.51.100.105', $evictedSecretIps);
+            $this->assertSame('ROTATE_SECRET', (string)$syncTable->find()->where(['ip_address' => '198.51.100.105'])->firstOrFail()->operation);
+            $this->assertSame('SYNCED', (string)$syncTable->find()->where(['ip_address' => '198.51.100.105'])->firstOrFail()->status);
+
+            // 4. Concurrent public-IP update (IP-F -> IP-G) and NAS deletion must evict locked latest IP-G
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Conc-Delete-IP',
+                'publicIp' => '198.51.100.106',
+                'sharedSecret' => 'DelOrig1',
+            ]));
+            $this->assertResponseCode(201);
+            $nasDelId = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+
+            @unlink($evictLog);
+            $pdo->beginTransaction();
+            $pdo->prepare('SELECT id FROM nas WHERE id = ? FOR UPDATE')->execute([$nasDelId]);
+            $wDelete = $spawnWorker('delete', $nasDelId, [], $cloud10Client);
+            usleep(180000);
+
+            $pdo->prepare("UPDATE nas SET nasname = '198.51.100.107' WHERE id = ?")->execute([$nasDelId]);
+            $pdo->prepare(
+                "INSERT INTO mdu_nas_runtime_syncs (nas_id, cloud_id, ip_address, operation, status, sync_generation, attempts, created, modified)
+                 VALUES (?, ?, '198.51.100.106', 'UPDATE_IP_OLD', 'PENDING', 1, 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                 ON DUPLICATE KEY UPDATE nas_id=VALUES(nas_id), operation='UPDATE_IP_OLD', status='PENDING', sync_generation=sync_generation+1"
+            )->execute([$nasDelId, $this->cloud10Id]);
+            $pdo->commit();
+
+            $resDelete = $collectWorker($wDelete);
+            $this->assertSame(200, $resDelete['status']);
+            $this->assertTrue($resDelete['body']['deleted']);
+            $this->assertSame('198.51.100.107', $resDelete['body']['publicIp']);
+            $evictedDelIps = array_column(
+                array_map(static fn(string $l): array => json_decode($l, true), file($evictLog, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []),
+                'ip'
+            );
+            $this->assertContains('198.51.100.106', $evictedDelIps);
+            $this->assertContains('198.51.100.107', $evictedDelIps);
+            $this->assertSame('DELETE', (string)$syncTable->find()->where(['ip_address' => '198.51.100.107'])->firstOrFail()->operation);
+
+            // 5. Concurrent deactivation and re-registration serialize on locked active flag & queue ACTIVATE eviction
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Conc-Reg-Deact',
+                'publicIp' => '198.51.100.108',
+                'sharedSecret' => 'RegDeact1',
+            ]));
+            $this->assertResponseCode(201);
+            $nasActId = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+
+            @unlink($evictLog);
+            $pdo->beginTransaction();
+            $pdo->prepare('SELECT id FROM nas WHERE id = ? FOR UPDATE')->execute([$nasActId]);
+            $wRereg = $spawnWorker('register', 0, [
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Conc-Reg-Deact',
+                'publicIp' => '198.51.100.108',
+                'sharedSecret' => 'RegDeact1',
+            ], $cloud10Client);
+            usleep(180000);
+
+            $pdo->prepare('UPDATE nas SET active = 0 WHERE id = ?')->execute([$nasActId]);
+            $pdo->commit();
+
+            $resRereg = $collectWorker($wRereg);
+            $this->assertSame(200, $resRereg['status']);
+            $this->assertTrue($resRereg['body']['active']);
+            $this->assertTrue($resRereg['body']['operational']);
+            $this->assertSame('ACTIVATE', (string)$syncTable->find()->where(['ip_address' => '198.51.100.108'])->firstOrFail()->operation);
+
+            // 6. Superseded mutation NEVER reports operational=true even if newer concurrent update already reached SYNCED
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Conc-Supersede',
+                'publicIp' => '198.51.100.109',
+                'sharedSecret' => 'SupSec1',
+            ]));
+            $this->assertResponseCode(201);
+            $nasSupId = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+
+            $supersedeHook = new class($pdo, $nasSupId, $this->cloud10Id) implements RadiusRuntimeSyncInterface {
+                public bool $inTxDuringEvict = true;
+                private bool $triggered = false;
+                private \PDO $pdo;
+                private int $nasId;
+                private int $cloudId;
+                public function __construct(\PDO $pdo, int $nasId, int $cloudId)
+                {
+                    $this->pdo = $pdo;
+                    $this->nasId = $nasId;
+                    $this->cloudId = $cloudId;
+                }
+                public function evictClient(string $ipAddress): array
+                {
+                    $this->inTxDuringEvict = ConnectionManager::get('default')->inTransaction();
+                    if (!$this->triggered) {
+                        $this->triggered = true;
+                        // Simulate Request B winning afterwards AND completing its own eviction (SYNCED!) before Request A finishes
+                        $this->pdo->prepare("UPDATE nas SET nasname = '198.51.100.111' WHERE id = ?")->execute([$this->nasId]);
+                        $this->pdo->prepare(
+                            "UPDATE mdu_nas_runtime_syncs SET operation = 'UPDATE_IP_OLD', status = 'SYNCED', sync_generation = sync_generation + 1, synced_at = UTC_TIMESTAMP(6) WHERE ip_address = '198.51.100.110'"
+                        )->execute();
+                        $this->pdo->prepare(
+                            "INSERT INTO mdu_nas_runtime_syncs (nas_id, cloud_id, ip_address, operation, status, sync_generation, attempts, synced_at, created, modified)
+                             VALUES (?, ?, '198.51.100.111', 'UPDATE_IP_NEW', 'SYNCED', 1, 1, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                             ON DUPLICATE KEY UPDATE status='SYNCED', sync_generation=sync_generation+1, synced_at=UTC_TIMESTAMP(6)"
+                        )->execute([$this->nasId, $this->cloudId]);
+                    }
+                    return ['ok' => true, 'status' => 'evicted', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => ''];
+                }
+            };
+
+            Configure::write('Mdu.nas.runtimeSyncInstance', $supersedeHook);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->patch('/api/v1/mdu/nas/' . $nasSupId, json_encode(['publicIp' => '198.51.100.110']));
+            $this->assertResponseCode(503);
+            $this->assertFalse($supersedeHook->inTxDuringEvict);
+            $supBody = json_decode((string)$this->_response->getBody(), true);
+            $this->assertFalse($supBody['success']);
+            $this->assertFalse($supBody['runtimeSynced']);
+            $this->assertFalse($supBody['operational']);
+            $this->assertTrue($supBody['superseded']);
+            $this->assertSame('CONFIGURATION_SUPERSEDED', $supBody['errorCode']);
+        } finally {
+            Configure::delete('Mdu.nas.runtimeSyncInstance');
+            Configure::write('Mdu.nas.disableRuntimeSync', false);
+            @unlink($workerScript);
+            @unlink($evictLog);
+            @rmdir($tmpDir);
+        }
+    }
 }

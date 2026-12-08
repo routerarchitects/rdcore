@@ -48,98 +48,115 @@ class MduNasService
         }
 
         $locator = TableRegistry::getTableLocator();
-        if (!$locator->get('Clouds')->exists(['Clouds.id' => $cloudId])) {
-            return $this->error(404, 'CLOUD_NOT_FOUND', 'Target Cloud does not exist.');
-        }
-
+        $cloudsTable = $locator->get('Clouds');
         $nasTable = $locator->get('Nas');
         $syncTable = $locator->get('MduNasRuntimeSyncs');
         $conn = ConnectionManager::get('default');
 
-        $txResult = $conn->transactional(function () use (
-            $conn,
-            $nasTable,
-            $syncTable,
-            $cloudId,
-            $name,
-            $publicIp,
-            $sharedSecret,
-            $payload
-        ) {
-            $existingByIp = $nasTable->find()->where(['Nas.nasname' => $publicIp])->first();
-            if ($existingByIp) {
-                if ((int)$existingByIp->cloud_id !== $cloudId) {
-                    return $this->error(409, 'PUBLIC_IP_CONFLICT', 'publicIp is already registered to a different Cloud.');
-                }
+        $ipLock = $this->acquireIpLock($conn, $publicIp);
+        try {
+            $txResult = $this->runSerializableNasTransaction($conn, function () use (
+                $conn,
+                $cloudsTable,
+                $nasTable,
+                $syncTable,
+                $cloudId,
+                $name,
+                $publicIp,
+                $sharedSecret,
+                $payload,
+                $client
+            ) {
+                $existingByIp = $nasTable->find()
+                    ->where(['Nas.nasname' => $publicIp])
+                    ->order(['Nas.id' => 'ASC'])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if ($existingByIp) {
+                    if ((int)$existingByIp->cloud_id !== $cloudId) {
+                        return $this->error(409, 'PUBLIC_IP_CONFLICT', 'publicIp is already registered to a different Cloud.');
+                    }
 
-                $secretChanged = !hash_equals((string)$existingByIp->secret, $sharedSecret);
-                $wasInactive = (int)$existingByIp->active !== 1;
-                $nameChanged = (string)$existingByIp->shortname !== $name;
-                $needsOp = $secretChanged ? 'ROTATE_SECRET' : ($wasInactive ? 'ACTIVATE' : 'REGISTER');
+                    $lockedScopeError = $this->auth->checkCloudScope($client, (int)$existingByIp->cloud_id);
+                    if ($lockedScopeError !== null) {
+                        return $this->error($lockedScopeError['status'], $lockedScopeError['errorCode'], $lockedScopeError['message']);
+                    }
 
-                if ($secretChanged || $wasInactive || $nameChanged || array_key_exists('description', $payload)) {
-                    $nasTable->patchEntity($existingByIp, [
-                        'shortname' => $name,
-                        'secret' => $sharedSecret,
-                        'active' => 1,
-                        'description' => trim((string)($payload['description'] ?? $existingByIp->description ?? 'MDU Property NAS')),
+                    $secretChanged = !hash_equals((string)$existingByIp->secret, $sharedSecret);
+                    $wasInactive = (int)$existingByIp->active !== 1;
+                    $nameChanged = (string)$existingByIp->shortname !== $name;
+                    $needsOp = $secretChanged ? 'ROTATE_SECRET' : ($wasInactive ? 'ACTIVATE' : 'REGISTER');
+
+                    if ($secretChanged || $wasInactive || $nameChanged || array_key_exists('description', $payload)) {
+                        $nasTable->patchEntity($existingByIp, [
+                            'shortname' => $name,
+                            'secret' => $sharedSecret,
+                            'active' => 1,
+                            'description' => trim((string)($payload['description'] ?? $existingByIp->description ?? 'MDU Property NAS')),
+                        ]);
+                        if (!$nasTable->save($existingByIp)) {
+                            return $this->error(422, 'NAS_VALIDATION_FAILED', 'Failed to update NAS registration.', $existingByIp->getErrors());
+                        }
+                    }
+
+                    $hasPending = $syncTable->exists([
+                        'status IN' => ['PENDING', 'FAILED'],
+                        'OR' => [
+                            ['nas_id' => (int)$existingByIp->id],
+                            ['ip_address' => $publicIp],
+                        ],
                     ]);
-                    if (!$nasTable->save($existingByIp)) {
-                        return $this->error(422, 'NAS_VALIDATION_FAILED', 'Failed to update NAS registration.', $existingByIp->getErrors());
+
+                    $syncTasksById = [];
+                    if ($secretChanged || $wasInactive) {
+                        $taskRef = $this->upsertSyncTask($conn, (int)$existingByIp->id, $cloudId, $publicIp, $needsOp);
+                        $syncTasksById[$taskRef['id']] = $taskRef;
                     }
+                    if ($secretChanged || $wasInactive || $hasPending) {
+                        foreach ($this->collectPendingTaskRefsForNas($conn, (int)$existingByIp->id, $publicIp) as $pendingRef) {
+                            $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
+                        }
+                    }
+
+                    return [
+                        'status' => 200,
+                        'entity' => clone $existingByIp,
+                        'created' => false,
+                        'syncTasks' => array_values($syncTasksById),
+                    ];
                 }
 
-                $hasPending = $syncTable->exists([
-                    'status IN' => ['PENDING', 'FAILED'],
-                    'OR' => [
-                        ['nas_id' => (int)$existingByIp->id],
-                        ['ip_address' => $publicIp],
-                    ],
+                if (!$cloudsTable->exists(['Clouds.id' => $cloudId])) {
+                    return $this->error(404, 'CLOUD_NOT_FOUND', 'Target Cloud does not exist.');
+                }
+
+                $entity = $nasTable->newEntity([
+                    'cloud_id' => $cloudId,
+                    'nasname' => $publicIp,
+                    'shortname' => $name,
+                    'secret' => $sharedSecret,
+                    'type' => (string)($payload['type'] ?? 'other'),
+                    'description' => trim((string)($payload['description'] ?? 'MDU Property NAS')),
+                    'connection_type' => 'direct',
+                    'coa_port' => (int)($payload['coaPort'] ?? 3799),
+                    'active' => 1,
                 ]);
+                if (!$nasTable->save($entity)) {
+                    return $this->error(422, 'NAS_VALIDATION_FAILED', 'Failed to create NAS registration.', $entity->getErrors());
+                }
 
-                $syncTasksById = [];
-                if ($secretChanged || $wasInactive) {
-                    $taskRef = $this->upsertSyncTask($conn, (int)$existingByIp->id, $cloudId, $publicIp, $needsOp);
-                    $syncTasksById[$taskRef['id']] = $taskRef;
-                }
-                if ($secretChanged || $wasInactive || $hasPending) {
-                    foreach ($this->collectPendingTaskRefsForNas($conn, (int)$existingByIp->id, $publicIp) as $pendingRef) {
-                        $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
-                    }
-                }
+                $syncTask = $this->upsertSyncTask($conn, (int)$entity->id, $cloudId, $publicIp, 'REGISTER');
 
                 return [
-                    'status' => 200,
-                    'entity' => $existingByIp,
-                    'created' => false,
-                    'syncTasks' => array_values($syncTasksById),
+                    'status' => 201,
+                    'entity' => clone $entity,
+                    'created' => true,
+                    'syncTasks' => [$syncTask],
                 ];
-            }
-
-            $entity = $nasTable->newEntity([
-                'cloud_id' => $cloudId,
-                'nasname' => $publicIp,
-                'shortname' => $name,
-                'secret' => $sharedSecret,
-                'type' => (string)($payload['type'] ?? 'other'),
-                'description' => trim((string)($payload['description'] ?? 'MDU Property NAS')),
-                'connection_type' => 'direct',
-                'coa_port' => (int)($payload['coaPort'] ?? 3799),
-                'active' => 1,
-            ]);
-            if (!$nasTable->save($entity)) {
-                return $this->error(422, 'NAS_VALIDATION_FAILED', 'Failed to create NAS registration.', $entity->getErrors());
-            }
-
-            $syncTask = $this->upsertSyncTask($conn, (int)$entity->id, $cloudId, $publicIp, 'REGISTER');
-
-            return [
-                'status' => 201,
-                'entity' => $entity,
-                'created' => true,
-                'syncTasks' => [$syncTask],
-            ];
-        });
+            });
+        } finally {
+            $this->releaseIpLock($conn, $ipLock);
+        }
 
         if (!isset($txResult['entity'])) {
             return $txResult;
@@ -197,88 +214,130 @@ class MduNasService
 
     public function updateNas(int $nasId, array $payload, array $client): array
     {
-        $locator = TableRegistry::getTableLocator();
-        $nasTable = $locator->get('Nas');
-        $entity = $nasTable->find()->where(['Nas.id' => $nasId])->first();
-        if (!$entity) {
+        if ($nasId <= 0) {
             return $this->error(404, 'NAS_NOT_FOUND', 'NAS registration not found.');
         }
 
-        $scopeError = $this->auth->checkCloudScope($client, (int)$entity->cloud_id);
-        if ($scopeError !== null) {
-            return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
-        }
-
-        $oldIp = (string)$entity->nasname;
-        $updates = [];
-        $syncSpecs = [];
-
+        $requestedIp = null;
         if (array_key_exists('publicIp', $payload)) {
             $newIp = trim((string)$payload['publicIp']);
             if ($newIp === '' || filter_var($newIp, FILTER_VALIDATE_IP) === false) {
                 return $this->error(422, 'INVALID_PUBLIC_IP', 'publicIp must be a valid IP address.');
             }
-            if ($newIp !== $oldIp) {
-                if ($nasTable->exists(['Nas.nasname' => $newIp, 'Nas.id !=' => $nasId])) {
-                    return $this->error(409, 'PUBLIC_IP_CONFLICT', 'publicIp is already registered to another NAS.');
-                }
-                $updates['nasname'] = $newIp;
-                $syncSpecs[$oldIp] = 'UPDATE_IP_OLD';
-                $syncSpecs[$newIp] = 'UPDATE_IP_NEW';
-            }
+            $requestedIp = $newIp;
         }
 
+        $requestedSecret = null;
         if (array_key_exists('sharedSecret', $payload)) {
             $secret = (string)$payload['sharedSecret'];
             if ($secret === '' || strlen($secret) > 60) {
                 return $this->error(422, 'INVALID_SHARED_SECRET', 'sharedSecret must be 1..60 characters.');
             }
-            $updates['secret'] = $secret;
-            $targetIp = $updates['nasname'] ?? $oldIp;
-            $syncSpecs[$targetIp] = $syncSpecs[$targetIp] ?? 'ROTATE_SECRET';
+            $requestedSecret = $secret;
         }
 
+        $requestedName = null;
         if (array_key_exists('name', $payload)) {
             $name = trim((string)$payload['name']);
             if ($name === '' || strlen($name) > 32) {
                 return $this->error(422, 'INVALID_NAS_NAME', 'name must be 1..32 characters.');
             }
-            $updates['shortname'] = $name;
+            $requestedName = $name;
         }
 
+        $requestedActive = null;
         if (array_key_exists('active', $payload)) {
-            $newActive = !empty($payload['active']) ? 1 : 0;
-            $updates['active'] = $newActive;
-            $targetIp = $updates['nasname'] ?? $oldIp;
-            $syncSpecs[$targetIp] = $syncSpecs[$targetIp] ?? ($newActive === 1 ? 'ACTIVATE' : 'DEACTIVATE');
+            $requestedActive = !empty($payload['active']) ? 1 : 0;
         }
 
+        $locator = TableRegistry::getTableLocator();
+        $nasTable = $locator->get('Nas');
         $conn = ConnectionManager::get('default');
 
-        $txResult = $conn->transactional(function () use ($conn, $nasTable, $entity, $updates, $syncSpecs, $nasId) {
-            if ($updates !== []) {
-                $nasTable->patchEntity($entity, $updates);
-                if (!$nasTable->save($entity)) {
-                    return $this->error(422, 'NAS_VALIDATION_FAILED', 'Failed to update NAS registration.', $entity->getErrors());
+        $ipLock = $requestedIp !== null ? $this->acquireIpLock($conn, $requestedIp) : null;
+        try {
+            $txResult = $this->runSerializableNasTransaction($conn, function () use (
+                $conn,
+                $nasTable,
+                $nasId,
+                $client,
+                $requestedIp,
+                $requestedSecret,
+                $requestedName,
+                $requestedActive
+            ) {
+                $entity = $nasTable->find()
+                    ->where(['Nas.id' => $nasId])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$entity) {
+                    return $this->error(404, 'NAS_NOT_FOUND', 'NAS registration not found.');
                 }
-            }
 
-            $syncTasksById = [];
-            foreach ($syncSpecs as $ip => $op) {
-                $taskRef = $this->upsertSyncTask($conn, $nasId, (int)$entity->cloud_id, $ip, $op);
-                $syncTasksById[$taskRef['id']] = $taskRef;
-            }
+                $scopeError = $this->auth->checkCloudScope($client, (int)$entity->cloud_id);
+                if ($scopeError !== null) {
+                    return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
+                }
 
-            foreach ($this->collectPendingTaskRefsForNas($conn, $nasId) as $pendingRef) {
-                $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
-            }
+                $oldIp = (string)$entity->nasname;
+                $updates = [];
+                $syncSpecs = [];
 
-            return [
-                'status' => 200,
-                'entity' => $entity,
-                'syncTasks' => array_values($syncTasksById),
-            ];
-        });
+                if ($requestedIp !== null && $requestedIp !== $oldIp) {
+                    $conflict = $nasTable->find()
+                        ->where(['Nas.nasname' => $requestedIp, 'Nas.id !=' => $nasId])
+                        ->epilog('FOR UPDATE')
+                        ->first();
+                    if ($conflict) {
+                        return $this->error(409, 'PUBLIC_IP_CONFLICT', 'publicIp is already registered to another NAS.');
+                    }
+                    $updates['nasname'] = $requestedIp;
+                    $syncSpecs[$oldIp] = 'UPDATE_IP_OLD';
+                    $syncSpecs[$requestedIp] = 'UPDATE_IP_NEW';
+                }
+
+                if ($requestedSecret !== null) {
+                    $updates['secret'] = $requestedSecret;
+                    $targetIp = $updates['nasname'] ?? $oldIp;
+                    $syncSpecs[$targetIp] = $syncSpecs[$targetIp] ?? 'ROTATE_SECRET';
+                }
+
+                if ($requestedName !== null) {
+                    $updates['shortname'] = $requestedName;
+                }
+
+                if ($requestedActive !== null) {
+                    $updates['active'] = $requestedActive;
+                    $targetIp = $updates['nasname'] ?? $oldIp;
+                    $syncSpecs[$targetIp] = $syncSpecs[$targetIp] ?? ($requestedActive === 1 ? 'ACTIVATE' : 'DEACTIVATE');
+                }
+
+                if ($updates !== []) {
+                    $nasTable->patchEntity($entity, $updates);
+                    if (!$nasTable->save($entity)) {
+                        return $this->error(422, 'NAS_VALIDATION_FAILED', 'Failed to update NAS registration.', $entity->getErrors());
+                    }
+                }
+
+                $syncTasksById = [];
+                foreach ($syncSpecs as $ip => $op) {
+                    $taskRef = $this->upsertSyncTask($conn, $nasId, (int)$entity->cloud_id, $ip, $op);
+                    $syncTasksById[$taskRef['id']] = $taskRef;
+                }
+
+                foreach ($this->collectPendingTaskRefsForNas($conn, $nasId) as $pendingRef) {
+                    $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
+                }
+
+                return [
+                    'status' => 200,
+                    'entity' => clone $entity,
+                    'syncTasks' => array_values($syncTasksById),
+                ];
+            });
+        } finally {
+            $this->releaseIpLock($conn, $ipLock);
+        }
 
         if (!isset($txResult['entity'])) {
             return $txResult;
@@ -294,23 +353,31 @@ class MduNasService
 
     public function deleteNas(int $nasId, array $client): array
     {
-        $locator = TableRegistry::getTableLocator();
-        $nasTable = $locator->get('Nas');
-        $entity = $nasTable->find()->where(['Nas.id' => $nasId])->first();
-        if (!$entity) {
+        if ($nasId <= 0) {
             return $this->error(404, 'NAS_NOT_FOUND', 'NAS registration not found.');
         }
 
-        $scopeError = $this->auth->checkCloudScope($client, (int)$entity->cloud_id);
-        if ($scopeError !== null) {
-            return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
-        }
-
-        $ip = (string)$entity->nasname;
-        $cloudId = (int)$entity->cloud_id;
+        $locator = TableRegistry::getTableLocator();
+        $nasTable = $locator->get('Nas');
         $conn = ConnectionManager::get('default');
 
-        $syncTasks = $conn->transactional(function () use ($conn, $nasTable, $entity, $nasId, $cloudId, $ip) {
+        $txResult = $this->runSerializableNasTransaction($conn, function () use ($conn, $nasTable, $nasId, $client) {
+            $entity = $nasTable->find()
+                ->where(['Nas.id' => $nasId])
+                ->epilog('FOR UPDATE')
+                ->first();
+            if (!$entity) {
+                return $this->error(404, 'NAS_NOT_FOUND', 'NAS registration not found.');
+            }
+
+            $scopeError = $this->auth->checkCloudScope($client, (int)$entity->cloud_id);
+            if ($scopeError !== null) {
+                return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
+            }
+
+            $ip = (string)$entity->nasname;
+            $cloudId = (int)$entity->cloud_id;
+
             if (!$nasTable->delete($entity)) {
                 throw new \RuntimeException('Failed to delete NAS registration.');
             }
@@ -321,9 +388,21 @@ class MduNasService
                 $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
             }
 
-            return array_values($syncTasksById);
+            return [
+                'nasId' => $nasId,
+                'cloudId' => $cloudId,
+                'ip' => $ip,
+                'syncTasks' => array_values($syncTasksById),
+            ];
         });
 
+        if (!isset($txResult['syncTasks'])) {
+            return $txResult;
+        }
+
+        $cloudId = (int)$txResult['cloudId'];
+        $ip = (string)$txResult['ip'];
+        $syncTasks = $txResult['syncTasks'];
         $taskIds = array_map(static fn(array $t): int => (int)$t['id'], $syncTasks);
         $syncResults = $this->executeSyncTasks($syncTasks);
         $remainingFailed = array_values(array_filter(
@@ -331,17 +410,23 @@ class MduNasService
             static fn($t): bool => in_array((string)$t->status, ['PENDING', 'FAILED'], true)
         ));
         $pendingIps = array_map(static fn($t): string => (string)$t->ip_address, $remainingFailed);
+        $superseded = $this->hasSupersededSyncResult($syncResults) || $nasTable->exists(['Nas.nasname' => $ip]);
 
-        if ($pendingIps !== []) {
-            $allDisabled = $this->areResultsDisabledOnly($syncResults);
+        if ($pendingIps !== [] || $superseded) {
+            $allDisabled = $pendingIps !== [] && $this->areResultsDisabledOnly($syncResults);
+            $onlySuperseded = $pendingIps === [] && $superseded;
             return [
                 'status' => 503,
                 'body' => [
                     'success' => false,
-                    'errorCode' => $allDisabled ? 'RUNTIME_SYNC_DISABLED' : 'RUNTIME_SYNC_FAILED',
-                    'message' => $allDisabled
-                        ? 'NAS deleted from database, but FreeRADIUS runtime synchronization is disabled by configuration.'
-                        : 'NAS deleted from database, but FreeRADIUS runtime cache eviction failed.',
+                    'errorCode' => $onlySuperseded
+                        ? 'CONFIGURATION_SUPERSEDED'
+                        : ($allDisabled ? 'RUNTIME_SYNC_DISABLED' : 'RUNTIME_SYNC_FAILED'),
+                    'message' => $onlySuperseded
+                        ? 'NAS deletion was superseded by a concurrent operation before runtime synchronization completed.'
+                        : ($allDisabled
+                            ? 'NAS deleted from database, but FreeRADIUS runtime synchronization is disabled by configuration.'
+                            : 'NAS deleted from database, but FreeRADIUS runtime cache eviction failed.'),
                     'nasId' => $nasId,
                     'cloudId' => $cloudId,
                     'publicIp' => $ip,
@@ -349,9 +434,10 @@ class MduNasService
                     'dbPersisted' => true,
                     'runtimeSynced' => false,
                     'operational' => false,
-                    'operationalStatus' => 'DEGRADED_SYNC_PENDING',
+                    'operationalStatus' => $onlySuperseded ? 'CONFIGURATION_SUPERSEDED' : 'DEGRADED_SYNC_PENDING',
+                    'superseded' => $superseded,
                     'runtimeSyncDisabled' => $this->hasDisabledSyncResult($syncResults),
-                    'retryable' => true,
+                    'retryable' => !$onlySuperseded,
                     'pendingSyncIps' => $pendingIps,
                     'retryEndpoint' => '/api/v1/mdu/nas/sync/retry',
                     'runtimeSync' => $syncResults,
@@ -557,25 +643,104 @@ class MduNasService
     {
         $syncResults = $syncTasks !== [] ? $this->executeSyncTasks($syncTasks) : [];
         $pendingIps = $this->findPendingIpsForNas((int)$entity->id, (string)$entity->nasname);
+        $latest = TableRegistry::getTableLocator()->get('Nas')->find()->where(['Nas.id' => (int)$entity->id])->first();
+        $dbStateChanged = $latest === null
+            || (string)$latest->nasname !== (string)$entity->nasname
+            || !hash_equals((string)$latest->secret, (string)$entity->secret)
+            || (int)$latest->active !== (int)$entity->active;
+        $superseded = $this->hasSupersededSyncResult($syncResults) || $dbStateChanged;
+
         $body = $this->formatNas($entity, $created, $pendingIps);
         $body['dbPersisted'] = true;
         $body['runtimeSync'] = $syncResults;
 
-        if ($pendingIps !== []) {
-            $allDisabled = $this->areResultsDisabledOnly($syncResults);
+        if ($pendingIps !== [] || $superseded) {
+            $allDisabled = $pendingIps !== [] && $this->areResultsDisabledOnly($syncResults);
+            $onlySuperseded = $pendingIps === [] && $superseded;
             $body['success'] = false;
-            $body['errorCode'] = $allDisabled ? 'RUNTIME_SYNC_DISABLED' : 'RUNTIME_SYNC_FAILED';
-            $body['message'] = $allDisabled
-                ? 'NAS database state persisted, but FreeRADIUS runtime synchronization is disabled by configuration.'
-                : 'NAS database state persisted, but FreeRADIUS runtime cache synchronization failed.';
+            $body['runtimeSynced'] = false;
+            $body['operational'] = false;
+            $body['operationalStatus'] = $onlySuperseded ? 'CONFIGURATION_SUPERSEDED' : 'DEGRADED_SYNC_PENDING';
+            $body['superseded'] = $superseded;
+            $body['errorCode'] = $onlySuperseded
+                ? 'CONFIGURATION_SUPERSEDED'
+                : ($allDisabled ? 'RUNTIME_SYNC_DISABLED' : 'RUNTIME_SYNC_FAILED');
+            $body['message'] = $onlySuperseded
+                ? 'NAS configuration was superseded by a concurrent update before runtime synchronization completed.'
+                : ($allDisabled
+                    ? 'NAS database state persisted, but FreeRADIUS runtime synchronization is disabled by configuration.'
+                    : 'NAS database state persisted, but FreeRADIUS runtime cache synchronization failed.');
             $body['runtimeSyncDisabled'] = $this->hasDisabledSyncResult($syncResults);
-            $body['retryable'] = true;
-            $body['retryEndpoint'] = '/api/v1/mdu/nas/sync/retry';
+            $body['retryable'] = !$onlySuperseded;
+            if (!$onlySuperseded) {
+                $body['retryEndpoint'] = '/api/v1/mdu/nas/sync/retry';
+            }
 
             return ['status' => 503, 'body' => $body];
         }
 
         return ['status' => $okStatus, 'body' => $body];
+    }
+
+    private function runSerializableNasTransaction($conn, callable $fn, int $maxAttempts = 3)
+    {
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            try {
+                return $conn->transactional($fn);
+            } catch (\PDOException $e) {
+                $sqlState = (string)($e->errorInfo[0] ?? $e->getCode());
+                $driverCode = (int)($e->errorInfo[1] ?? 0);
+                $retryable = $sqlState === '40001'
+                    || $driverCode === 1020
+                    || $driverCode === 1213
+                    || str_contains($e->getMessage(), '1020 Record has changed')
+                    || str_contains($e->getMessage(), '1213 Deadlock');
+                if (!$retryable || $attempt >= $maxAttempts) {
+                    throw $e;
+                }
+            }
+        }
+
+        return $conn->transactional($fn);
+    }
+
+    private function acquireIpLock($conn, string $ip): string
+    {
+        $lockName = 'mdu_nas_ip:' . sha1($ip);
+        $row = $conn->execute(
+            'SELECT GET_LOCK(:lock_name, 10) AS acquired',
+            ['lock_name' => $lockName]
+        )->fetch('assoc');
+
+        if ((int)($row['acquired'] ?? 0) !== 1) {
+            throw new \RuntimeException(sprintf('Timed out waiting for NAS registration lock for IP %s.', $ip));
+        }
+
+        return $lockName;
+    }
+
+    private function releaseIpLock($conn, ?string $lockName): void
+    {
+        if ($lockName === null) {
+            return;
+        }
+
+        try {
+            $conn->execute('SELECT RELEASE_LOCK(:lock_name)', ['lock_name' => $lockName]);
+        } catch (\Throwable $e) {
+            // Preserve the primary transaction outcome or error.
+        }
+    }
+
+    private function hasSupersededSyncResult(array $syncResults): bool
+    {
+        foreach ($syncResults as $res) {
+            if (!empty($res['superseded'])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -756,10 +921,29 @@ class MduNasService
             }
 
             $applied = $stmt->rowCount() > 0;
-            $res['ok'] = $isSynced;
+            $alreadySynced = false;
+            $superseded = false;
+            if (!$applied) {
+                $currentRow = $conn->execute(
+                    'SELECT status, sync_generation FROM mdu_nas_runtime_syncs WHERE id = :id',
+                    ['id' => $taskId]
+                )->fetch('assoc');
+                if (
+                    is_array($currentRow)
+                    && (int)$currentRow['sync_generation'] === $expectedGen
+                    && (string)$currentRow['status'] === 'SYNCED'
+                ) {
+                    $alreadySynced = true;
+                } else {
+                    $superseded = true;
+                }
+            }
+
+            $res['ok'] = $isSynced || $alreadySynced;
             $res['expectedGeneration'] = $expectedGen;
             $res['applied'] = $applied;
-            $res['superseded'] = !$applied;
+            $res['alreadySynced'] = $alreadySynced;
+            $res['superseded'] = $superseded;
             $syncResults[$ip] = $res;
         }
 
