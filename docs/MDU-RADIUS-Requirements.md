@@ -266,15 +266,32 @@ Validate existing PPSK authentication filtering (`permanent_users.active = 1`) a
 | Dynamic Client lookup | Global `NAS-Identifier` lookup (`dynamic_clients.nasidentifier`) |
 | Authentication / Accounting ports | Standard UDP `1812` / `1813` (no dedicated Property ports, no RadSec, no local proxy) |
 
-### 8.2 Service-to-Service Authorization Scopes (`MduServiceAuth`)
+### 8.2 Service-to-Service Authorization Scopes & Transport Security (`MduServiceAuth`)
 
 | Scope | Resource / Permission |
 |---|---|
 | `mdu:ppsk:read`, `mdu:ppsk:write`, `mdu:ppsk:revoke`, `mdu:ppsk:secret:read` | Existing PR #9 PPSK credential lifecycle (`mdu:ppsk:*` does **not** grant infrastructure scopes) |
 | `mdu:cloud:read`, `mdu:cloud:write` | Cloud ensure/view/lookup/update/delete (`POST /ensure` requires unpinned client; `realm_id`-pinned clients blocked) |
 | `mdu:realm:read`, `mdu:realm:write` | Realm ensure/list/view/update/delete, plus `realm_ssids` and `realm_vlans` prerequisites |
-| `mdu:nas:read`, `mdu:nas:write` | Property NAS registration, IP update, secret rotation, disablement, deletion (secrets never returned) |
+| `mdu:nas:read`, `mdu:nas:write` | Property NAS registration, IP update, secret rotation, disablement, deletion, and runtime sync retry (`POST /nas/sync/retry`); secrets never returned |
 | `mdu:dynamic-client:read`, `mdu:dynamic-client:write` | Dynamic Client registration, lookup by `nasIdentifier`, update, delete |
+
+#### HTTPS & Reverse-Proxy Environment Configuration (`cake4/rd_cake/config/Mdu.php`)
+
+| Environment Variable | Default | Purpose |
+|---|---|---|
+| `RADIUSDESK_MDU_REQUIRE_HTTPS` | `true` | Require HTTPS across all `/api/v1/ppsk/*` and `/api/v1/mdu/*` endpoints (`false` only for isolated local/CI HTTP testing). |
+| `RADIUSDESK_MDU_TRUST_PROXY_PROTO` | `false` | Disabled by default so caller-supplied `X-Forwarded-Proto: https` headers are ignored over insecure HTTP. |
+| `RADIUSDESK_MDU_TRUSTED_PROXIES` | `""` | Comma-separated trusted proxy IPs/CIDRs (checked strictly against `REMOTE_ADDR`, never forwarding headers) required when `RADIUSDESK_MDU_TRUST_PROXY_PROTO=true`. |
+
+| HTTPS required | Proxy trust | Connection | Expected result |
+|---|---|---|---|
+| `true` | `false` | Direct HTTPS | Accepted |
+| `true` | `false` | Direct HTTP | Rejected (`426 INSECURE_TRANSPORT`) |
+| `true` | `false` | HTTP with forwarded HTTPS header | Rejected (`426 INSECURE_TRANSPORT`) |
+| `true` | `true` | HTTP from trusted proxy (`REMOTE_ADDR` in `RADIUSDESK_MDU_TRUSTED_PROXIES`) with `X-Forwarded-Proto: https` | Accepted |
+| `true` | `true` | HTTP from untrusted source with `X-Forwarded-Proto: https` (or empty trusted proxy list) | Rejected (`426 INSECURE_TRANSPORT`) |
+| `false` | `false` | Direct HTTP | Accepted |
 
 ### 8.3 Infrastructure Provisioning APIs (`/api/v1/mdu`)
 

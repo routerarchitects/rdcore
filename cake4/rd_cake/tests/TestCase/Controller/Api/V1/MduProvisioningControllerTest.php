@@ -27,7 +27,8 @@ class MduProvisioningControllerTest extends TestCase
         parent::setUp();
         Configure::write('debug', true);
         Configure::write('Mdu.requireHttps', true);
-        Configure::write('Mdu.trustForwardedProto', true);
+        Configure::write('Mdu.trustForwardedProto', false);
+        Configure::write('Mdu.trustedProxies', []);
         Configure::write('Mdu.nas.disableRuntimeSync', true);
 
         $conn = ConnectionManager::get('default');
@@ -126,19 +127,36 @@ class MduProvisioningControllerTest extends TestCase
         ]));
     }
 
-    private function authHeaders(string $token): array
+    private function setAuthRequest(string $token, bool $directHttps = true, ?string $remoteAddr = null, ?string $forwardedProto = null, ?string $spoofedFor = null): void
     {
-        return [
+        $headers = [
             'Authorization' => 'Bearer ' . $token,
-            'X-Forwarded-Proto' => 'https',
             'Content-Type' => 'application/json',
             'Accept' => 'application/json',
         ];
+        if ($forwardedProto !== null) {
+            $headers['X-Forwarded-Proto'] = $forwardedProto;
+        }
+        if ($spoofedFor !== null) {
+            $headers['X-Forwarded-For'] = $spoofedFor;
+            $headers['X-Real-IP'] = $spoofedFor;
+        }
+        $env = [];
+        if ($directHttps) {
+            $env['HTTPS'] = 'on';
+        }
+        if ($remoteAddr !== null) {
+            $env['REMOTE_ADDR'] = $remoteAddr;
+        }
+        $this->configRequest([
+            'environment' => $env,
+            'headers' => $headers,
+        ]);
     }
 
     public function testPpskWildcardTokenCannotProvisionInfrastructure(): void
     {
-        $this->configRequest(['headers' => $this->authHeaders($this->ppskWildcardToken)]);
+        $this->setAuthRequest($this->ppskWildcardToken);
         $this->post('/api/v1/mdu/clouds/ensure', json_encode([
             'externalEntityId' => 'entity-unauth-1',
             'name' => 'Blocked Cloud',
@@ -147,7 +165,7 @@ class MduProvisioningControllerTest extends TestCase
         $body = json_decode((string)$this->_response->getBody(), true);
         $this->assertSame('INSUFFICIENT_SCOPE', $body['errorCode']);
 
-        $this->configRequest(['headers' => $this->authHeaders($this->ppskWildcardToken)]);
+        $this->setAuthRequest($this->ppskWildcardToken);
         $this->post('/api/v1/mdu/nas/register', json_encode([
             'cloudId' => $this->cloud10Id,
             'name' => 'Prop-10',
@@ -160,7 +178,7 @@ class MduProvisioningControllerTest extends TestCase
     public function testCloudPinnedAndRealmPinnedTenantBoundaries(): void
     {
         // Cloud-pinned token cannot create arbitrary new Clouds
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/clouds/ensure', json_encode([
             'externalEntityId' => 'entity-new-2',
             'name' => 'Other Cloud',
@@ -170,7 +188,7 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertSame('FORBIDDEN_CLOUD_SCOPE', $body['errorCode']);
 
         // Realm-pinned token cannot access cloud-level operations
-        $this->configRequest(['headers' => $this->authHeaders($this->realmPinnedToken)]);
+        $this->setAuthRequest($this->realmPinnedToken);
         $this->get('/api/v1/mdu/clouds/' . $this->cloud10Id);
         $this->assertResponseCode(403);
         $body2 = json_decode((string)$this->_response->getBody(), true);
@@ -179,7 +197,7 @@ class MduProvisioningControllerTest extends TestCase
 
     public function testCloudEnsureIdempotencyUpdateAndDependencyProtection(): void
     {
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->post('/api/v1/mdu/clouds/ensure', json_encode([
             'externalEntityId' => 'entity-uuid-001',
             'name' => 'Property-A',
@@ -190,7 +208,7 @@ class MduProvisioningControllerTest extends TestCase
         $cloudId = (int)$first['cloudId'];
 
         // Replay with same externalEntityId even if name differs -> idempotent reuse
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->post('/api/v1/mdu/clouds/ensure', json_encode([
             'externalEntityId' => 'entity-uuid-001',
             'name' => 'Property-A-Renamed',
@@ -201,19 +219,19 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertSame($cloudId, (int)$replay['cloudId']);
 
         // Retrieve by external ID
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->get('/api/v1/mdu/clouds/by-external/entity-uuid-001');
         $this->assertResponseCode(200);
 
         // Update name via PATCH
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->patch('/api/v1/mdu/clouds/' . $cloudId, json_encode(['name' => 'Property-A-Updated']));
         $this->assertResponseCode(200);
         $upd = json_decode((string)$this->_response->getBody(), true);
         $this->assertSame('Property-A-Updated', $upd['name']);
 
         // Add dependent Realm -> DELETE Cloud must return 409
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->post('/api/v1/mdu/realms/ensure', json_encode([
             'cloudId' => $cloudId,
             'name' => 'Residents',
@@ -222,16 +240,16 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertResponseCode(201);
         $realmBody = json_decode((string)$this->_response->getBody(), true);
 
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->delete('/api/v1/mdu/clouds/' . $cloudId);
         $this->assertResponseCode(409);
 
         // Delete Realm then Cloud succeeds
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->delete('/api/v1/mdu/realms/' . $realmBody['realmId']);
         $this->assertResponseCode(200);
 
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->delete('/api/v1/mdu/clouds/' . $cloudId);
         $this->assertResponseCode(200);
     }
@@ -239,7 +257,7 @@ class MduProvisioningControllerTest extends TestCase
     public function testRealmIdempotencyPrerequisitesAndDynamicClientAtomicity(): void
     {
         // Automatic Realm creation with SSID, VLAN, and default Profile
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/realms/ensure', json_encode([
             'cloudId' => $this->cloud10Id,
             'name' => 'Residents',
@@ -256,7 +274,7 @@ class MduProvisioningControllerTest extends TestCase
         $realmId = (int)$r1['realmId'];
 
         // Retry same logical SSID reference -> returns existing Realm
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/realms/ensure', json_encode([
             'cloudId' => $this->cloud10Id,
             'name' => 'Residents',
@@ -268,7 +286,7 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertSame($realmId, (int)$r2['realmId']);
 
         // Invalid realmId in Dynamic Client registration must roll back atomically
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-Broken',
             'nasIdentifier' => 'ap-broken-01',
@@ -281,7 +299,7 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertFalse($dcTable->exists(['nasidentifier' => 'ap-broken-01']));
 
         // Valid Dynamic Client registration + retry
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-001-Residents',
             'nasIdentifier' => 'ap001-ssid01',
@@ -294,7 +312,7 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertResponseCode(201);
 
         // Retry same Dynamic Client -> 200
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-001-Residents',
             'nasIdentifier' => 'ap001-ssid01',
@@ -307,7 +325,7 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertResponseCode(200);
 
         // Conflicting NAS-Identifier in another Cloud -> 409
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->post('/api/v1/mdu/clouds/ensure', json_encode([
             'externalEntityId' => 'entity-uuid-002',
             'name' => 'Property-B',
@@ -315,7 +333,7 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertResponseCode(201);
         $cloud20 = json_decode((string)$this->_response->getBody(), true);
 
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-Dup',
             'nasIdentifier' => 'ap001-ssid01',
@@ -326,14 +344,14 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertResponseCode(409);
 
         // Realm still referenced by DynamicClient cannot be deleted -> 409
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->delete('/api/v1/mdu/realms/' . $realmId);
         $this->assertResponseCode(409);
     }
 
     public function testNasRegistrationConflictSecretHidingAndOwprovRevocationEndpoint(): void
     {
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/nas/register', json_encode([
             'cloudId' => $this->cloud10Id,
             'name' => 'Property-A',
@@ -347,14 +365,14 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertTrue($nas['hasSecret']);
 
         // Conflicting public IP on another Cloud -> 409
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->post('/api/v1/mdu/clouds/ensure', json_encode([
             'externalEntityId' => 'entity-uuid-conflict',
             'name' => 'Property-Conflict',
         ]));
         $cloud2 = json_decode((string)$this->_response->getBody(), true);
 
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->post('/api/v1/mdu/nas/register', json_encode([
             'cloudId' => (int)$cloud2['cloudId'],
             'name' => 'Property-Conflict',
@@ -395,7 +413,7 @@ class MduProvisioningControllerTest extends TestCase
         $realms->saveOrFail($realm2);
 
         // 1. Successful initial registration
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-RD02-Init',
             'nasIdentifier' => 'ap-rd02-01',
@@ -414,7 +432,7 @@ class MduProvisioningControllerTest extends TestCase
         };
         $dcrTable->getEventManager()->on('Model.beforeSave', $realmFailListener);
         try {
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
                 'name' => 'AP-RD02-ShouldRollback',
                 'nasIdentifier' => 'ap-rd02-01',
@@ -446,7 +464,7 @@ class MduProvisioningControllerTest extends TestCase
         };
         $dcsTable->getEventManager()->on('Model.beforeSave', $settingsFailListener);
         try {
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
                 'name' => 'AP-RD02-SettingsFailExisting',
                 'nasIdentifier' => 'ap-rd02-01',
@@ -456,7 +474,7 @@ class MduProvisioningControllerTest extends TestCase
             ]));
             $this->assertResponseCode(500);
 
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
                 'name' => 'AP-RD02-NewRollback',
                 'nasIdentifier' => 'ap-rd02-new-fail',
@@ -481,7 +499,7 @@ class MduProvisioningControllerTest extends TestCase
     public function testDynamicClientConcurrentRaceAndCrossCloudRealmAssociation(): void
     {
         // Create Cloud 20 with a Realm to verify cross-Cloud Realm association remains supported
-        $this->configRequest(['headers' => $this->authHeaders($this->adminProvToken)]);
+        $this->setAuthRequest($this->adminProvToken);
         $this->post('/api/v1/mdu/clouds/ensure', json_encode([
             'externalEntityId' => 'entity-rd02-cross',
             'name' => 'Cross-Cloud-20',
@@ -496,7 +514,7 @@ class MduProvisioningControllerTest extends TestCase
         $crossRealmId = (int)$crossRealm->id;
 
         // Valid cross-Cloud Realm association (Cloud 10 Dynamic Client associated with Cloud 20 Realm)
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-CrossCloud',
             'nasIdentifier' => 'ap-cross-01',
@@ -518,7 +536,7 @@ class MduProvisioningControllerTest extends TestCase
         $dcTable->getEventManager()->on('Model.beforeSave', $dupListener);
         try {
             // Matching effective config -> idempotent 200
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
                 'name' => 'AP-CrossCloud',
                 'nasIdentifier' => 'ap-cross-01',
@@ -531,7 +549,7 @@ class MduProvisioningControllerTest extends TestCase
             $this->assertResponseCode(200);
 
             // Conflicting concurrent payload (different realm or active/settings) -> 409 conflict (NOT 200)
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
                 'name' => 'AP-CrossCloud-Changed',
                 'nasIdentifier' => 'ap-cross-01',
@@ -626,7 +644,7 @@ class MduProvisioningControllerTest extends TestCase
 
         try {
             // 1. Repeated idempotent NAS registration succeeds cleanly
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/nas/register', json_encode([
                 'cloudId' => $this->cloud10Id,
                 'name' => 'Prop-Sync-Test',
@@ -639,7 +657,7 @@ class MduProvisioningControllerTest extends TestCase
             $this->assertTrue($nas['runtimeSynced']);
             $nasId = (int)$nas['nasId'];
 
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/nas/register', json_encode([
                 'cloudId' => $this->cloud10Id,
                 'name' => 'Prop-Sync-Test',
@@ -652,7 +670,7 @@ class MduProvisioningControllerTest extends TestCase
 
             // 2. Shared-secret rotation fails runtime sync -> 503 RUNTIME_SYNC_FAILED, GET reports non-operational
             $fakeSync->failIps['198.51.100.10'] = true;
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['sharedSecret' => 'RotatedSecret2']));
             $this->assertResponseCode(503);
             $rotFail = json_decode((string)$this->_response->getBody(), true);
@@ -662,7 +680,7 @@ class MduProvisioningControllerTest extends TestCase
             $this->assertFalse($rotFail['operational']);
             $this->assertSame(['198.51.100.10'], $rotFail['pendingSyncIps']);
 
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->get('/api/v1/mdu/nas/' . $nasId);
             $this->assertResponseCode(200);
             $getDegraded = json_decode((string)$this->_response->getBody(), true);
@@ -671,7 +689,7 @@ class MduProvisioningControllerTest extends TestCase
 
             // 3. Unchanged POST /nas/register recovers previously failed eviction
             $fakeSync->failIps = [];
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/nas/register', json_encode([
                 'cloudId' => $this->cloud10Id,
                 'name' => 'Prop-Sync-Test',
@@ -687,7 +705,7 @@ class MduProvisioningControllerTest extends TestCase
             // 4. Public-IP change requires eviction of BOTH old and new IPs; fail old IP, recover via /nas/sync/retry
             $fakeSync->failIps = ['198.51.100.10' => true];
             $fakeSync->calls = [];
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['publicIp' => '198.51.100.20']));
             $this->assertResponseCode(503);
             $ipChange = json_decode((string)$this->_response->getBody(), true);
@@ -697,7 +715,7 @@ class MduProvisioningControllerTest extends TestCase
 
             $fakeSync->failIps = [];
             $fakeSync->calls = [];
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['cloudId' => $this->cloud10Id, 'nasId' => $nasId]));
             $this->assertResponseCode(200);
             $retriedIp = json_decode((string)$this->_response->getBody(), true);
@@ -706,7 +724,7 @@ class MduProvisioningControllerTest extends TestCase
 
             // 5. NAS deletion with failed sync preserves IP for retry, then recovers via cloud retry endpoint
             $fakeSync->failIps = ['198.51.100.20' => true];
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->delete('/api/v1/mdu/nas/' . $nasId);
             $this->assertResponseCode(503);
             $delFail = json_decode((string)$this->_response->getBody(), true);
@@ -717,7 +735,7 @@ class MduProvisioningControllerTest extends TestCase
 
             $fakeSync->failIps = [];
             $fakeSync->calls = [];
-            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->setAuthRequest($this->cloud10Token);
             $this->post('/api/v1/mdu/clouds/' . $this->cloud10Id . '/nas/sync/retry', json_encode([]));
             $this->assertResponseCode(200);
             $delRecovered = json_decode((string)$this->_response->getBody(), true);
@@ -736,7 +754,7 @@ class MduProvisioningControllerTest extends TestCase
         $realms->saveOrFail($realm);
 
         // 1. Registration without defaultKey or ppskDefaultKey leaves both unconfigured (never '12345678')
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-NoDefaultKey',
             'nasIdentifier' => 'ap-no-def-01',
@@ -753,7 +771,7 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertFalse($dcsTable->exists(['dynamic_client_id' => $dc1->id, 'name' => 'ppsk_default_key']));
 
         // 2. Registration WITH explicit defaultKey & ppskDefaultKey persists both
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-ExplicitDefaultKey',
             'nasIdentifier' => 'ap-exp-def-02',
@@ -772,7 +790,7 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertSame('ExplicitPpskFallback#1', (string)$ppskKeyRow->value);
 
         // 3. Ordinary repeated registration omitting defaultKey / ppskDefaultKey preserves existing keys
-        $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+        $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'name' => 'AP-ExplicitDefaultKey',
             'nasIdentifier' => 'ap-exp-def-02',
@@ -786,5 +804,71 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertSame('ExplicitLobbyKey#1', (string)$dc2After->default_key);
         $ppskKeyAfter = $dcsTable->find()->where(['dynamic_client_id' => $dc2After->id, 'name' => 'ppsk_default_key'])->firstOrFail();
         $this->assertSame('ExplicitPpskFallback#1', (string)$ppskKeyAfter->value);
+    }
+
+    public function testProxyHeaderTrustDefaultsAndTrustedProxyEnforcement(): void
+    {
+        // 1. Verify shipped config/Mdu.php defaults disable forwarded proto trust & require HTTPS
+        $freshConfig = require CONFIG . 'Mdu.php';
+        $this->assertTrue($freshConfig['Mdu']['requireHttps']);
+        $this->assertFalse($freshConfig['Mdu']['trustForwardedProto']);
+        $this->assertSame([], $freshConfig['Mdu']['trustedProxies']);
+
+        $url = '/api/v1/mdu/clouds/' . $this->cloud10Id;
+
+        // 2. Direct HTTPS succeeds with default proxy trust = false
+        $this->setAuthRequest($this->adminProvToken, true);
+        $this->get($url);
+        $this->assertResponseCode(200);
+
+        // 3. Direct HTTP fails when requireHttps = true
+        $this->setAuthRequest($this->adminProvToken, false, '203.0.113.5');
+        $this->get($url);
+        $this->assertResponseCode(426);
+        $this->assertSame('INSECURE_TRANSPORT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // 4. Spoofed X-Forwarded-Proto: https + spoofed X-Forwarded-For rejected when trustForwardedProto = false
+        $this->setAuthRequest($this->adminProvToken, false, '127.0.0.1', 'https', '127.0.0.1');
+        $this->get($url);
+        $this->assertResponseCode(426);
+
+        // 5. trustForwardedProto = true WITHOUT trustedProxies still fails closed
+        Configure::write('Mdu.trustForwardedProto', true);
+        Configure::write('Mdu.trustedProxies', []);
+        $this->setAuthRequest($this->adminProvToken, false, '10.20.1.5', 'https');
+        $this->get($url);
+        $this->assertResponseCode(426);
+
+        // 6. Trusted proxy CIDR/IP matches REMOTE_ADDR -> accepted; untrusted REMOTE_ADDR with spoofed forwarding headers -> rejected
+        Configure::write('Mdu.trustedProxies', ['10.20.0.0/16', '192.0.2.10']);
+
+        $this->setAuthRequest($this->adminProvToken, false, '10.20.1.5', 'https');
+        $this->get($url);
+        $this->assertResponseCode(200);
+
+        $this->setAuthRequest($this->adminProvToken, false, '192.0.2.10', 'https');
+        $this->get($url);
+        $this->assertResponseCode(200);
+
+        // Trusted proxy sending X-Forwarded-Proto: http -> rejected
+        $this->setAuthRequest($this->adminProvToken, false, '192.0.2.10', 'http');
+        $this->get($url);
+        $this->assertResponseCode(426);
+
+        // Untrusted source IP spoofing X-Forwarded-For: 10.20.1.5 -> rejected
+        $this->setAuthRequest($this->adminProvToken, false, '198.51.100.99', 'https', '10.20.1.5');
+        $this->get($url);
+        $this->assertResponseCode(426);
+
+        // 7. Development HTTP mode (requireHttps = false) accepts direct HTTP and still enforces Bearer/scope checks
+        Configure::write('Mdu.requireHttps', false);
+        Configure::write('Mdu.trustForwardedProto', false);
+        $this->setAuthRequest($this->adminProvToken, false, '203.0.113.5');
+        $this->get($url);
+        $this->assertResponseCode(200);
+
+        $this->setAuthRequest($this->ppskWildcardToken, false, '203.0.113.5');
+        $this->get($url);
+        $this->assertResponseCode(403);
     }
 }

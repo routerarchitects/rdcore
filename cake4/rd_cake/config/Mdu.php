@@ -3,10 +3,13 @@ declare(strict_types=1);
 
 return [
     'Mdu' => [
-        // Enforce HTTPS (directly or via trusted reverse-proxy X-Forwarded-Proto: https).
+        // Enforce HTTPS directly from the incoming TLS connection by default.
+        // Forwarded protocol headers are untrusted unless both RADIUSDESK_MDU_TRUST_PROXY_PROTO=true
+        // AND the immediate peer IP matches RADIUSDESK_MDU_TRUSTED_PROXIES (comma-separated IPs/CIDRs).
         // Set RADIUSDESK_MDU_REQUIRE_HTTPS=false only for isolated local/CI testing without TLS.
         'requireHttps' => filter_var(env('RADIUSDESK_MDU_REQUIRE_HTTPS', 'true'), FILTER_VALIDATE_BOOLEAN),
-        'trustForwardedProto' => filter_var(env('RADIUSDESK_MDU_TRUST_PROXY_PROTO', 'true'), FILTER_VALIDATE_BOOLEAN),
+        'trustForwardedProto' => filter_var(env('RADIUSDESK_MDU_TRUST_PROXY_PROTO', 'false'), FILTER_VALIDATE_BOOLEAN),
+        'trustedProxies' => array_values(array_filter(array_map('trim', explode(',', (string)env('RADIUSDESK_MDU_TRUSTED_PROXIES', ''))))),
 
         // Optional 32-byte key (raw, hex:..., or base64:...). Falls back to HKDF-SHA256 from Security::getSalt().
         'encryptionKey' => env('RADIUSDESK_MDU_ENCRYPTION_KEY', ''),

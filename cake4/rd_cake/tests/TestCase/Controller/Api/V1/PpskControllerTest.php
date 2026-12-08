@@ -27,7 +27,8 @@ class PpskControllerTest extends TestCase
         parent::setUp();
         Configure::write('debug', true);
         Configure::write('Mdu.requireHttps', true);
-        Configure::write('Mdu.trustForwardedProto', true);
+        Configure::write('Mdu.trustForwardedProto', false);
+        Configure::write('Mdu.trustedProxies', []);
 
         $conn = ConnectionManager::get('default');
         $conn->execute('DELETE FROM mdu_revocation_targets');
@@ -121,11 +122,11 @@ class PpskControllerTest extends TestCase
         $this->post('/api/v1/ppsk/ensure-active', json_encode($payload));
         $this->assertResponseCode(426);
 
-        // Missing token rejected (401)
-        $this->configRequest(['headers' => [
-            'X-Forwarded-Proto' => 'https',
-            'Content-Type' => 'application/json',
-        ]]);
+        // Missing token rejected (401) over direct HTTPS
+        $this->configRequest([
+            'environment' => ['HTTPS' => 'on'],
+            'headers' => ['Content-Type' => 'application/json'],
+        ]);
         $this->post('/api/v1/ppsk/ensure-active', json_encode($payload));
         $this->assertResponseCode(401);
 
@@ -531,10 +532,12 @@ class PpskControllerTest extends TestCase
 
     private function setAuthHeaders(string $token): void
     {
-        $this->configRequest(['headers' => [
-            'X-Forwarded-Proto' => 'https',
-            'Authorization' => 'Bearer ' . $token,
-            'Content-Type' => 'application/json',
-        ]]);
+        $this->configRequest([
+            'environment' => ['HTTPS' => 'on'],
+            'headers' => [
+                'Authorization' => 'Bearer ' . $token,
+                'Content-Type' => 'application/json',
+            ],
+        ]);
     }
 }

@@ -154,14 +154,86 @@ class MduServiceAuth
             return true;
         }
 
-        if ((bool)Configure::read('Mdu.trustForwardedProto', true)) {
-            $proto = strtolower(trim((string)$request->getHeaderLine('X-Forwarded-Proto')));
-            if ($proto === 'https') {
-                return true;
+        // Disabled by default: never trust X-Forwarded-Proto unless explicitly enabled
+        // AND the immediate TCP peer (REMOTE_ADDR, not caller-supplied forwarding headers)
+        // originates from an explicitly configured trusted proxy IP or CIDR network.
+        if (!(bool)Configure::read('Mdu.trustForwardedProto', false)) {
+            return false;
+        }
+
+        $trustedProxies = Configure::read('Mdu.trustedProxies', []);
+        if (is_string($trustedProxies)) {
+            $trustedProxies = array_values(array_filter(array_map('trim', explode(',', $trustedProxies))));
+        }
+        if (!is_array($trustedProxies) || $trustedProxies === []) {
+            return false;
+        }
+
+        $remoteAddr = trim((string)($request->getServerParams()['REMOTE_ADDR'] ?? ''));
+        if ($remoteAddr === '' || !$this->ipMatchesTrustedList($remoteAddr, $trustedProxies)) {
+            return false;
+        }
+
+        $proto = strtolower(trim((string)$request->getHeaderLine('X-Forwarded-Proto')));
+        if ($proto === 'https') {
+            return true;
+        }
+
+        return false;
+    }
+
+    private function ipMatchesTrustedList(string $remoteAddr, array $trustedProxies): bool
+    {
+        $remoteBin = @inet_pton($remoteAddr);
+        if ($remoteBin === false) {
+            return false;
+        }
+
+        foreach ($trustedProxies as $entry) {
+            $entry = trim((string)$entry);
+            if ($entry === '') {
+                continue;
+            }
+            if (str_contains($entry, '/')) {
+                [$subnet, $prefixRaw] = explode('/', $entry, 2);
+                $subnetBin = @inet_pton(trim($subnet));
+                if ($subnetBin === false || strlen($subnetBin) !== strlen($remoteBin) || !is_numeric($prefixRaw)) {
+                    continue;
+                }
+                $prefix = (int)$prefixRaw;
+                $maxBits = strlen($remoteBin) * 8;
+                if ($prefix < 0 || $prefix > $maxBits) {
+                    continue;
+                }
+                if ($this->cidrMatches($remoteBin, $subnetBin, $prefix)) {
+                    return true;
+                }
+            } else {
+                $proxyBin = @inet_pton($entry);
+                if ($proxyBin !== false && $proxyBin === $remoteBin) {
+                    return true;
+                }
             }
         }
 
         return false;
+    }
+
+    private function cidrMatches(string $addrBin, string $subnetBin, int $prefixBits): bool
+    {
+        $fullBytes = intdiv($prefixBits, 8);
+        $remBits = $prefixBits % 8;
+
+        if ($fullBytes > 0 && substr($addrBin, 0, $fullBytes) !== substr($subnetBin, 0, $fullBytes)) {
+            return false;
+        }
+        if ($remBits === 0) {
+            return true;
+        }
+
+        $mask = (0xFF << (8 - $remBits)) & 0xFF;
+
+        return (ord($addrBin[$fullBytes]) & $mask) === (ord($subnetBin[$fullBytes]) & $mask);
     }
 
     private function extractBearerToken(ServerRequest $request): ?string
