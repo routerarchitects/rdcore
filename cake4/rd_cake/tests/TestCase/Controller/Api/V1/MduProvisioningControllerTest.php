@@ -871,4 +871,162 @@ class MduProvisioningControllerTest extends TestCase
         $this->get($url);
         $this->assertResponseCode(403);
     }
+
+    public function testNasRuntimeSyncGenerationFencingPreventsStaleOverwrites(): void
+    {
+        $syncTable = TableRegistry::getTableLocator()->get('MduNasRuntimeSyncs');
+        $noOpSync = new class implements RadiusRuntimeSyncInterface {
+            public array $outcomes = [];
+            public function evictClient(string $ipAddress): array
+            {
+                if (isset($this->outcomes[$ipAddress])) {
+                    return $this->outcomes[$ipAddress];
+                }
+                return ['ok' => true, 'status' => 'evicted', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => ''];
+            }
+        };
+
+        Configure::write('Mdu.nas.disableRuntimeSync', false);
+        Configure::write('Mdu.nas.runtimeSyncInstance', $noOpSync);
+
+        try {
+            // 1. Register NAS -> creates task with sync_generation = 1, SYNCED
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Prop-Fence-1',
+                'publicIp' => '198.51.100.30',
+                'sharedSecret' => 'FenceSecret1',
+            ]));
+            $this->assertResponseCode(201);
+            $nasId = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+
+            $task1 = $syncTable->find()->where(['ip_address' => '198.51.100.30'])->firstOrFail();
+            $this->assertSame(1, (int)$task1->sync_generation);
+            $this->assertSame('SYNCED', (string)$task1->status);
+
+            // Build an independent PDO connection to verify no DB transaction/row locks are held during evictClient()
+            $dbCfg = ConnectionManager::getConfig('default');
+            $extPdo = new \PDO(
+                sprintf('mysql:host=%s;dbname=%s;charset=utf8', $dbCfg['host'], $dbCfg['database']),
+                $dbCfg['username'],
+                $dbCfg['password'],
+                [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
+            );
+
+            // 2. Request A rotates secret (gen = 2). While evictClient() runs, Request B updates secret concurrently (gen = 3, PENDING).
+            // Request A's eviction returns ok=true, but MUST NOT overwrite gen=3 PENDING back to SYNCED.
+            $hookedSync = new class($extPdo, $nasId) implements RadiusRuntimeSyncInterface {
+                public string $mode = 'supersede_with_pending';
+                public bool $inTxDuringEvict = true;
+                private \PDO $pdo;
+                private int $nasId;
+                public function __construct(\PDO $pdo, int $nasId)
+                {
+                    $this->pdo = $pdo;
+                    $this->nasId = $nasId;
+                }
+                public function evictClient(string $ipAddress): array
+                {
+                    $this->inTxDuringEvict = ConnectionManager::get('default')->inTransaction();
+                    if ($this->mode === 'supersede_with_pending') {
+                        // Independent session modifies both nas & mdu_nas_runtime_syncs row while Request A awaits radmin
+                        $this->pdo->prepare("UPDATE nas SET secret = 'FenceSecret3' WHERE id = ?")->execute([$this->nasId]);
+                        $this->pdo->prepare(
+                            "UPDATE mdu_nas_runtime_syncs SET operation = 'ROTATE_SECRET', status = 'PENDING', sync_generation = sync_generation + 1, last_error = NULL WHERE ip_address = ?"
+                        )->execute([$ipAddress]);
+                        return ['ok' => true, 'status' => 'evicted', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => ''];
+                    }
+                    if ($this->mode === 'fail_after_newer_synced') {
+                        $this->pdo->prepare(
+                            "UPDATE mdu_nas_runtime_syncs SET status = 'SYNCED', sync_generation = sync_generation + 1, last_error = NULL, synced_at = UTC_TIMESTAMP(6) WHERE ip_address = ?"
+                        )->execute([$ipAddress]);
+                        return ['ok' => false, 'status' => 'failed', 'alreadyAbsent' => false, 'exitCode' => 2, 'output' => 'stale failure'];
+                    }
+                    if ($this->mode === 'fail_after_same_gen_retry_succeeded') {
+                        $this->pdo->prepare(
+                            "UPDATE mdu_nas_runtime_syncs SET status = 'SYNCED', last_error = NULL, synced_at = UTC_TIMESTAMP(6) WHERE ip_address = ?"
+                        )->execute([$ipAddress]);
+                        return ['ok' => false, 'status' => 'failed', 'alreadyAbsent' => false, 'exitCode' => 2, 'output' => 'late retry failure'];
+                    }
+                    return ['ok' => true, 'status' => 'evicted', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => ''];
+                }
+            };
+
+            Configure::write('Mdu.nas.runtimeSyncInstance', $hookedSync);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['sharedSecret' => 'FenceSecret2']));
+            $this->assertFalse($hookedSync->inTxDuringEvict);
+            $this->assertResponseCode(503);
+            $resA = json_decode((string)$this->_response->getBody(), true);
+            $this->assertFalse($resA['runtimeSynced']);
+            $this->assertFalse($resA['operational']);
+            $this->assertTrue($resA['runtimeSync']['198.51.100.30']['superseded']);
+            $this->assertSame(['198.51.100.30'], $resA['pendingSyncIps']);
+
+            $taskAfterA = $syncTable->find()->where(['ip_address' => '198.51.100.30'])->firstOrFail();
+            $this->assertSame(3, (int)$taskAfterA->sync_generation);
+            $this->assertSame('PENDING', (string)$taskAfterA->status);
+
+            // 3. Stale failure on retry (gen 3 -> external gen 4 SYNCED) cannot clobber newer SYNCED or write last_error
+            $hookedSync->mode = 'fail_after_newer_synced';
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['nasId' => $nasId]));
+            $this->assertResponseCode(200);
+            $retryBody = json_decode((string)$this->_response->getBody(), true);
+            $this->assertTrue($retryBody['runtimeSync']['198.51.100.30']['superseded']);
+            $taskAfterFail = $syncTable->find()->where(['ip_address' => '198.51.100.30'])->firstOrFail();
+            $this->assertSame(4, (int)$taskAfterFail->sync_generation);
+            $this->assertSame('SYNCED', (string)$taskAfterFail->status);
+            $this->assertNull($taskAfterFail->last_error);
+
+            // 4. Same-generation concurrent retry failure cannot revert already-SYNCED row back to FAILED
+            $noOpSync->outcomes['198.51.100.30'] = ['ok' => false, 'status' => 'failed', 'alreadyAbsent' => false, 'exitCode' => 1, 'output' => 'initial fail'];
+            Configure::write('Mdu.nas.runtimeSyncInstance', $noOpSync);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['active' => false]));
+            $this->assertResponseCode(503);
+            $taskFailedGen5 = $syncTable->find()->where(['ip_address' => '198.51.100.30'])->firstOrFail();
+            $this->assertSame(5, (int)$taskFailedGen5->sync_generation);
+            $this->assertSame('FAILED', (string)$taskFailedGen5->status);
+
+            $hookedSync->mode = 'fail_after_same_gen_retry_succeeded';
+            Configure::write('Mdu.nas.runtimeSyncInstance', $hookedSync);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['nasId' => $nasId]));
+            $taskAfterSameGenRace = $syncTable->find()->where(['ip_address' => '198.51.100.30'])->firstOrFail();
+            $this->assertSame(5, (int)$taskAfterSameGenRace->sync_generation);
+            $this->assertSame('SYNCED', (string)$taskAfterSameGenRace->status);
+            $this->assertNull($taskAfterSameGenRace->last_error);
+
+            // 5. Generation increments on activate, IP update, and delete; stale DELETE eviction cannot overwrite newer re-register
+            Configure::write('Mdu.nas.runtimeSyncInstance', $noOpSync);
+            unset($noOpSync->outcomes['198.51.100.30']);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['active' => true]));
+            $this->assertResponseCode(200);
+            $this->assertSame(6, (int)$syncTable->find()->where(['ip_address' => '198.51.100.30'])->firstOrFail()->sync_generation);
+
+            $this->setAuthRequest($this->cloud10Token);
+            $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['publicIp' => '198.51.100.31']));
+            $this->assertResponseCode(200);
+            $this->assertSame(7, (int)$syncTable->find()->where(['ip_address' => '198.51.100.30'])->firstOrFail()->sync_generation);
+            $this->assertSame(1, (int)$syncTable->find()->where(['ip_address' => '198.51.100.31'])->firstOrFail()->sync_generation);
+
+            $hookedSync->mode = 'supersede_with_pending';
+            Configure::write('Mdu.nas.runtimeSyncInstance', $hookedSync);
+            $this->setAuthRequest($this->cloud10Token);
+            $this->delete('/api/v1/mdu/nas/' . $nasId);
+            $this->assertResponseCode(503);
+            $delBody = json_decode((string)$this->_response->getBody(), true);
+            $this->assertFalse($delBody['runtimeSynced']);
+            $this->assertTrue($delBody['runtimeSync']['198.51.100.31']['superseded']);
+            $taskAfterDel = $syncTable->find()->where(['ip_address' => '198.51.100.31'])->firstOrFail();
+            $this->assertSame(3, (int)$taskAfterDel->sync_generation);
+            $this->assertSame('PENDING', (string)$taskAfterDel->status);
+        } finally {
+            Configure::delete('Mdu.nas.runtimeSyncInstance');
+            Configure::write('Mdu.nas.disableRuntimeSync', true);
+        }
+    }
 }

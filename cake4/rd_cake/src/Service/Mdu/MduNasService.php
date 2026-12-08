@@ -57,6 +57,7 @@ class MduNasService
         $conn = ConnectionManager::get('default');
 
         $txResult = $conn->transactional(function () use (
+            $conn,
             $nasTable,
             $syncTable,
             $cloudId,
@@ -96,18 +97,14 @@ class MduNasService
                     ],
                 ]);
 
-                $syncIds = [];
+                $syncTasksById = [];
                 if ($secretChanged || $wasInactive) {
-                    $syncIds[] = $this->upsertSyncTask($syncTable, (int)$existingByIp->id, $cloudId, $publicIp, $needsOp);
-                } elseif ($hasPending) {
-                    foreach ($syncTable->find()->where([
-                        'status IN' => ['PENDING', 'FAILED'],
-                        'OR' => [
-                            ['nas_id' => (int)$existingByIp->id],
-                            ['ip_address' => $publicIp],
-                        ],
-                    ])->all() as $pendingTask) {
-                        $syncIds[] = (int)$pendingTask->id;
+                    $taskRef = $this->upsertSyncTask($conn, (int)$existingByIp->id, $cloudId, $publicIp, $needsOp);
+                    $syncTasksById[$taskRef['id']] = $taskRef;
+                }
+                if ($secretChanged || $wasInactive || $hasPending) {
+                    foreach ($this->collectPendingTaskRefsForNas($conn, (int)$existingByIp->id, $publicIp) as $pendingRef) {
+                        $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
                     }
                 }
 
@@ -115,7 +112,7 @@ class MduNasService
                     'status' => 200,
                     'entity' => $existingByIp,
                     'created' => false,
-                    'syncTaskIds' => array_values(array_unique($syncIds)),
+                    'syncTasks' => array_values($syncTasksById),
                 ];
             }
 
@@ -134,13 +131,13 @@ class MduNasService
                 return $this->error(422, 'NAS_VALIDATION_FAILED', 'Failed to create NAS registration.', $entity->getErrors());
             }
 
-            $syncId = $this->upsertSyncTask($syncTable, (int)$entity->id, $cloudId, $publicIp, 'REGISTER');
+            $syncTask = $this->upsertSyncTask($conn, (int)$entity->id, $cloudId, $publicIp, 'REGISTER');
 
             return [
                 'status' => 201,
                 'entity' => $entity,
                 'created' => true,
-                'syncTaskIds' => [$syncId],
+                'syncTasks' => [$syncTask],
             ];
         });
 
@@ -152,7 +149,7 @@ class MduNasService
             $txResult['entity'],
             (int)$txResult['status'],
             (bool)$txResult['created'],
-            $txResult['syncTaskIds']
+            $txResult['syncTasks']
         );
     }
 
@@ -256,10 +253,9 @@ class MduNasService
             $syncSpecs[$targetIp] = $syncSpecs[$targetIp] ?? ($newActive === 1 ? 'ACTIVATE' : 'DEACTIVATE');
         }
 
-        $syncTable = $locator->get('MduNasRuntimeSyncs');
         $conn = ConnectionManager::get('default');
 
-        $txResult = $conn->transactional(function () use ($nasTable, $syncTable, $entity, $updates, $syncSpecs, $nasId) {
+        $txResult = $conn->transactional(function () use ($conn, $nasTable, $entity, $updates, $syncSpecs, $nasId) {
             if ($updates !== []) {
                 $nasTable->patchEntity($entity, $updates);
                 if (!$nasTable->save($entity)) {
@@ -267,22 +263,20 @@ class MduNasService
                 }
             }
 
-            $syncIds = [];
+            $syncTasksById = [];
             foreach ($syncSpecs as $ip => $op) {
-                $syncIds[] = $this->upsertSyncTask($syncTable, $nasId, (int)$entity->cloud_id, $ip, $op);
+                $taskRef = $this->upsertSyncTask($conn, $nasId, (int)$entity->cloud_id, $ip, $op);
+                $syncTasksById[$taskRef['id']] = $taskRef;
             }
 
-            foreach ($syncTable->find()->where([
-                'status IN' => ['PENDING', 'FAILED'],
-                'nas_id' => $nasId,
-            ])->all() as $pendingTask) {
-                $syncIds[] = (int)$pendingTask->id;
+            foreach ($this->collectPendingTaskRefsForNas($conn, $nasId) as $pendingRef) {
+                $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
             }
 
             return [
                 'status' => 200,
                 'entity' => $entity,
-                'syncTaskIds' => array_values(array_unique($syncIds)),
+                'syncTasks' => array_values($syncTasksById),
             ];
         });
 
@@ -294,7 +288,7 @@ class MduNasService
             $txResult['entity'],
             200,
             null,
-            $txResult['syncTaskIds']
+            $txResult['syncTasks']
         );
     }
 
@@ -314,28 +308,26 @@ class MduNasService
 
         $ip = (string)$entity->nasname;
         $cloudId = (int)$entity->cloud_id;
-        $syncTable = $locator->get('MduNasRuntimeSyncs');
         $conn = ConnectionManager::get('default');
 
-        $syncIds = $conn->transactional(function () use ($nasTable, $syncTable, $entity, $nasId, $cloudId, $ip) {
+        $syncTasks = $conn->transactional(function () use ($conn, $nasTable, $entity, $nasId, $cloudId, $ip) {
             if (!$nasTable->delete($entity)) {
                 throw new \RuntimeException('Failed to delete NAS registration.');
             }
 
-            $ids = [$this->upsertSyncTask($syncTable, $nasId, $cloudId, $ip, 'DELETE')];
-            foreach ($syncTable->find()->where([
-                'status IN' => ['PENDING', 'FAILED'],
-                'nas_id' => $nasId,
-            ])->all() as $pendingTask) {
-                $ids[] = (int)$pendingTask->id;
+            $taskRef = $this->upsertSyncTask($conn, $nasId, $cloudId, $ip, 'DELETE');
+            $syncTasksById = [$taskRef['id'] => $taskRef];
+            foreach ($this->collectPendingTaskRefsForNas($conn, $nasId) as $pendingRef) {
+                $syncTasksById[$pendingRef['id']] = $syncTasksById[$pendingRef['id']] ?? $pendingRef;
             }
 
-            return array_values(array_unique($ids));
+            return array_values($syncTasksById);
         });
 
-        $syncResults = $this->executeSyncTasks($syncIds);
+        $taskIds = array_map(static fn(array $t): int => (int)$t['id'], $syncTasks);
+        $syncResults = $this->executeSyncTasks($syncTasks);
         $remainingFailed = array_values(array_filter(
-            $this->loadTasksByIds($syncIds),
+            $this->loadTasksByIds($taskIds),
             static fn($t): bool => in_array((string)$t->status, ['PENDING', 'FAILED'], true)
         ));
         $pendingIps = array_map(static fn($t): string => (string)$t->ip_address, $remainingFailed);
@@ -418,9 +410,14 @@ class MduNasService
         }
 
         $tasks = $query->order(['MduNasRuntimeSyncs.id' => 'ASC'])->all()->toList();
-        $taskIds = array_map(static fn($t): int => (int)$t->id, $tasks);
+        $taskRefs = array_map(static fn($t): array => [
+            'id' => (int)$t->id,
+            'ip' => (string)$t->ip_address,
+            'syncGeneration' => (int)($t->sync_generation ?? 1),
+        ], $tasks);
+        $taskIds = array_map(static fn(array $t): int => (int)$t['id'], $taskRefs);
 
-        if ($taskIds === []) {
+        if ($taskRefs === []) {
             return [
                 'status' => 200,
                 'body' => [
@@ -435,7 +432,7 @@ class MduNasService
             ];
         }
 
-        $syncResults = $this->executeSyncTasks($taskIds);
+        $syncResults = $this->executeSyncTasks($taskRefs);
         $afterTasks = $this->loadTasksByIds($taskIds);
         $pendingIps = [];
         foreach ($afterTasks as $t) {
@@ -476,9 +473,9 @@ class MduNasService
         ];
     }
 
-    private function finalizeMutationWithSync($entity, int $okStatus, ?bool $created, array $syncTaskIds): array
+    private function finalizeMutationWithSync($entity, int $okStatus, ?bool $created, array $syncTasks): array
     {
-        $syncResults = $syncTaskIds !== [] ? $this->executeSyncTasks($syncTaskIds) : [];
+        $syncResults = $syncTasks !== [] ? $this->executeSyncTasks($syncTasks) : [];
         $pendingIps = $this->findPendingIpsForNas((int)$entity->id, (string)$entity->nasname);
         $body = $this->formatNas($entity, $created, $pendingIps);
         $body['dbPersisted'] = true;
@@ -497,61 +494,166 @@ class MduNasService
         return ['status' => $okStatus, 'body' => $body];
     }
 
-    private function upsertSyncTask($syncTable, int $nasId, int $cloudId, string $ip, string $operation): int
+    /**
+     * Atomically insert or reset a per-IP sync task inside the caller's DB transaction
+     * and increment sync_generation so in-flight older workers cannot clobber it.
+     *
+     * @return array{id:int,ip:string,syncGeneration:int}
+     */
+    private function upsertSyncTask($conn, int $nasId, int $cloudId, string $ip, string $operation): array
     {
-        $now = FrozenTime::now('UTC');
-        $existing = $syncTable->find()->where(['ip_address' => $ip])->first();
-        if ($existing) {
-            $syncTable->patchEntity($existing, [
+        $nowStr = FrozenTime::now('UTC')->format('Y-m-d H:i:s.u');
+        $conn->execute(
+            'INSERT INTO mdu_nas_runtime_syncs
+                (nas_id, cloud_id, ip_address, operation, status, sync_generation, attempts, last_error, created, modified)
+             VALUES
+                (:nas_id, :cloud_id, :ip_address, :operation, \'PENDING\', 1, 0, NULL, :created, :modified)
+             ON DUPLICATE KEY UPDATE
+                nas_id = VALUES(nas_id),
+                cloud_id = VALUES(cloud_id),
+                operation = VALUES(operation),
+                status = \'PENDING\',
+                sync_generation = sync_generation + 1,
+                last_error = NULL,
+                modified = VALUES(modified)',
+            [
                 'nas_id' => $nasId,
                 'cloud_id' => $cloudId,
+                'ip_address' => $ip,
                 'operation' => $operation,
-                'status' => 'PENDING',
-                'last_error' => null,
-                'modified' => $now,
-            ]);
-            $syncTable->saveOrFail($existing);
+                'created' => $nowStr,
+                'modified' => $nowStr,
+            ]
+        );
 
-            return (int)$existing->id;
+        $row = $conn->execute(
+            'SELECT id, ip_address, sync_generation
+             FROM mdu_nas_runtime_syncs
+             WHERE ip_address = :ip_address
+             FOR UPDATE',
+            ['ip_address' => $ip]
+        )->fetch('assoc');
+
+        if (!is_array($row)) {
+            throw new \RuntimeException(sprintf('Failed to read upserted runtime sync row for IP %s.', $ip));
         }
 
-        $created = $syncTable->newEntity([
-            'nas_id' => $nasId,
-            'cloud_id' => $cloudId,
-            'ip_address' => $ip,
-            'operation' => $operation,
-            'status' => 'PENDING',
-            'attempts' => 0,
-            'created' => $now,
-            'modified' => $now,
-        ]);
-        $syncTable->saveOrFail($created);
-
-        return (int)$created->id;
+        return [
+            'id' => (int)$row['id'],
+            'ip' => (string)$row['ip_address'],
+            'syncGeneration' => (int)$row['sync_generation'],
+        ];
     }
 
-    private function executeSyncTasks(array $taskIds): array
+    /**
+     * Collect existing PENDING/FAILED sync task references for a NAS inside its transaction.
+     *
+     * @return array<int, array{id:int,ip:string,syncGeneration:int}>
+     */
+    private function collectPendingTaskRefsForNas($conn, int $nasId, ?string $ipAddress = null): array
     {
-        $syncTable = TableRegistry::getTableLocator()->get('MduNasRuntimeSyncs');
-        $tasks = $this->loadTasksByIds($taskIds);
+        if ($ipAddress !== null) {
+            $rows = $conn->execute(
+                'SELECT id, ip_address, sync_generation
+                 FROM mdu_nas_runtime_syncs
+                 WHERE status IN (\'PENDING\', \'FAILED\')
+                   AND (nas_id = :nas_id OR ip_address = :ip_address)
+                 ORDER BY id ASC
+                 FOR UPDATE',
+                ['nas_id' => $nasId, 'ip_address' => $ipAddress]
+            )->fetchAll('assoc');
+        } else {
+            $rows = $conn->execute(
+                'SELECT id, ip_address, sync_generation
+                 FROM mdu_nas_runtime_syncs
+                 WHERE status IN (\'PENDING\', \'FAILED\')
+                   AND nas_id = :nas_id
+                 ORDER BY id ASC
+                 FOR UPDATE',
+                ['nas_id' => $nasId]
+            )->fetchAll('assoc');
+        }
+
+        $refs = [];
+        foreach ($rows as $row) {
+            $refs[] = [
+                'id' => (int)$row['id'],
+                'ip' => (string)$row['ip_address'],
+                'syncGeneration' => (int)$row['sync_generation'],
+            ];
+        }
+
+        return $refs;
+    }
+
+    /**
+     * Execute runtime cache eviction outside any DB transaction/lock, then update
+     * mdu_nas_runtime_syncs only if sync_generation has not been superseded.
+     *
+     * @param array<int, array{id:int,ip:string,syncGeneration:int}> $taskRefs
+     */
+    private function executeSyncTasks(array $taskRefs): array
+    {
+        $conn = ConnectionManager::get('default');
         $syncResults = [];
         $syncClient = $this->getRuntimeSync();
 
-        foreach ($tasks as $task) {
-            $ip = (string)$task->ip_address;
-            $res = $syncClient->evictClient($ip);
-            $syncResults[$ip] = $res;
-            $now = FrozenTime::now('UTC');
+        foreach ($taskRefs as $taskRef) {
+            $taskId = (int)$taskRef['id'];
+            $ip = (string)$taskRef['ip'];
+            $expectedGen = (int)$taskRef['syncGeneration'];
 
-            $syncTable->patchEntity($task, [
-                'attempts' => (int)$task->attempts + 1,
-                'last_attempt_at' => $now,
-                'status' => !empty($res['ok']) ? 'SYNCED' : 'FAILED',
-                'last_error' => !empty($res['ok']) ? null : substr((string)($res['output'] ?? 'Runtime sync failed'), 0, 512),
-                'synced_at' => !empty($res['ok']) ? $now : $task->synced_at,
-                'modified' => $now,
-            ]);
-            $syncTable->saveOrFail($task);
+            $res = $syncClient->evictClient($ip);
+            $nowStr = FrozenTime::now('UTC')->format('Y-m-d H:i:s.u');
+            $isOk = !empty($res['ok']);
+
+            if ($isOk) {
+                $stmt = $conn->execute(
+                    'UPDATE mdu_nas_runtime_syncs
+                     SET attempts = attempts + 1,
+                         last_attempt_at = :last_attempt_at,
+                         status = \'SYNCED\',
+                         last_error = NULL,
+                         synced_at = :synced_at,
+                         modified = :modified
+                     WHERE id = :id
+                       AND sync_generation = :expected_gen
+                       AND status IN (\'PENDING\', \'FAILED\')',
+                    [
+                        'last_attempt_at' => $nowStr,
+                        'synced_at' => $nowStr,
+                        'modified' => $nowStr,
+                        'id' => $taskId,
+                        'expected_gen' => $expectedGen,
+                    ]
+                );
+            } else {
+                $err = substr((string)($res['output'] ?? 'Runtime sync failed'), 0, 512);
+                $stmt = $conn->execute(
+                    'UPDATE mdu_nas_runtime_syncs
+                     SET attempts = attempts + 1,
+                         last_attempt_at = :last_attempt_at,
+                         status = \'FAILED\',
+                         last_error = :last_error,
+                         modified = :modified
+                     WHERE id = :id
+                       AND sync_generation = :expected_gen
+                       AND status IN (\'PENDING\', \'FAILED\')',
+                    [
+                        'last_attempt_at' => $nowStr,
+                        'last_error' => $err,
+                        'modified' => $nowStr,
+                        'id' => $taskId,
+                        'expected_gen' => $expectedGen,
+                    ]
+                );
+            }
+
+            $applied = $stmt->rowCount() > 0;
+            $res['expectedGeneration'] = $expectedGen;
+            $res['applied'] = $applied;
+            $res['superseded'] = !$applied;
+            $syncResults[$ip] = $res;
         }
 
         return $syncResults;

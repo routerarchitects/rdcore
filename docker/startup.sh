@@ -364,6 +364,12 @@ verify_migration() {
               WHERE table_schema='$(sql_escape "$DB_NAME")'
                 AND table_name='mdu_nas_runtime_syncs'") == 1 ]]
             ;;
+        mdu_nas_sync_generation)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='mdu_nas_runtime_syncs'
+                AND column_name='sync_generation'") == 1 ]]
+            ;;
         mdu_dynamic_client_default_key)
             [[ $(db_query "SELECT COALESCE(COLUMN_DEFAULT, '__NULL__') FROM information_schema.columns
               WHERE table_schema='$(sql_escape "$DB_NAME")'
