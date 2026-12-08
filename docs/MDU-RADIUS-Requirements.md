@@ -306,7 +306,7 @@ Validate existing PPSK authentication filtering (`permanent_users.active = 1`) a
    - `POST /api/v1/mdu/realms/{realmId}/ssids` and `POST /api/v1/mdu/realms/{realmId}/vlans` (`mdu:realm:write`).
 3. **Property NAS Registration (`/api/v1/mdu/nas`)**
    - `POST /api/v1/mdu/nas/register` (`mdu:nas:write`): Registers `(cloudId, name, publicIp, sharedSecret)` into `nas` (`nasname = publicIp`, `shortname = name`, `secret = sharedSecret`, `active = 1`). Rejects `publicIp` owned by a different Cloud (`409 PUBLIC_IP_CONFLICT`). Never exposes `secret` in responses or logs.
-   - `GET /api/v1/mdu/clouds/{cloudId}/nas`, `GET /api/v1/mdu/nas/{nasId}`, `PATCH /api/v1/mdu/nas/{nasId}`, `DELETE /api/v1/mdu/nas/{nasId}`.
+   - `GET /api/v1/mdu/clouds/{cloudId}/nas`, `GET /api/v1/mdu/nas/{nasId}`, `PATCH /api/v1/mdu/nas/{nasId}`, `DELETE /api/v1/mdu/nas/{nasId}`, and `POST /api/v1/mdu/nas/sync/retry` (optional `{cloudId, nasId, ipAddress}` filters).
    - IP updates, secret rotations, disablement (`active=false`), and deletion invoke `RadminClientSync::evictClient()` (`radmin_wrapper.pl del_client <ip>` -> `radmin -e "del client ipaddr <ip>"`) to immediately invalidate FreeRADIUS cached client entries without restarting FreeRADIUS.
 4. **Dynamic Client Provisioning (`/api/v1/mdu/dynamic-clients`)**
    - `POST /api/v1/mdu/dynamic-clients/register` (`mdu:dynamic-client:write`): Atomically creates/updates `dynamic_clients`, `dynamic_client_realms`, and `dynamic_client_settings` (`private_psk` settings) in one transaction. Enforces global uniqueness on non-empty `nasidentifier` (`409 NAS_IDENTIFIER_CONFLICT` across Clouds; retry-safe within the same Cloud).

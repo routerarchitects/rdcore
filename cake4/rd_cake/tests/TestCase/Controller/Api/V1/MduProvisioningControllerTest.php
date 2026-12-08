@@ -722,7 +722,7 @@ class MduProvisioningControllerTest extends TestCase
             $this->assertSame(['198.51.100.10'], $fakeSync->calls);
             $this->assertTrue($retriedIp['runtimeSynced']);
 
-            // 5. NAS deletion with failed sync preserves IP for retry, then recovers via cloud retry endpoint
+            // 5. NAS deletion with failed sync preserves IP for retry, then recovers via consolidated retry endpoint
             $fakeSync->failIps = ['198.51.100.20' => true];
             $this->setAuthRequest($this->cloud10Token);
             $this->delete('/api/v1/mdu/nas/' . $nasId);
@@ -736,7 +736,7 @@ class MduProvisioningControllerTest extends TestCase
             $fakeSync->failIps = [];
             $fakeSync->calls = [];
             $this->setAuthRequest($this->cloud10Token);
-            $this->post('/api/v1/mdu/clouds/' . $this->cloud10Id . '/nas/sync/retry', json_encode([]));
+            $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['cloudId' => $this->cloud10Id]));
             $this->assertResponseCode(200);
             $delRecovered = json_decode((string)$this->_response->getBody(), true);
             $this->assertSame(['198.51.100.20'], $fakeSync->calls);
@@ -1024,6 +1024,140 @@ class MduProvisioningControllerTest extends TestCase
             $taskAfterDel = $syncTable->find()->where(['ip_address' => '198.51.100.31'])->firstOrFail();
             $this->assertSame(3, (int)$taskAfterDel->sync_generation);
             $this->assertSame('PENDING', (string)$taskAfterDel->status);
+        } finally {
+            Configure::delete('Mdu.nas.runtimeSyncInstance');
+            Configure::write('Mdu.nas.disableRuntimeSync', true);
+        }
+    }
+
+    public function testNasRuntimeSyncRetryEndpointConsolidationAndFilterValidation(): void
+    {
+        $clouds = TableRegistry::getTableLocator()->get('Clouds');
+        $cloud20 = $clouds->newEntity([
+            'name' => 'Retry Test Cloud 20',
+            'external_entity_id' => 'retry-entity-20',
+            'description' => 'Secondary Cloud',
+        ]);
+        $clouds->saveOrFail($cloud20);
+        $cloud20Id = (int)$cloud20->id;
+
+        $fakeSync = new class implements RadiusRuntimeSyncInterface {
+            public array $calls = [];
+            public array $failIps = [];
+            public function evictClient(string $ipAddress): array
+            {
+                $this->calls[] = $ipAddress;
+                if (!empty($this->failIps[$ipAddress])) {
+                    return ['ok' => false, 'status' => 'failed', 'alreadyAbsent' => false, 'exitCode' => 1, 'output' => 'fail ' . $ipAddress];
+                }
+                return ['ok' => true, 'status' => 'evicted', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => ''];
+            }
+        };
+
+        Configure::write('Mdu.nas.disableRuntimeSync', false);
+        Configure::write('Mdu.nas.runtimeSyncInstance', $fakeSync);
+
+        try {
+            // Seed failing sync tasks in Cloud 10 and Cloud 20
+            $fakeSync->failIps = [
+                '198.51.100.41' => true,
+                '198.51.100.42' => true,
+                '198.51.100.43' => true,
+            ];
+
+            $this->setAuthRequest($this->adminProvToken);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Retry-10-A',
+                'publicIp' => '198.51.100.41',
+                'sharedSecret' => 'Secret41',
+            ]));
+            $this->assertResponseCode(503);
+            $nas10AId = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+
+            $this->setAuthRequest($this->adminProvToken);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Retry-10-B',
+                'publicIp' => '198.51.100.42',
+                'sharedSecret' => 'Secret42',
+            ]));
+            $this->assertResponseCode(503);
+            $nas10BId = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+
+            $this->setAuthRequest($this->adminProvToken);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $cloud20Id,
+                'name' => 'Retry-20-A',
+                'publicIp' => '198.51.100.43',
+                'sharedSecret' => 'Secret43',
+            ]));
+            $this->assertResponseCode(503);
+            $nas20Id = (int)json_decode((string)$this->_response->getBody(), true)['nasId'];
+
+            // 1. Removed redundant routes return 404
+            $this->setAuthRequest($this->adminProvToken);
+            $this->post('/api/v1/mdu/clouds/' . $this->cloud10Id . '/nas/sync/retry', json_encode([]));
+            $this->assertResponseCode(404);
+
+            $this->setAuthRequest($this->adminProvToken);
+            $this->post('/api/v1/mdu/nas/' . $nas10AId . '/sync', json_encode([]));
+            $this->assertResponseCode(404);
+
+            // 2. Invalid filter payloads return 422
+            foreach ([
+                ['cloudId' => 0],
+                ['cloudId' => -3],
+                ['nasId' => 'not-an-int'],
+                ['ipAddress' => 'invalid-ip'],
+                ['ipAddress' => '   '],
+                ['cloudId' => $cloud20Id, 'nasId' => $nas10AId],
+                ['nasId' => $nas10AId, 'ipAddress' => '198.51.100.42'],
+                ['cloudId' => $cloud20Id, 'ipAddress' => '198.51.100.41'],
+            ] as $badPayload) {
+                $this->setAuthRequest($this->adminProvToken);
+                $this->post('/api/v1/mdu/nas/sync/retry', json_encode($badPayload));
+                $this->assertResponseCode(422);
+            }
+
+            // 3. Cross-cloud scope checks block Cloud-10 token targeting Cloud-20 by cloudId, nasId, or ipAddress
+            foreach ([
+                ['cloudId' => $cloud20Id],
+                ['nasId' => $nas20Id],
+                ['ipAddress' => '198.51.100.43'],
+            ] as $crossCloudFilter) {
+                $this->setAuthRequest($this->cloud10Token);
+                $this->post('/api/v1/mdu/nas/sync/retry', json_encode($crossCloudFilter));
+                $this->assertResponseCode(403);
+            }
+
+            // 4. Retry by ipAddress recovers only that IP
+            $fakeSync->failIps = [];
+            $fakeSync->calls = [];
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['ipAddress' => '198.51.100.41']));
+            $this->assertResponseCode(200);
+            $this->assertSame(['198.51.100.41'], $fakeSync->calls);
+
+            // 5. Empty payload with Cloud-10 token recovers ONLY remaining Cloud-10 task, NOT Cloud-20
+            $fakeSync->calls = [];
+            $this->setAuthRequest($this->cloud10Token);
+            $this->post('/api/v1/mdu/nas/sync/retry', json_encode([]));
+            $this->assertResponseCode(200);
+            $this->assertSame(['198.51.100.42'], $fakeSync->calls);
+
+            // 6. Retry by nasId after deletion recovers Cloud-20 deleted NAS task
+            $fakeSync->failIps = ['198.51.100.43' => true];
+            $this->setAuthRequest($this->adminProvToken);
+            $this->delete('/api/v1/mdu/nas/' . $nas20Id);
+            $this->assertResponseCode(503);
+
+            $fakeSync->failIps = [];
+            $fakeSync->calls = [];
+            $this->setAuthRequest($this->adminProvToken);
+            $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['nasId' => $nas20Id]));
+            $this->assertResponseCode(200);
+            $this->assertSame(['198.51.100.43'], $fakeSync->calls);
         } finally {
             Configure::delete('Mdu.nas.runtimeSyncInstance');
             Configure::write('Mdu.nas.disableRuntimeSync', true);

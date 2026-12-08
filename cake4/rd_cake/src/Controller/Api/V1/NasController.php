@@ -24,8 +24,6 @@ class NasController extends MduApiController
             'edit',
             'delete',
             'retrySync',
-            'syncNas',
-            'retryCloudSync',
         ]);
         $this->nasService = new MduNasService($this->serviceAuth);
     }
@@ -104,36 +102,6 @@ class NasController extends MduApiController
         }
 
         $result = $this->nasService->retrySync($this->extractJsonPayload(), $auth['client']);
-
-        return $this->jsonResponse($result['status'], $result['body']);
-    }
-
-    public function syncNas(string $nasId): Response
-    {
-        $this->request->allowMethod(['post']);
-        $auth = $this->authorizeScope(MduServiceAuth::SCOPE_NAS_WRITE);
-        if (isset($auth['errorResponse'])) {
-            return $auth['errorResponse'];
-        }
-
-        $payload = $this->extractJsonPayload();
-        $payload['nasId'] = (int)$nasId;
-        $result = $this->nasService->retrySync($payload, $auth['client']);
-
-        return $this->jsonResponse($result['status'], $result['body']);
-    }
-
-    public function retryCloudSync(string $cloudId): Response
-    {
-        $this->request->allowMethod(['post']);
-        $auth = $this->authorizeScope(MduServiceAuth::SCOPE_NAS_WRITE);
-        if (isset($auth['errorResponse'])) {
-            return $auth['errorResponse'];
-        }
-
-        $payload = $this->extractJsonPayload();
-        $payload['cloudId'] = (int)$cloudId;
-        $result = $this->nasService->retrySync($payload, $auth['client']);
 
         return $this->jsonResponse($result['status'], $result['body']);
     }

@@ -378,15 +378,32 @@ class MduNasService
      */
     public function retrySync(array $payload, array $client): array
     {
-        $cloudId = isset($payload['cloudId']) ? (int)$payload['cloudId'] : null;
-        $nasId = isset($payload['nasId']) ? (int)$payload['nasId'] : null;
-        $ipAddress = isset($payload['ipAddress']) ? trim((string)$payload['ipAddress']) : '';
-
-        if ($nasId !== null && $nasId > 0) {
-            $nas = TableRegistry::getTableLocator()->get('Nas')->find()->where(['Nas.id' => $nasId])->first();
-            if ($nas) {
-                $cloudId = (int)$nas->cloud_id;
+        $cloudId = null;
+        if (array_key_exists('cloudId', $payload) && $payload['cloudId'] !== null) {
+            if (is_bool($payload['cloudId']) || filter_var($payload['cloudId'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
+                return $this->error(422, 'INVALID_CLOUD_ID', 'cloudId must be a positive integer.');
             }
+            $cloudId = (int)$payload['cloudId'];
+        }
+
+        $nasId = null;
+        if (array_key_exists('nasId', $payload) && $payload['nasId'] !== null) {
+            if (is_bool($payload['nasId']) || filter_var($payload['nasId'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
+                return $this->error(422, 'INVALID_NAS_ID', 'nasId must be a positive integer.');
+            }
+            $nasId = (int)$payload['nasId'];
+        }
+
+        $ipAddress = null;
+        if (array_key_exists('ipAddress', $payload) && $payload['ipAddress'] !== null) {
+            if (!is_scalar($payload['ipAddress']) || is_bool($payload['ipAddress'])) {
+                return $this->error(422, 'INVALID_IP_ADDRESS', 'ipAddress must be a valid IPv4 or IPv6 address.');
+            }
+            $trimmedIp = trim((string)$payload['ipAddress']);
+            if ($trimmedIp === '' || filter_var($trimmedIp, FILTER_VALIDATE_IP) === false) {
+                return $this->error(422, 'INVALID_IP_ADDRESS', 'ipAddress must be a valid IPv4 or IPv6 address.');
+            }
+            $ipAddress = $trimmedIp;
         }
 
         $scopeError = $this->auth->checkCloudScope($client, $cloudId);
@@ -394,18 +411,73 @@ class MduNasService
             return $this->error($scopeError['status'], $scopeError['errorCode'], $scopeError['message']);
         }
 
-        $syncTable = TableRegistry::getTableLocator()->get('MduNasRuntimeSyncs');
+        $locator = TableRegistry::getTableLocator();
+        $nasTable = $locator->get('Nas');
+        $syncTable = $locator->get('MduNasRuntimeSyncs');
+
+        if ($nasId !== null) {
+            $nas = $nasTable->find()->where(['Nas.id' => $nasId])->first();
+            if ($nas) {
+                $nasCloudError = $this->auth->checkCloudScope($client, (int)$nas->cloud_id);
+                if ($nasCloudError !== null) {
+                    return $this->error($nasCloudError['status'], $nasCloudError['errorCode'], $nasCloudError['message']);
+                }
+                if ($cloudId !== null && (int)$nas->cloud_id !== $cloudId) {
+                    return $this->error(422, 'INVALID_SYNC_FILTER', 'nasId does not belong to the specified cloudId.');
+                }
+                if (
+                    $ipAddress !== null
+                    && $ipAddress !== (string)$nas->nasname
+                    && !$syncTable->exists(['nas_id' => $nasId, 'ip_address' => $ipAddress])
+                ) {
+                    return $this->error(422, 'INVALID_SYNC_FILTER', 'ipAddress does not belong to the specified nasId.');
+                }
+            } else {
+                $nasSyncRow = $syncTable->find()->where(['nas_id' => $nasId])->first();
+                if ($nasSyncRow) {
+                    $nasCloudError = $this->auth->checkCloudScope($client, (int)$nasSyncRow->cloud_id);
+                    if ($nasCloudError !== null) {
+                        return $this->error($nasCloudError['status'], $nasCloudError['errorCode'], $nasCloudError['message']);
+                    }
+                    if ($cloudId !== null && (int)$nasSyncRow->cloud_id !== $cloudId) {
+                        return $this->error(422, 'INVALID_SYNC_FILTER', 'nasId does not belong to the specified cloudId.');
+                    }
+                }
+                if ($ipAddress !== null) {
+                    $ipSyncRow = $syncTable->find()->where(['ip_address' => $ipAddress])->first();
+                    if ($ipSyncRow && (int)$ipSyncRow->nas_id !== $nasId) {
+                        return $this->error(422, 'INVALID_SYNC_FILTER', 'ipAddress does not belong to the specified nasId.');
+                    }
+                }
+            }
+        }
+
+        if ($ipAddress !== null) {
+            $ipNas = $nasTable->find()->where(['Nas.nasname' => $ipAddress])->first();
+            $ipSyncRow = $syncTable->find()->where(['ip_address' => $ipAddress])->first();
+            $ownerCloudId = $ipNas ? (int)$ipNas->cloud_id : ($ipSyncRow ? (int)$ipSyncRow->cloud_id : null);
+            if ($ownerCloudId !== null) {
+                $ipCloudError = $this->auth->checkCloudScope($client, $ownerCloudId);
+                if ($ipCloudError !== null) {
+                    return $this->error($ipCloudError['status'], $ipCloudError['errorCode'], $ipCloudError['message']);
+                }
+                if ($cloudId !== null && $ownerCloudId !== $cloudId) {
+                    return $this->error(422, 'INVALID_SYNC_FILTER', 'ipAddress does not belong to the specified cloudId.');
+                }
+            }
+        }
+
         $query = $syncTable->find()->where(['MduNasRuntimeSyncs.status IN' => ['PENDING', 'FAILED']]);
 
-        if ($cloudId !== null && $cloudId > 0) {
+        if ($cloudId !== null) {
             $query->where(['MduNasRuntimeSyncs.cloud_id' => $cloudId]);
         } elseif ($client['cloudId'] !== null) {
             $query->where(['MduNasRuntimeSyncs.cloud_id' => (int)$client['cloudId']]);
         }
-        if ($nasId !== null && $nasId > 0) {
+        if ($nasId !== null) {
             $query->where(['MduNasRuntimeSyncs.nas_id' => $nasId]);
         }
-        if ($ipAddress !== '') {
+        if ($ipAddress !== null) {
             $query->where(['MduNasRuntimeSyncs.ip_address' => $ipAddress]);
         }
 
