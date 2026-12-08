@@ -305,6 +305,283 @@ class MduRevocationServiceTest extends TestCase
         $this->assertSame('REVOKED', $fence->authorization_state);
     }
 
+    public function testAtomicWorkerClaimFencingLeaseRenewalAndConcurrency(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+
+        $newPdo = static function (): \PDO {
+            $pdo = new \PDO(
+                sprintf('mysql:host=%s;dbname=%s;charset=utf8mb4', getenv('DB_HOST') ?: '127.0.0.1', getenv('DB_NAME') ?: 'rd'),
+                getenv('DB_USER') ?: 'rd',
+                getenv('DB_PASS') ?: 'rd'
+            );
+            $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+
+            return $pdo;
+        };
+
+        // Helper to seed an occupancy + open radacct session + REVOKING_SESSIONS operation ready to claim.
+        $seedRevOp = function (string $prefix) use ($ppskSvc, $radaccts, $revTable): array {
+            $res = $ppskSvc->ensureActive($this->ensurePayload('op-' . $prefix, 'occ-' . $prefix));
+            $cred = TableRegistry::getTableLocator()->get('MduCredentials')->find()
+                ->where(['credential_ref' => $res['body']['credentialRef']])
+                ->firstOrFail();
+
+            $sess = $radaccts->saveOrFail($radaccts->newEntity([
+                'acctsessionid' => 'sess-' . $prefix,
+                'acctuniqueid' => 'uniq-' . $prefix,
+                'username' => $cred->username,
+                'nasipaddress' => '10.20.99.10',
+                'nasidentifier' => 'ap-' . $prefix,
+                'callingstationid' => 'AA-BB-CC-DD-99-01',
+                'acctinputoctets' => 0,
+                'acctoutputoctets' => 0,
+                'acctstarttime' => FrozenTime::now('UTC')->subMinutes(5),
+            ]));
+
+            $revSvc = new MduRevocationService(new FakeEnforcementExecutor(), null, $ppskSvc);
+            $revSvc->initiateRevocation([
+                'operationId' => 'rev-' . $prefix,
+                'occupancyId' => 'occ-' . $prefix,
+                'accessGeneration' => 2,
+                'scope' => 'TERMINAL_OCCUPANCY',
+            ]);
+
+            $op = $revTable->find()->where(['operation_id' => 'rev-' . $prefix])->firstOrFail();
+            $this->assertSame('REVOKING_SESSIONS', (string)$op->phase);
+
+            return ['cred' => $cred, 'sess' => $sess, 'op' => $op];
+        };
+
+        // --- Part 1: Direct executeWithValidClaim & renewWorkerLease contracts (cases 1, 2, 3, 6, 7, 8, 9, 10, 11, 13) ---
+        $s1 = $seedRevOp('claim-direct');
+        $revSvc = new MduRevocationService(new FakeEnforcementExecutor(), null, $ppskSvc);
+        $claimA = $revSvc->acquireClaim('rev-claim-direct', 'worker-A');
+        $this->assertNotNull($claimA);
+        $genA = (int)$claimA->claim_generation;
+
+        // Valid worker renews lease -> extends lease_expires_at while preserving claim_generation
+        $origLease = $claimA->lease_expires_at;
+        $this->assertTrue($revSvc->renewWorkerLease('rev-claim-direct', 'worker-A', $genA, 120));
+        $renewedOp = $revTable->find()->where(['operation_id' => 'rev-claim-direct'])->firstOrFail();
+        $this->assertSame($genA, (int)$renewedOp->claim_generation);
+        $this->assertTrue($renewedOp->lease_expires_at > $origLease);
+
+        // Valid worker discovers & updates target -> succeeds
+        $validTargetUpdate = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-A',
+            $genA,
+            static function ($conn, $lockedOp) use ($targetsTable): int {
+                $t = $targetsTable->saveOrFail($targetsTable->newEntity([
+                    'revocation_operation_id' => $lockedOp->operation_id,
+                    'target_correlation' => 'corr-direct-1',
+                    'occupancy_id' => $lockedOp->occupancy_id,
+                    'username' => 'u_direct',
+                    'status' => 'PENDING',
+                ]));
+
+                return (int)$t->id;
+            },
+            'REVOKING_SESSIONS'
+        );
+        $this->assertTrue($validTargetUpdate['claimed']);
+        $directTargetId = (int)$validTargetUpdate['result'];
+
+        // Expire Worker A's lease on an independent DB connection -> Worker A update & renewal rejected;
+        // Worker B acquires claim -> Worker A cannot update target, overwrite confirmation, record failure, or complete.
+        $pdo1 = $newPdo();
+        $pdo1->prepare("UPDATE mdu_revocation_operations SET lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 SECOND) WHERE operation_id = ?")
+            ->execute(['rev-claim-direct']);
+
+        $this->assertFalse($revSvc->renewWorkerLease('rev-claim-direct', 'worker-A', $genA));
+        $expiredWrite = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-A',
+            $genA,
+            static function () use ($targetsTable, $directTargetId): void {
+                $t = $targetsTable->get($directTargetId);
+                $t->status = 'FAILED';
+                $targetsTable->saveOrFail($t);
+            }
+        );
+        $this->assertFalse($expiredWrite['claimed']);
+
+        // Worker B claims operation cleanly
+        $claimB = $revSvc->acquireClaim('rev-claim-direct', 'worker-B');
+        $this->assertNotNull($claimB);
+        $this->assertGreaterThan($genA, (int)$claimB->claim_generation);
+
+        // Superseded Worker A cannot renew lease or modify target / completion
+        $this->assertFalse($revSvc->renewWorkerLease('rev-claim-direct', 'worker-A', $genA));
+        $supersededTargetWrite = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-A',
+            $genA,
+            static function () use ($targetsTable, $directTargetId): void {
+                $t = $targetsTable->get($directTargetId);
+                $t->status = 'FAILED';
+                $t->last_error = 'stale failure';
+                $targetsTable->saveOrFail($t);
+            }
+        );
+        $this->assertFalse($supersededTargetWrite['claimed']);
+
+        // Worker B confirms target; stale Worker A cannot overwrite confirmation or aggregate completion
+        $workerBConfirm = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-B',
+            (int)$claimB->claim_generation,
+            static function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable, $directTargetId): void {
+                $t = $targetsTable->get($directTargetId);
+                $t->status = 'CONFIRMED';
+                $t->confirmed_at = $now;
+                $targetsTable->saveOrFail($t);
+            }
+        );
+        $this->assertTrue($workerBConfirm['claimed']);
+
+        $staleCompletion = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-A',
+            $genA,
+            static function ($conn, $lockedOp) use ($revTable): void {
+                $lockedOp->phase = 'COMPLETED';
+                $lockedOp->aggregate_status = 'COMPLETED';
+                $revTable->saveOrFail($lockedOp);
+            }
+        );
+        $this->assertFalse($staleCompletion['claimed']);
+        $this->assertSame('CONFIRMED', (string)$targetsTable->get($directTargetId)->status);
+        $this->assertSame('REVOKING_SESSIONS', (string)$revTable->find()->where(['operation_id' => 'rev-claim-direct'])->firstOrFail()->phase);
+
+        // --- Part 2: Lease expires DURING verifyEnforcement (deterministic independent-connection takeover mid-call) ---
+        $s2 = $seedRevOp('exp-verify');
+        $pdoVerify = $newPdo();
+        $verifyTakeoverExec = new class($pdoVerify, $radaccts, $s2['sess']) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            public bool $triggered = false;
+
+            public function __construct(\PDO $pdo, $radaccts, $sess)
+            {
+                $this->pdo = $pdo;
+                $this->radaccts = $radaccts;
+                $this->sess = $sess;
+            }
+
+            public function verifyEnforcement(array $target): array
+            {
+                if (!$this->triggered) {
+                    $this->triggered = true;
+                    // Session closes while Worker 1 verifies, AND lease expires -> Worker 2 steals claim!
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                    $this->pdo->exec("UPDATE mdu_revocation_operations SET worker_id = 'worker-2', lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 SECOND), claim_generation = claim_generation + 1 WHERE operation_id = 'rev-exp-verify'");
+                }
+
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $svcVerifyRace = new MduRevocationService($verifyTakeoverExec, null, $ppskSvc);
+        $resVerifyRace = $svcVerifyRace->processOperation('rev-exp-verify', 'worker-1');
+        $this->assertSame('claim_lost', $resVerifyRace['status']);
+        // Stale Worker 1 confirmation MUST NOT be written; target remains PENDING and op remains REVOKING_SESSIONS!
+        $targetVerify = $targetsTable->find()->where(['revocation_operation_id' => 'rev-exp-verify'])->firstOrFail();
+        $this->assertSame('PENDING', (string)$targetVerify->status);
+        $this->assertNull($targetVerify->confirmed_at);
+        $this->assertSame('REVOKING_SESSIONS', (string)$revTable->find()->where(['operation_id' => 'rev-exp-verify'])->firstOrFail()->phase);
+
+        // --- Part 3: Lease expires DURING dispatchDisconnect + uncertain effect recovery by new worker ---
+        $s3 = $seedRevOp('exp-dispatch');
+        $pdoDispatch = $newPdo();
+        $dispatchTakeoverExec = new class($pdoDispatch, $radaccts, $s3['sess']) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            public bool $triggered = false;
+
+            public function __construct(\PDO $pdo, $radaccts, $sess)
+            {
+                $this->pdo = $pdo;
+                $this->radaccts = $radaccts;
+                $this->sess = $sess;
+            }
+
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                $res = parent::dispatchDisconnect($target, $endpoint);
+                if (!$this->triggered) {
+                    $this->triggered = true;
+                    // Disconnect ACTUALLY closed the session on the AP, AND Worker 1's lease expired -> Worker B takes over!
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                    $this->pdo->exec("UPDATE mdu_revocation_operations SET worker_id = 'worker-takeover', lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 SECOND), claim_generation = claim_generation + 1 WHERE operation_id = 'rev-exp-dispatch'");
+                }
+
+                return $res;
+            }
+        };
+        $svcDispatchRace = new MduRevocationService($dispatchTakeoverExec, null, $ppskSvc);
+        $resDispatchRace = $svcDispatchRace->processOperation('rev-exp-dispatch', 'worker-1');
+        $this->assertSame('claim_lost', $resDispatchRace['status']);
+        // Worker 1's stale dispatch result (DISCONNECT_SENT / attempt_count=1) MUST be discarded!
+        $targetDispatch = $targetsTable->find()->where(['revocation_operation_id' => 'rev-exp-dispatch'])->firstOrFail();
+        $this->assertSame('PENDING', (string)$targetDispatch->status);
+        $this->assertSame(0, (int)$targetDispatch->attempt_count);
+        $this->assertSame(0, (int)$targetDispatch->disconnect_ack);
+
+        // Now recovery Worker 2 claims operation: MUST verify enforcement FIRST and confirm WITHOUT repeating dispatchDisconnect!
+        $recoveryExec = new FakeEnforcementExecutor();
+        $svcRecovery = new MduRevocationService($recoveryExec, null, $ppskSvc);
+        $recovered = $svcRecovery->processOperation('rev-exp-dispatch', 'worker-2');
+        $this->assertSame('COMPLETED', $recovered['aggregateStatus']);
+        $this->assertSame([], $recoveryExec->dispatchedUsernames, 'Recovery worker must verify actual session closure instead of blindly repeating disconnect.');
+        $this->assertSame('CONFIRMED', (string)$targetsTable->find()->where(['revocation_operation_id' => 'rev-exp-dispatch'])->firstOrFail()->status);
+
+        // --- Part 4: Evidence invalidation races with worker confirmation -> invalidated evidence preserved ---
+        $s4 = $seedRevOp('inv-race');
+        $invSvc = new MduRevocationService(null, null, $ppskSvc);
+
+        $invRaceExec = new class($invSvc, $radaccts, $s4['sess']) extends FakeEnforcementExecutor {
+            private MduRevocationService $svc;
+            private $radaccts;
+            private $sess;
+            public bool $triggered = false;
+
+            public function __construct(MduRevocationService $svc, $radaccts, $sess)
+            {
+                $this->svc = $svc;
+                $this->radaccts = $radaccts;
+                $this->sess = $sess;
+            }
+
+            public function verifyEnforcement(array $target): array
+            {
+                if (!$this->triggered) {
+                    $this->triggered = true;
+                    // Session closes right as worker verifies, AND concurrent NAS reconnect invalidates target evidence!
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                    $this->svc->invalidateCoverageForNas('ap-inv-race', '10.20.99.10', 'concurrent_ap_reconnect');
+                }
+
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $svcInvRace = new MduRevocationService($invRaceExec, null, $ppskSvc);
+        $invOutcome = $svcInvRace->processOperation('rev-inv-race', 'worker-inv');
+        // Because evidence_invalidated flipped concurrently while verifyEnforcement ran, confirmation is rejected and op stays PENDING/WAITING!
+        $this->assertSame('PENDING', $invOutcome['aggregateStatus']);
+        $invTarget = $targetsTable->find()->where(['revocation_operation_id' => 'rev-inv-race'])->firstOrFail();
+        $this->assertSame(1, (int)$invTarget->evidence_invalidated);
+        $this->assertNotSame('CONFIRMED', (string)$invTarget->status);
+    }
+
     private function ensurePayload(string $opId, string $occId, int $gen = 1, ?string $username = null, ?string $ppsk = null): array
     {
         return [
