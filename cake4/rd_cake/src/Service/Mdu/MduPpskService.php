@@ -431,7 +431,7 @@ class MduPpskService
                 // 1. Check matching replay / conflicting operationId BEFORE mutation-only guards.
                 $existingOp = $this->findOperationForUpdate($opsTable, $input['operationId']);
             if ($existingOp !== null) {
-                return $this->handleExistingOperation($conn, $existingOp, $intentHash);
+                return $this->handleExistingOperation($conn, $existingOp, $intentHash, $clientContext);
             }
 
             // 2. Atomically establish and lock occupancy fence row (prevents absent-row create/revoke races).
@@ -444,7 +444,45 @@ class MduPpskService
             // Re-check operationId after acquiring fence lock in case a concurrent duplicate committed.
             $existingOpAfterLock = $this->findOperationForUpdate($opsTable, $input['operationId']);
             if ($existingOpAfterLock !== null) {
-                return $this->handleExistingOperation($conn, $existingOpAfterLock, $intentHash);
+                return $this->handleExistingOperation($conn, $existingOpAfterLock, $intentHash, $clientContext);
+            }
+
+            // 2b. Validate established occupancy ownership against requesting client and requested Cloud/Realm.
+            if ($fence->realm_id !== null || $fence->cloud_id !== null) {
+                if ($clientContext !== null) {
+                    $scopeErr = (new MduServiceAuth())->checkHistoricalTenantScope(
+                        $clientContext,
+                        $fence->realm_id !== null ? (int)$fence->realm_id : null,
+                        $fence->cloud_id !== null ? (int)$fence->cloud_id : null
+                    );
+                    if ($scopeErr !== null) {
+                        $conn->rollback();
+
+                        return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                    }
+                }
+
+                if ($fence->cloud_id !== null
+                    && ($realm->cloud_id === null || (int)$fence->cloud_id !== (int)$realm->cloud_id)
+                ) {
+                    $conn->rollback();
+
+                    return $this->errorResult(
+                        409,
+                        'OCCUPANCY_CLOUD_CONFLICT',
+                        'Requested cloud does not match the existing occupancy ownership.'
+                    );
+                }
+
+                if ($fence->realm_id !== null && (int)$fence->realm_id !== (int)$realm->id) {
+                    $conn->rollback();
+
+                    return $this->errorResult(
+                        409,
+                        'OCCUPANCY_REALM_CONFLICT',
+                        'Requested realm does not match the existing occupancy ownership.'
+                    );
+                }
             }
 
             $authoritativeNow = $this->authoritativeNow($conn);
@@ -921,7 +959,7 @@ class MduPpskService
                 if ($this->isUniqueConstraintViolation($e, 'uk_mdu_op_id')) {
                     $raced = $opsTable->find()->where(['operation_id' => $input['operationId']])->first();
                     if ($raced) {
-                        return $this->handleExistingOperation(null, $raced, $intentHash);
+                        return $this->handleExistingOperation(null, $raced, $intentHash, $clientContext);
                     }
                 }
                 if ($attempt < 3 && $this->isTransientSerializationException($e)) {
@@ -1280,8 +1318,23 @@ class MduPpskService
             ->first();
     }
 
-    private function handleExistingOperation(?Connection $conn, $existingOp, string $intentHash): array
+    private function handleExistingOperation(?Connection $conn, $existingOp, string $intentHash, ?array $clientContext = null): array
     {
+        if ($clientContext !== null) {
+            $scopeErr = (new MduServiceAuth())->checkHistoricalTenantScope(
+                $clientContext,
+                (int)$existingOp->realm_id,
+                $existingOp->cloud_id !== null ? (int)$existingOp->cloud_id : null
+            );
+            if ($scopeErr !== null) {
+                if ($conn !== null && $conn->inTransaction()) {
+                    $conn->rollback();
+                }
+
+                return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+            }
+        }
+
         if (!hash_equals((string)$existingOp->request_intent_hash, $intentHash)) {
             if ($conn !== null && $conn->inTransaction()) {
                 $conn->rollback();

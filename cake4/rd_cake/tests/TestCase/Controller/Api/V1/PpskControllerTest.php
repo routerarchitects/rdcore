@@ -760,6 +760,180 @@ class PpskControllerTest extends TestCase
         $this->assertSame('REVOKING_SESSIONS', $retryResp['execution']['phase']);
     }
 
+    public function testOccupancyOwnershipBindingAndReplacementProtection(): void
+    {
+        $clouds = TableRegistry::getTableLocator()->get('Clouds');
+        $realms = TableRegistry::getTableLocator()->get('Realms');
+        $vlans = TableRegistry::getTableLocator()->get('RealmVlans');
+        $profiles = TableRegistry::getTableLocator()->get('Profiles');
+        $fences = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+        $creds = TableRegistry::getTableLocator()->get('MduCredentials');
+        $revOps = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $clients = TableRegistry::getTableLocator()->get('MduServiceClients');
+
+        // Additional Realm 2 in the SAME Cloud ($this->cloudId)
+        $sameCloudRealm2 = $realms->saveOrFail($realms->newEntity([
+            'name' => 'mdu-prop-1-r2',
+            'cloud_id' => $this->cloudId,
+            't_c_content' => '',
+        ]));
+        $sameCloudVlan2 = $vlans->saveOrFail($vlans->newEntity([
+            'realm_id' => (int)$sameCloudRealm2->id,
+            'vlan' => 2202,
+            'name' => 'Apt 202',
+            'comment' => 'Unit 202',
+        ]));
+
+        // Additional Cloud B + Realm B + VLAN B + Profile B + scoped client for Cloud B
+        $cloudB = $clouds->saveOrFail($clouds->newEntity(['name' => 'MDU Cloud B', 'description' => 'B']));
+        $realmB = $realms->saveOrFail($realms->newEntity([
+            'name' => 'mdu-prop-b',
+            'cloud_id' => (int)$cloudB->id,
+            't_c_content' => '',
+        ]));
+        $vlanB = $vlans->saveOrFail($vlans->newEntity([
+            'realm_id' => (int)$realmB->id,
+            'vlan' => 2303,
+            'name' => 'Apt 303',
+            'comment' => 'Unit 303',
+        ]));
+        $profB = $profiles->saveOrFail($profiles->newEntity(['name' => 'MDU-B-Prof', 'cloud_id' => (int)$cloudB->id]));
+        $cloudBToken = 'mdu_svc_cloud_b_owner_test';
+        $clients->saveOrFail($clients->newEntity([
+            'client_id' => 'mdu-cloud-b-owner',
+            'name' => 'Cloud B Client',
+            'token_hash' => hash('sha256', $cloudBToken),
+            'token_prefix' => 'mdu_svc_cldb',
+            'scopes' => json_encode(['mdu:ppsk:read', 'mdu:ppsk:write', 'mdu:ppsk:revoke']),
+            'cloud_id' => (int)$cloudB->id,
+            'active' => 1,
+        ]));
+        $realm2ScopedToken = 'mdu_svc_same_cloud_r2_test';
+        $clients->saveOrFail($clients->newEntity([
+            'client_id' => 'mdu-same-cloud-r2',
+            'name' => 'Same Cloud Realm 2 Client',
+            'token_hash' => hash('sha256', $realm2ScopedToken),
+            'token_prefix' => 'mdu_svc_scr2',
+            'scopes' => json_encode(['mdu:ppsk:read', 'mdu:ppsk:write']),
+            'cloud_id' => $this->cloudId,
+            'realm_id' => (int)$sameCloudRealm2->id,
+            'active' => 1,
+        ]));
+
+        // 1. Initial provisioning establishes occupancy ownership cleanly.
+        $initPayload = $this->validEnsurePayload('op-own-init', 'occ-own-1', 1, 'own_u1@mdu', 'OwnSecret111');
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($initPayload));
+        $this->assertResponseCode(201);
+        $initBody = json_decode((string)$this->_response->getBody(), true);
+        $fence = $fences->find()->where(['occupancy_id' => 'occ-own-1'])->firstOrFail();
+        $this->assertSame($this->cloudId, (int)$fence->cloud_id);
+        $this->assertSame($this->realmId, (int)$fence->realm_id);
+
+        // 2. Replacement within the SAME Cloud and Realm succeeds cleanly.
+        $sameRep = $this->validEnsurePayload('op-own-rep-ok', 'occ-own-1', 2, 'own_u2@mdu', 'OwnSecret222');
+        $sameRep['billingResourceVersion'] = 20;
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->post('/api/v1/ppsk/replace', json_encode($sameRep));
+        $this->assertResponseCode(201);
+        $repOkBody = json_decode((string)$this->_response->getBody(), true);
+        $this->assertSame('ACTIVE', $creds->find()->where(['credential_ref' => $repOkBody['credentialRef']])->firstOrFail()->status);
+
+        // 3. Unauthorized client (Cloud B client requesting Cloud B Realm OR Realm-2 client requesting Realm 2) -> 403, no mutation!
+        $cloudBAttempt = array_merge($this->validEnsurePayload('op-own-unauth-cb', 'occ-own-1', 3, 'own_bad_cb@mdu', 'BadSecretCb1'), [
+            'realmId' => (int)$realmB->id,
+            'realmVlanId' => (int)$vlanB->id,
+            'vlan' => 2303,
+            'profileId' => (int)$profB->id,
+            'billingResourceVersion' => 30,
+        ]);
+        $this->setAuthHeaders($cloudBToken);
+        $this->post('/api/v1/ppsk/replace', json_encode($cloudBAttempt));
+        $this->assertResponseCode(403);
+        $this->assertSame('FORBIDDEN_CLOUD_SCOPE', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        $sameCloudR2Attempt = array_merge($this->validEnsurePayload('op-own-unauth-r2', 'occ-own-1', 3, 'own_bad_r2@mdu', 'BadSecretR21'), [
+            'realmId' => (int)$sameCloudRealm2->id,
+            'realmVlanId' => (int)$sameCloudVlan2->id,
+            'vlan' => 2202,
+            'billingResourceVersion' => 30,
+        ]);
+        $this->setAuthHeaders($realm2ScopedToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($sameCloudR2Attempt));
+        $this->assertResponseCode(403);
+        $this->assertSame('FORBIDDEN_REALM_SCOPE', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Unauthorized replay of an existing operationId is also rejected 403 (even with mismatched intent).
+        $this->setAuthHeaders($cloudBToken);
+        $this->post('/api/v1/ppsk/replace', json_encode(array_merge($cloudBAttempt, ['operationId' => 'op-own-rep-ok'])));
+        $this->assertResponseCode(403);
+
+        // Verify existing active credential, fence, and revocation ops are completely unchanged.
+        $activeCredCheck = $creds->find()->where(['credential_ref' => $repOkBody['credentialRef']])->firstOrFail();
+        $this->assertSame('ACTIVE', (string)$activeCredCheck->status);
+        $fenceCheck = $fences->find()->where(['occupancy_id' => 'occ-own-1'])->firstOrFail();
+        $this->assertSame($this->cloudId, (int)$fenceCheck->cloud_id);
+        $this->assertSame($this->realmId, (int)$fenceCheck->realm_id);
+        $this->assertSame(2, (int)$fenceCheck->access_generation);
+        $this->assertSame(0, $revOps->find()->where(['occupancy_id' => 'occ-own-1'])->count());
+
+        // 4. Cross-Realm occupancy replacement within same Cloud by authorized Cloud-scoped or global client -> 409 OCCUPANCY_REALM_CONFLICT.
+        foreach ([$this->cloudOnlyToken, $this->globalToken] as $idx => $tok) {
+            $crossRealmAttempt = array_merge($this->validEnsurePayload('op-own-xr-' . $idx, 'occ-own-1', 3, 'own_xr_' . $idx . '@mdu', 'CrossRealmSec1'), [
+                'realmId' => (int)$sameCloudRealm2->id,
+                'realmVlanId' => (int)$sameCloudVlan2->id,
+                'vlan' => 2202,
+                'billingResourceVersion' => 30,
+            ]);
+            $this->setAuthHeaders($tok);
+            $this->post('/api/v1/ppsk/replace', json_encode($crossRealmAttempt));
+            $this->assertResponseCode(409);
+            $this->assertSame('OCCUPANCY_REALM_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+        }
+
+        // 5. Cross-Cloud occupancy replacement by global client -> 409 OCCUPANCY_CLOUD_CONFLICT.
+        $crossCloudGlobalAttempt = array_merge($this->validEnsurePayload('op-own-xc-glob', 'occ-own-1', 3, 'own_xc_glob@mdu', 'CrossCloudSec1'), [
+            'realmId' => (int)$realmB->id,
+            'realmVlanId' => (int)$vlanB->id,
+            'vlan' => 2303,
+            'profileId' => (int)$profB->id,
+            'billingResourceVersion' => 30,
+        ]);
+        $this->setAuthHeaders($this->globalToken);
+        $this->post('/api/v1/ppsk/replace', json_encode($crossCloudGlobalAttempt));
+        $this->assertResponseCode(409);
+        $this->assertSame('OCCUPANCY_CLOUD_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // Also rejected on ENSURE_ACTIVE (not only REPLACE).
+        $this->setAuthHeaders($this->globalToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode(array_merge($crossCloudGlobalAttempt, ['operationId' => 'op-own-xc-ensure'])));
+        $this->assertResponseCode(409);
+        $this->assertSame('OCCUPANCY_CLOUD_CONFLICT', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+
+        // 6. Idempotent replay of authorized replacement still succeeds (200) and stays authorized.
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->post('/api/v1/ppsk/replace', json_encode($sameRep));
+        $this->assertResponseCode(200);
+        $this->assertSame($repOkBody['credentialRef'], json_decode((string)$this->_response->getBody(), true)['credentialRef']);
+
+        // 7. Terminally revoke occupancy -> subsequent ensure-active in same Cloud/Realm still returns 409 OCCUPANCY_REVOKED.
+        $this->setAuthHeaders($this->cloudOnlyToken);
+        $this->post('/api/v1/ppsk/revoke', json_encode([
+            'operationId' => 'rev-own-term',
+            'occupancyId' => 'occ-own-1',
+            'accessGeneration' => 3,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]));
+        $this->assertResponseCode(202);
+
+        $lateSameOwner = $this->validEnsurePayload('op-own-late', 'occ-own-1', 4, 'own_late@mdu', 'OwnLateSecret1');
+        $lateSameOwner['billingResourceVersion'] = 40;
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode($lateSameOwner));
+        $this->assertResponseCode(409);
+        $this->assertSame('OCCUPANCY_REVOKED', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+    }
+
     private function validEnsurePayload(
         string $operationId,
         string $occupancyId,
