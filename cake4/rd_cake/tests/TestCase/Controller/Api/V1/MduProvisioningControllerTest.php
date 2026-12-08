@@ -29,7 +29,20 @@ class MduProvisioningControllerTest extends TestCase
         Configure::write('Mdu.requireHttps', true);
         Configure::write('Mdu.trustForwardedProto', false);
         Configure::write('Mdu.trustedProxies', []);
-        Configure::write('Mdu.nas.disableRuntimeSync', true);
+        Configure::write('Mdu.nas.disableRuntimeSync', false);
+        Configure::write('Mdu.nas.runtimeSyncInstance', new class implements RadiusRuntimeSyncInterface {
+            public function evictClient(string $ipAddress): array
+            {
+                return [
+                    'ok' => true,
+                    'status' => 'evicted',
+                    'alreadyAbsent' => false,
+                    'disabled' => false,
+                    'exitCode' => 0,
+                    'output' => '',
+                ];
+            }
+        });
 
         $conn = ConnectionManager::get('default');
         foreach ([
@@ -125,6 +138,14 @@ class MduProvisioningControllerTest extends TestCase
             'realm_id' => 999,
             'active' => 1,
         ]));
+    }
+
+    public function tearDown(): void
+    {
+        Configure::delete('Mdu.nas.runtimeSyncInstance');
+        Configure::write('Mdu.nas.disableRuntimeSync', false);
+        Configure::delete('Mdu.revocation.owprovBaseUrl');
+        parent::tearDown();
     }
 
     private function setAuthRequest(string $token, bool $directHttps = true, ?string $remoteAddr = null, ?string $forwardedProto = null, ?string $spoofedFor = null): void
@@ -604,9 +625,16 @@ class MduProvisioningControllerTest extends TestCase
             $this->assertSame('failed', $failRes['status']);
             $this->assertSame(2, $failRes['exitCode']);
             $this->assertStringContainsString('Failed connecting', $failRes['output']);
+
+            // 4. Disabled configuration returns non-success 'disabled' result and never fakes ok=true
+            Configure::write('Mdu.nas.disableRuntimeSync', true);
+            $disRes = $sync->evictClient('203.0.113.53');
+            $this->assertFalse($disRes['ok']);
+            $this->assertSame('disabled', $disRes['status']);
+            $this->assertTrue($disRes['disabled']);
         } finally {
             putenv('RADMIN_BIN');
-            Configure::write('Mdu.nas.disableRuntimeSync', true);
+            Configure::write('Mdu.nas.disableRuntimeSync', false);
             @unlink($mockBin);
             @rmdir($tmpDir);
         }
@@ -1160,7 +1188,106 @@ class MduProvisioningControllerTest extends TestCase
             $this->assertSame(['198.51.100.43'], $fakeSync->calls);
         } finally {
             Configure::delete('Mdu.nas.runtimeSyncInstance');
-            Configure::write('Mdu.nas.disableRuntimeSync', true);
+            Configure::write('Mdu.nas.disableRuntimeSync', false);
         }
+    }
+
+    public function testDisabledRuntimeSynchronizationNeverReportsOperationalSuccess(): void
+    {
+        $syncTable = TableRegistry::getTableLocator()->get('MduNasRuntimeSyncs');
+
+        Configure::delete('Mdu.nas.runtimeSyncInstance');
+        Configure::write('Mdu.nas.disableRuntimeSync', true);
+
+        // 1. Register NAS while disableRuntimeSync=true -> DB persisted, but 503 + runtimeSynced=false + operational=false
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/nas/register', json_encode([
+            'cloudId' => $this->cloud10Id,
+            'name' => 'Prop-Disabled-Sync',
+            'publicIp' => '198.51.100.60',
+            'sharedSecret' => 'DisSecret1',
+        ]));
+        $this->assertResponseCode(503);
+        $reg = json_decode((string)$this->_response->getBody(), true);
+        $this->assertFalse($reg['success']);
+        $this->assertSame('RUNTIME_SYNC_DISABLED', $reg['errorCode']);
+        $this->assertTrue($reg['dbPersisted']);
+        $this->assertFalse($reg['runtimeSynced']);
+        $this->assertFalse($reg['operational']);
+        $this->assertTrue($reg['runtimeSyncDisabled']);
+        $this->assertSame('DEGRADED_SYNC_PENDING', $reg['operationalStatus']);
+        $this->assertSame(['198.51.100.60'], $reg['pendingSyncIps']);
+        $nasId = (int)$reg['nasId'];
+
+        $task = $syncTable->find()->where(['ip_address' => '198.51.100.60'])->firstOrFail();
+        $this->assertSame('PENDING', (string)$task->status);
+        $this->assertNull($task->synced_at);
+
+        // 2. GET view & Cloud list report operational=false while pending
+        $this->setAuthRequest($this->cloud10Token);
+        $this->get('/api/v1/mdu/nas/' . $nasId);
+        $this->assertResponseCode(200);
+        $view = json_decode((string)$this->_response->getBody(), true);
+        $this->assertFalse($view['runtimeSynced']);
+        $this->assertFalse($view['operational']);
+
+        // 3. PATCH & retry while disabled keep task PENDING and non-operational
+        $this->setAuthRequest($this->cloud10Token);
+        $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['sharedSecret' => 'DisSecret2']));
+        $this->assertResponseCode(503);
+        $upd = json_decode((string)$this->_response->getBody(), true);
+        $this->assertFalse($upd['runtimeSynced']);
+        $this->assertFalse($upd['operational']);
+
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['nasId' => $nasId]));
+        $this->assertResponseCode(503);
+        $retryDisabled = json_decode((string)$this->_response->getBody(), true);
+        $this->assertFalse($retryDisabled['runtimeSynced']);
+        $this->assertFalse($retryDisabled['operational']);
+        $this->assertTrue($retryDisabled['runtimeSyncDisabled']);
+        $this->assertSame('PENDING', (string)$syncTable->find()->where(['ip_address' => '198.51.100.60'])->firstOrFail()->status);
+
+        // 4. Even an implementation claiming ok=true with status='disabled' cannot mark SYNCED
+        Configure::write('Mdu.nas.disableRuntimeSync', false);
+        Configure::write('Mdu.nas.runtimeSyncInstance', new class implements RadiusRuntimeSyncInterface {
+            public function evictClient(string $ipAddress): array
+            {
+                return ['ok' => true, 'status' => 'disabled', 'alreadyAbsent' => false, 'exitCode' => 0, 'output' => 'disabled'];
+            }
+        });
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['nasId' => $nasId]));
+        $this->assertResponseCode(503);
+        $this->assertSame('PENDING', (string)$syncTable->find()->where(['ip_address' => '198.51.100.60'])->firstOrFail()->status);
+
+        // 5. Once enabled and runtime confirms already_absent/evicted, retry transitions PENDING -> SYNCED & operational=true
+        Configure::write('Mdu.nas.runtimeSyncInstance', new class implements RadiusRuntimeSyncInterface {
+            public function evictClient(string $ipAddress): array
+            {
+                return ['ok' => true, 'status' => 'already_absent', 'alreadyAbsent' => true, 'exitCode' => 1, 'output' => 'ERROR: No such client'];
+            }
+        });
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['nasId' => $nasId]));
+        $this->assertResponseCode(200);
+        $retryOk = json_decode((string)$this->_response->getBody(), true);
+        $this->assertTrue($retryOk['runtimeSynced']);
+        $this->assertTrue($retryOk['operational']);
+        $this->assertSame('OPERATIONAL', $retryOk['operationalStatus']);
+        $this->assertSame('SYNCED', (string)$syncTable->find()->where(['ip_address' => '198.51.100.60'])->firstOrFail()->status);
+
+        // 6. DELETE while disabled also reports 503 runtimeSynced=false, operational=false
+        Configure::delete('Mdu.nas.runtimeSyncInstance');
+        Configure::write('Mdu.nas.disableRuntimeSync', true);
+        $this->setAuthRequest($this->cloud10Token);
+        $this->delete('/api/v1/mdu/nas/' . $nasId);
+        $this->assertResponseCode(503);
+        $delDisabled = json_decode((string)$this->_response->getBody(), true);
+        $this->assertTrue($delDisabled['deleted']);
+        $this->assertTrue($delDisabled['dbPersisted']);
+        $this->assertFalse($delDisabled['runtimeSynced']);
+        $this->assertFalse($delDisabled['operational']);
+        $this->assertTrue($delDisabled['runtimeSyncDisabled']);
     }
 }

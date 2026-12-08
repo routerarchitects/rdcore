@@ -333,12 +333,15 @@ class MduNasService
         $pendingIps = array_map(static fn($t): string => (string)$t->ip_address, $remainingFailed);
 
         if ($pendingIps !== []) {
+            $allDisabled = $this->areResultsDisabledOnly($syncResults);
             return [
                 'status' => 503,
                 'body' => [
                     'success' => false,
-                    'errorCode' => 'RUNTIME_SYNC_FAILED',
-                    'message' => 'NAS deleted from database, but FreeRADIUS runtime cache eviction failed.',
+                    'errorCode' => $allDisabled ? 'RUNTIME_SYNC_DISABLED' : 'RUNTIME_SYNC_FAILED',
+                    'message' => $allDisabled
+                        ? 'NAS deleted from database, but FreeRADIUS runtime synchronization is disabled by configuration.'
+                        : 'NAS deleted from database, but FreeRADIUS runtime cache eviction failed.',
                     'nasId' => $nasId,
                     'cloudId' => $cloudId,
                     'publicIp' => $ip,
@@ -347,6 +350,7 @@ class MduNasService
                     'runtimeSynced' => false,
                     'operational' => false,
                     'operationalStatus' => 'DEGRADED_SYNC_PENDING',
+                    'runtimeSyncDisabled' => $this->hasDisabledSyncResult($syncResults),
                     'retryable' => true,
                     'pendingSyncIps' => $pendingIps,
                     'retryEndpoint' => '/api/v1/mdu/nas/sync/retry',
@@ -514,15 +518,19 @@ class MduNasService
         }
 
         if ($pendingIps !== []) {
+            $allDisabled = $this->areResultsDisabledOnly($syncResults);
             return [
                 'status' => 503,
                 'body' => [
                     'success' => false,
-                    'errorCode' => 'RUNTIME_SYNC_FAILED',
-                    'message' => 'One or more FreeRADIUS runtime cache evictions failed.',
+                    'errorCode' => $allDisabled ? 'RUNTIME_SYNC_DISABLED' : 'RUNTIME_SYNC_FAILED',
+                    'message' => $allDisabled
+                        ? 'FreeRADIUS runtime synchronization is disabled by configuration; tasks remain pending.'
+                        : 'One or more FreeRADIUS runtime cache evictions failed.',
                     'runtimeSynced' => false,
                     'operational' => false,
                     'operationalStatus' => 'DEGRADED_SYNC_PENDING',
+                    'runtimeSyncDisabled' => $this->hasDisabledSyncResult($syncResults),
                     'retryable' => true,
                     'retriedCount' => count($taskIds),
                     'pendingSyncIps' => $pendingIps,
@@ -554,9 +562,13 @@ class MduNasService
         $body['runtimeSync'] = $syncResults;
 
         if ($pendingIps !== []) {
+            $allDisabled = $this->areResultsDisabledOnly($syncResults);
             $body['success'] = false;
-            $body['errorCode'] = 'RUNTIME_SYNC_FAILED';
-            $body['message'] = 'NAS database state persisted, but FreeRADIUS runtime cache synchronization failed.';
+            $body['errorCode'] = $allDisabled ? 'RUNTIME_SYNC_DISABLED' : 'RUNTIME_SYNC_FAILED';
+            $body['message'] = $allDisabled
+                ? 'NAS database state persisted, but FreeRADIUS runtime synchronization is disabled by configuration.'
+                : 'NAS database state persisted, but FreeRADIUS runtime cache synchronization failed.';
+            $body['runtimeSyncDisabled'] = $this->hasDisabledSyncResult($syncResults);
             $body['retryable'] = true;
             $body['retryEndpoint'] = '/api/v1/mdu/nas/sync/retry';
 
@@ -677,9 +689,11 @@ class MduNasService
 
             $res = $syncClient->evictClient($ip);
             $nowStr = FrozenTime::now('UTC')->format('Y-m-d H:i:s.u');
-            $isOk = !empty($res['ok']);
+            $outcome = strtolower((string)($res['status'] ?? (!empty($res['ok']) ? 'evicted' : 'failed')));
+            $isDisabled = $outcome === 'disabled' || !empty($res['disabled']);
+            $isSynced = !$isDisabled && in_array($outcome, ['evicted', 'already_absent'], true) && !empty($res['ok']);
 
-            if ($isOk) {
+            if ($isSynced) {
                 $stmt = $conn->execute(
                     'UPDATE mdu_nas_runtime_syncs
                      SET attempts = attempts + 1,
@@ -694,6 +708,26 @@ class MduNasService
                     [
                         'last_attempt_at' => $nowStr,
                         'synced_at' => $nowStr,
+                        'modified' => $nowStr,
+                        'id' => $taskId,
+                        'expected_gen' => $expectedGen,
+                    ]
+                );
+            } elseif ($isDisabled) {
+                $err = substr((string)($res['output'] ?? 'Runtime synchronization is disabled by configuration'), 0, 512);
+                $stmt = $conn->execute(
+                    'UPDATE mdu_nas_runtime_syncs
+                     SET attempts = attempts + 1,
+                         last_attempt_at = :last_attempt_at,
+                         status = \'PENDING\',
+                         last_error = :last_error,
+                         modified = :modified
+                     WHERE id = :id
+                       AND sync_generation = :expected_gen
+                       AND status IN (\'PENDING\', \'FAILED\')',
+                    [
+                        'last_attempt_at' => $nowStr,
+                        'last_error' => $err,
                         'modified' => $nowStr,
                         'id' => $taskId,
                         'expected_gen' => $expectedGen,
@@ -722,6 +756,7 @@ class MduNasService
             }
 
             $applied = $stmt->rowCount() > 0;
+            $res['ok'] = $isSynced;
             $res['expectedGeneration'] = $expectedGen;
             $res['applied'] = $applied;
             $res['superseded'] = !$applied;
@@ -729,6 +764,34 @@ class MduNasService
         }
 
         return $syncResults;
+    }
+
+    private function hasDisabledSyncResult(array $syncResults): bool
+    {
+        foreach ($syncResults as $res) {
+            if (($res['status'] ?? '') === 'disabled' || !empty($res['disabled'])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function areResultsDisabledOnly(array $syncResults): bool
+    {
+        $sawDisabled = false;
+        foreach ($syncResults as $res) {
+            if (!empty($res['ok'])) {
+                continue;
+            }
+            if (($res['status'] ?? '') === 'disabled' || !empty($res['disabled'])) {
+                $sawDisabled = true;
+                continue;
+            }
+            return false;
+        }
+
+        return $sawDisabled;
     }
 
     private function loadTasksByIds(array $taskIds): array

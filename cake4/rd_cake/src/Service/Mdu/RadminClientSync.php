@@ -26,11 +26,12 @@ class RadminClientSync implements RadiusRuntimeSyncInterface
 
         if ((bool)Configure::read('Mdu.nas.disableRuntimeSync', false)) {
             return [
-                'ok' => true,
+                'ok' => false,
                 'status' => 'disabled',
+                'disabled' => true,
                 'alreadyAbsent' => false,
                 'exitCode' => 0,
-                'output' => 'Runtime sync disabled by configuration',
+                'output' => 'Runtime synchronization is disabled by configuration',
             ];
         }
 
