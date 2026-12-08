@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Test\TestCase\Controller\Api\V1;
 
 use App\Service\Mdu\RadiusDisconnectExecutor;
+use App\Service\Mdu\RadiusRuntimeSyncInterface;
+use App\Service\Mdu\RadminClientSync;
 use Cake\Core\Configure;
 use Cake\Datasource\ConnectionManager;
 use Cake\ORM\TableRegistry;
@@ -33,6 +35,7 @@ class MduProvisioningControllerTest extends TestCase
             'mdu_revocation_targets',
             'mdu_revocation_operations',
             'mdu_ppsk_operations',
+            'mdu_nas_runtime_syncs',
             'mdu_credentials',
             'mdu_occupancy_fences',
             'mdu_service_clients',
@@ -542,6 +545,187 @@ class MduProvisioningControllerTest extends TestCase
             $this->assertSame('DYNAMIC_CLIENT_CONFLICT', $conflictBody['errorCode']);
         } finally {
             $dcTable->getEventManager()->off('Model.beforeSave', $dupListener);
+        }
+    }
+
+    public function testRadminWrapperAndRadminClientSyncExitPropagationAndAbsentHandling(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/radmin_test_' . uniqid();
+        mkdir($tmpDir, 0777, true);
+        $mockBin = $tmpDir . '/mock_radmin.sh';
+        $wrapper = ROOT . '/setup/scripts/radmin_wrapper.pl';
+
+        try {
+            Configure::write('Mdu.nas.disableRuntimeSync', false);
+            Configure::write('Mdu.nas.useSudo', false);
+            Configure::write('Mdu.nas.radminWrapperPath', $wrapper);
+            $sync = new RadminClientSync();
+
+            // 1. Successful eviction (exit 0)
+            file_put_contents($mockBin, "#!/bin/sh\nexit 0\n");
+            chmod($mockBin, 0755);
+            putenv("RADMIN_BIN=$mockBin");
+            $okRes = $sync->evictClient('203.0.113.50');
+            $this->assertTrue($okRes['ok']);
+            $this->assertSame('evicted', $okRes['status']);
+            $this->assertSame(0, $okRes['exitCode']);
+
+            // 2. Already absent cache entry (exit 1 + 'ERROR: No such client') -> idempotent success
+            file_put_contents($mockBin, "#!/bin/sh\necho 'ERROR: No such client'\nexit 1\n");
+            chmod($mockBin, 0755);
+            $absRes = $sync->evictClient('203.0.113.51');
+            $this->assertTrue($absRes['ok']);
+            $this->assertSame('already_absent', $absRes['status']);
+            $this->assertTrue($absRes['alreadyAbsent']);
+
+            // 3. Socket/execution failure (exit 2 + 'Failed connecting') -> propagated as failure
+            file_put_contents($mockBin, "#!/bin/sh\necho 'radmin: Failed connecting to /run/freeradius.sock: No such file or directory' >&2\nexit 2\n");
+            chmod($mockBin, 0755);
+            $failRes = $sync->evictClient('203.0.113.52');
+            $this->assertFalse($failRes['ok']);
+            $this->assertSame('failed', $failRes['status']);
+            $this->assertSame(2, $failRes['exitCode']);
+            $this->assertStringContainsString('Failed connecting', $failRes['output']);
+        } finally {
+            putenv('RADMIN_BIN');
+            Configure::write('Mdu.nas.disableRuntimeSync', true);
+            @unlink($mockBin);
+            @rmdir($tmpDir);
+        }
+    }
+
+    public function testNasRuntimeSyncFailuresRetriesIpUpdatesAndDeletions(): void
+    {
+        $fakeSync = new class implements RadiusRuntimeSyncInterface {
+            public array $calls = [];
+            public array $failIps = [];
+            public function evictClient(string $ipAddress): array
+            {
+                $this->calls[] = $ipAddress;
+                if (!empty($this->failIps[$ipAddress])) {
+                    return [
+                        'ok' => false,
+                        'status' => 'failed',
+                        'alreadyAbsent' => false,
+                        'exitCode' => 1,
+                        'output' => 'Simulated radmin socket error for ' . $ipAddress,
+                    ];
+                }
+                return [
+                    'ok' => true,
+                    'status' => 'evicted',
+                    'alreadyAbsent' => false,
+                    'exitCode' => 0,
+                    'output' => '',
+                ];
+            }
+        };
+
+        Configure::write('Mdu.nas.disableRuntimeSync', false);
+        Configure::write('Mdu.nas.runtimeSyncInstance', $fakeSync);
+
+        try {
+            // 1. Repeated idempotent NAS registration succeeds cleanly
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Prop-Sync-Test',
+                'publicIp' => '198.51.100.10',
+                'sharedSecret' => 'InitSecret1',
+            ]));
+            $this->assertResponseCode(201);
+            $nas = json_decode((string)$this->_response->getBody(), true);
+            $this->assertTrue($nas['operational']);
+            $this->assertTrue($nas['runtimeSynced']);
+            $nasId = (int)$nas['nasId'];
+
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Prop-Sync-Test',
+                'publicIp' => '198.51.100.10',
+                'sharedSecret' => 'InitSecret1',
+            ]));
+            $this->assertResponseCode(200);
+            $replay = json_decode((string)$this->_response->getBody(), true);
+            $this->assertTrue($replay['operational']);
+
+            // 2. Shared-secret rotation fails runtime sync -> 503 RUNTIME_SYNC_FAILED, GET reports non-operational
+            $fakeSync->failIps['198.51.100.10'] = true;
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['sharedSecret' => 'RotatedSecret2']));
+            $this->assertResponseCode(503);
+            $rotFail = json_decode((string)$this->_response->getBody(), true);
+            $this->assertFalse($rotFail['success']);
+            $this->assertTrue($rotFail['dbPersisted']);
+            $this->assertFalse($rotFail['runtimeSynced']);
+            $this->assertFalse($rotFail['operational']);
+            $this->assertSame(['198.51.100.10'], $rotFail['pendingSyncIps']);
+
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->get('/api/v1/mdu/nas/' . $nasId);
+            $this->assertResponseCode(200);
+            $getDegraded = json_decode((string)$this->_response->getBody(), true);
+            $this->assertFalse($getDegraded['operational']);
+            $this->assertSame(['198.51.100.10'], $getDegraded['pendingSyncIps']);
+
+            // 3. Unchanged POST /nas/register recovers previously failed eviction
+            $fakeSync->failIps = [];
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/nas/register', json_encode([
+                'cloudId' => $this->cloud10Id,
+                'name' => 'Prop-Sync-Test',
+                'publicIp' => '198.51.100.10',
+                'sharedSecret' => 'RotatedSecret2',
+            ]));
+            $this->assertResponseCode(200);
+            $recovered = json_decode((string)$this->_response->getBody(), true);
+            $this->assertTrue($recovered['runtimeSynced']);
+            $this->assertTrue($recovered['operational']);
+            $this->assertSame([], $recovered['pendingSyncIps']);
+
+            // 4. Public-IP change requires eviction of BOTH old and new IPs; fail old IP, recover via /nas/sync/retry
+            $fakeSync->failIps = ['198.51.100.10' => true];
+            $fakeSync->calls = [];
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->patch('/api/v1/mdu/nas/' . $nasId, json_encode(['publicIp' => '198.51.100.20']));
+            $this->assertResponseCode(503);
+            $ipChange = json_decode((string)$this->_response->getBody(), true);
+            $this->assertTrue(in_array('198.51.100.10', $fakeSync->calls, true));
+            $this->assertTrue(in_array('198.51.100.20', $fakeSync->calls, true));
+            $this->assertSame(['198.51.100.10'], $ipChange['pendingSyncIps']);
+
+            $fakeSync->failIps = [];
+            $fakeSync->calls = [];
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/nas/sync/retry', json_encode(['cloudId' => $this->cloud10Id, 'nasId' => $nasId]));
+            $this->assertResponseCode(200);
+            $retriedIp = json_decode((string)$this->_response->getBody(), true);
+            $this->assertSame(['198.51.100.10'], $fakeSync->calls);
+            $this->assertTrue($retriedIp['runtimeSynced']);
+
+            // 5. NAS deletion with failed sync preserves IP for retry, then recovers via cloud retry endpoint
+            $fakeSync->failIps = ['198.51.100.20' => true];
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->delete('/api/v1/mdu/nas/' . $nasId);
+            $this->assertResponseCode(503);
+            $delFail = json_decode((string)$this->_response->getBody(), true);
+            $this->assertTrue($delFail['deleted']);
+            $this->assertTrue($delFail['dbPersisted']);
+            $this->assertFalse($delFail['runtimeSynced']);
+            $this->assertSame(['198.51.100.20'], $delFail['pendingSyncIps']);
+
+            $fakeSync->failIps = [];
+            $fakeSync->calls = [];
+            $this->configRequest(['headers' => $this->authHeaders($this->cloud10Token)]);
+            $this->post('/api/v1/mdu/clouds/' . $this->cloud10Id . '/nas/sync/retry', json_encode([]));
+            $this->assertResponseCode(200);
+            $delRecovered = json_decode((string)$this->_response->getBody(), true);
+            $this->assertSame(['198.51.100.20'], $fakeSync->calls);
+            $this->assertTrue($delRecovered['runtimeSynced']);
+        } finally {
+            Configure::delete('Mdu.nas.runtimeSyncInstance');
+            Configure::write('Mdu.nas.disableRuntimeSync', true);
         }
     }
 }

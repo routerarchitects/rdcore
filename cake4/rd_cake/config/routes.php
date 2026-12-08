@@ -136,9 +136,17 @@ return static function (RouteBuilder $routes) {
         // Property NAS registrations
         $builder->post('/nas/register', ['controller' => 'Nas', 'action' => 'register'])
             ->setMethods(['POST']);
+        $builder->post('/nas/sync/retry', ['controller' => 'Nas', 'action' => 'retrySync'])
+            ->setMethods(['POST']);
+        $builder->post('/clouds/{cloudId}/nas/sync/retry', ['controller' => 'Nas', 'action' => 'retryCloudSync'])
+            ->setPass(['cloudId'])
+            ->setMethods(['POST']);
         $builder->get('/clouds/{cloudId}/nas', ['controller' => 'Nas', 'action' => 'indexByCloud'])
             ->setPass(['cloudId'])
             ->setMethods(['GET']);
+        $builder->post('/nas/{nasId}/sync', ['controller' => 'Nas', 'action' => 'syncNas'])
+            ->setPass(['nasId'])
+            ->setMethods(['POST']);
         $builder->get('/nas/{nasId}', ['controller' => 'Nas', 'action' => 'view'])
             ->setPass(['nasId'])
             ->setMethods(['GET']);

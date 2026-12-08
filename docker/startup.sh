@@ -359,6 +359,11 @@ verify_migration() {
                   OR (table_name='nas' AND column_name='active')
                   OR (table_name='dynamic_clients' AND column_name='nasidentifier_unique'))") == 4 ]]
             ;;
+        mdu_nas_runtime_syncs)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.tables
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='mdu_nas_runtime_syncs'") == 1 ]]
+            ;;
         *) echo "Unknown migration verifier: $1" >&2; return 1 ;;
     esac
 }
