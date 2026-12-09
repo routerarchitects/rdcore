@@ -36,7 +36,7 @@ final class MduTransactionRetry
             try {
                 return $connection->transactional($operation);
             } catch (Throwable $e) {
-                if (!self::isRetryableTransactionException($e) || $attempt >= $maxAttempts) {
+                if ($connection->inTransaction() || !self::isRetryableTransactionException($e) || $attempt >= $maxAttempts) {
                     throw $e;
                 }
             }

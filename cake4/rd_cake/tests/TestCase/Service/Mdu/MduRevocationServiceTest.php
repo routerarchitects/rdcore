@@ -1358,26 +1358,39 @@ class MduRevocationServiceTest extends TestCase
         $this->assertNotSame($before->lease_expires_at, $after->lease_expires_at);
     }
 
-    public function testTransactionRetryAndLifecycleTransitions(): void
+    public function testTransactionRetryClassificationRollbackAndFailureHandling(): void
     {
         /** @var \Cake\Database\Connection $conn */
         $conn = ConnectionManager::get('default');
+        $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
 
-        // Finding 25: Retryable deadlock/1213 succeeds on 2nd attempt
+        // 1. Rollback-before-retry with real MariaDB mutations: attempt 1 inserts a row and throws retryable error ->
+        // attempt 1's row MUST be rolled back, and only attempt 2's row persists after commit.
         $attempts = 0;
-        $val = MduTransactionRetry::runWithRetry($conn, static function () use (&$attempts): string {
+        $val = MduTransactionRetry::runWithRetry($conn, static function () use (&$attempts, $conn): string {
             $attempts++;
             if ($attempts === 1) {
+                $conn->execute(
+                    "INSERT INTO mdu_occupancy_fences (occupancy_id, access_generation, authorization_state, created, modified)
+                     VALUES ('occ-retry-rb-1', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+                );
                 $e = new \PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock');
                 $e->errorInfo = ['40001', 1213, 'Deadlock'];
-                throw $e;
+                throw new \RuntimeException('Wrapped deadlock', 0, $e);
             }
+            $conn->execute(
+                "INSERT INTO mdu_occupancy_fences (occupancy_id, access_generation, authorization_state, created, modified)
+                 VALUES ('occ-retry-rb-2', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+            );
+
             return 'ok';
         }, 3);
         $this->assertSame('ok', $val);
         $this->assertSame(2, $attempts);
+        $this->assertFalse($fencesTable->exists(['occupancy_id' => 'occ-retry-rb-1']), 'Attempt 1 mutation must be rolled back before retry.');
+        $this->assertTrue($fencesTable->exists(['occupancy_id' => 'occ-retry-rb-2']), 'Attempt 2 mutation must persist after commit.');
 
-        // Exhaustion propagates original exception after exact maxAttempts
+        // 2. Retry exhaustion propagates original exception after exact maxAttempts
         $exhaustAttempts = 0;
         try {
             MduTransactionRetry::runWithRetry($conn, static function () use (&$exhaustAttempts): void {
@@ -1391,7 +1404,7 @@ class MduRevocationServiceTest extends TestCase
             $this->assertSame(2, $exhaustAttempts);
         }
 
-        // Non-retryable exception propagates immediately on attempt 1
+        // 3. Non-retryable application exception, unique constraint violation, and invalid SQL do not retry
         $nonRetryAttempts = 0;
         try {
             MduTransactionRetry::runWithRetry($conn, static function () use (&$nonRetryAttempts): void {
@@ -1403,18 +1416,272 @@ class MduRevocationServiceTest extends TestCase
             $this->assertSame(1, $nonRetryAttempts);
         }
 
-        // Finding 27: MduLifecycleTransitions enforces terminal revocation and ownership invariants
+        $dupAttempts = 0;
+        try {
+            MduTransactionRetry::runWithRetry($conn, static function () use (&$dupAttempts, $conn): void {
+                $dupAttempts++;
+                $conn->execute(
+                    "INSERT INTO mdu_occupancy_fences (occupancy_id, access_generation, authorization_state, created, modified)
+                     VALUES ('occ-retry-rb-2', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+                );
+            }, 3);
+            $this->fail('Expected duplicate key exception.');
+        } catch (\Throwable $e) {
+            $this->assertSame(1, $dupAttempts, 'Unique constraint violation must not be retried.');
+        }
+
+        $badSqlAttempts = 0;
+        try {
+            MduTransactionRetry::runWithRetry($conn, static function () use (&$badSqlAttempts, $conn): void {
+                $badSqlAttempts++;
+                $conn->execute('SELECT * FROM non_existent_table_xyz');
+            }, 3);
+            $this->fail('Expected invalid SQL exception.');
+        } catch (\Throwable $e) {
+            $this->assertSame(1, $badSqlAttempts, 'Invalid SQL must not be retried.');
+        }
+
+        // 4. Invalid retry limit rejected
+        try {
+            MduTransactionRetry::runWithRetry($conn, static fn() => true, 0);
+            $this->fail('Expected InvalidArgumentException for maxAttempts=0.');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertStringContainsString('maxAttempts', $e->getMessage());
+        }
+
+        // 5. Execution inside caller-owned transaction executes once without retrying
+        $nestedAttempts = 0;
+        $conn->begin();
+        try {
+            try {
+                MduTransactionRetry::runWithRetry($conn, static function () use (&$nestedAttempts): void {
+                    $nestedAttempts++;
+                    $e = new \PDOException('1213 Deadlock');
+                    $e->errorInfo = ['40001', 1213, 'Deadlock'];
+                    throw $e;
+                }, 3);
+                $this->fail('Expected nested retryable exception to propagate without retry.');
+            } catch (\PDOException $e) {
+                $this->assertSame(1, $nestedAttempts);
+            }
+        } finally {
+            if ($conn->inTransaction()) {
+                $conn->rollback();
+            }
+        }
+    }
+
+    public function testRealMariadbDeadlockRecovery(): void
+    {
+        /** @var \Cake\Database\Connection $conn */
+        $conn = ConnectionManager::get('default');
+        $cfg = $conn->config();
+        $host = (string)($cfg['host'] ?? env('MDU_TEST_DB_HOST', '127.0.0.1'));
+        $port = (int)($cfg['port'] ?? env('MDU_TEST_DB_PORT', 3306));
+        $db = (string)($cfg['database'] ?? env('MDU_TEST_DB_NAME', 'rd_test'));
+        $user = (string)($cfg['username'] ?? env('MDU_TEST_DB_USER', 'rd'));
+        $pass = (string)($cfg['password'] ?? env('MDU_TEST_DB_PASS', 'rd'));
+
+        // Seed three distinct fence rows: background worker modifies 2 rows (occ-dl-2, occ-dl-3) so InnoDB
+        // always picks the lower-weight PHP transaction (1 row) as the deadlock victim.
+        $conn->execute(
+            "INSERT INTO mdu_occupancy_fences (occupancy_id, access_generation, authorization_state, created, modified)
+             VALUES ('occ-dl-1', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)),
+                    ('occ-dl-2', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)),
+                    ('occ-dl-3', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+        );
+
+        $readyFile = tempnam(sys_get_temp_dir(), 'dl_ready_');
+        $goFile = tempnam(sys_get_temp_dir(), 'dl_go_');
+        @unlink($readyFile);
+        @unlink($goFile);
+
+        // Background PHP worker holds write locks on occ-dl-2 and occ-dl-3 (higher undo weight so InnoDB picks PHP as victim),
+        // waits for goFile (created by PHP after PHP locks occ-dl-1), then requests FOR UPDATE on occ-dl-1.
+        $workerScript = sprintf(
+            '<?php
+            $pdo = new PDO("mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4", %s, %s, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+            $pdo->exec("SET SESSION innodb_lock_wait_timeout = 5");
+            $pdo->beginTransaction();
+            $pdo->exec("UPDATE mdu_occupancy_fences SET access_generation = 2 WHERE occupancy_id IN (\'occ-dl-2\', \'occ-dl-3\')");
+            file_put_contents(%s, "locked");
+            $deadline = microtime(true) + 5.0;
+            while (!file_exists(%s) && microtime(true) < $deadline) { usleep(10000); }
+            usleep(150000);
+            try {
+                $pdo->query("SELECT id FROM mdu_occupancy_fences WHERE occupancy_id = \'occ-dl-1\' FOR UPDATE")->fetchAll();
+                $pdo->commit();
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) { $pdo->rollBack(); }
+            }
+            ',
+            addslashes($host),
+            $port,
+            addslashes($db),
+            var_export($user, true),
+            var_export($pass, true),
+            var_export($readyFile, true),
+            var_export($goFile, true)
+        );
+        $scriptPath = tempnam(sys_get_temp_dir(), 'dl_worker_');
+        file_put_contents($scriptPath, $workerScript);
+        $proc = proc_open('php ' . escapeshellarg($scriptPath), [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $this->assertIsResource($proc);
+
+        $waitStart = microtime(true);
+        while (!file_exists($readyFile) && (microtime(true) - $waitStart) < 5.0) {
+            usleep(10000);
+        }
+        $this->assertFileExists($readyFile);
+
+        $attempts = 0;
+        $deadlockObserved = false;
+        try {
+            $result = MduTransactionRetry::runWithRetry($conn, static function () use (&$attempts, &$deadlockObserved, $conn, $goFile): string {
+                $attempts++;
+                // Perform a write on attempt 1 that must be rolled back when MariaDB aborts this victim transaction
+                $conn->execute("UPDATE mdu_occupancy_fences SET revocation_reason = ? WHERE occupancy_id = 'occ-dl-1'", ['attempt_' . $attempts]);
+                if ($attempts === 1) {
+                    @file_put_contents($goFile, 'go');
+                    try {
+                        $conn->execute("SELECT id FROM mdu_occupancy_fences WHERE occupancy_id = 'occ-dl-2' FOR UPDATE")->fetchAll();
+                    } catch (\Throwable $e) {
+                        if (MduTransactionRetry::isRetryableTransactionException($e)) {
+                            $deadlockObserved = true;
+                        }
+                        throw $e;
+                    }
+                } else {
+                    $conn->execute("SELECT id FROM mdu_occupancy_fences WHERE occupancy_id = 'occ-dl-2' FOR UPDATE")->fetchAll();
+                }
+
+                return 'recovered';
+            }, 3);
+            $this->assertSame('recovered', $result);
+        } finally {
+            proc_close($proc);
+            @unlink($scriptPath);
+            @unlink($readyFile);
+            @unlink($goFile);
+        }
+
+        $this->assertTrue($deadlockObserved, 'Expected real MariaDB 1213 deadlock exception on attempt 1.');
+        $this->assertSame(2, $attempts);
+        $row1 = TableRegistry::getTableLocator()->get('MduOccupancyFences')->find()->where(['occupancy_id' => 'occ-dl-1'])->firstOrFail();
+        $this->assertSame('attempt_2', (string)$row1->revocation_reason, 'Only attempt 2 mutation should remain after attempt 1 deadlock rollback.');
+    }
+
+    public function testLifecycleTransitionGuardsAndHistoricalEvidence(): void
+    {
         $transitions = new MduLifecycleTransitions();
         $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
-        $revokedFence = $fencesTable->newEntity([
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $t1 = new FrozenTime('2026-12-09T10:00:00Z');
+        $t2 = new FrozenTime('2026-12-09T11:00:00Z');
+
+        // 1. Repeated revokeOccupancy preserves original revocation_operation_id & revoked_at (Issue 27-C)
+        $fence = $fencesTable->newEntity([
             'occupancy_id' => 'occ-trans-1',
-            'authorization_state' => MduLifecycleStates::OCCUPANCY_REVOKED,
+            'authorization_state' => MduLifecycleStates::OCCUPANCY_AUTHORIZED,
             'access_generation' => 2,
             'cloud_id' => 1,
             'realm_id' => 1,
         ]);
-        $this->expectException(\LogicException::class);
-        $transitions->authorizeOccupancy($revokedFence, 3, 1, 1, null, 100, 1, 1);
+        $transitions->revokeOccupancy($fence, 2, 'rev-orig-1', $t1);
+        $this->assertSame('rev-orig-1', (string)$fence->revocation_operation_id);
+        $this->assertSame($t1->toIso8601String(), $fence->revoked_at->toIso8601String());
+
+        $transitions->revokeOccupancy($fence, 3, 'rev-second-2', $t2);
+        $this->assertSame('rev-orig-1', (string)$fence->revocation_operation_id, 'Original revocation_operation_id must be preserved.');
+        $this->assertSame($t1->toIso8601String(), $fence->revoked_at->toIso8601String(), 'Original revoked_at must be preserved.');
+        $this->assertSame(3, (int)$fence->access_generation);
+
+        // 2. Revoked occupancy cannot be authorized or updated, nor reassigned across Cloud/Realm (Issue 27-B)
+        foreach ([
+            fn() => $transitions->authorizeOccupancy($fence, 4, 1, 1, null, 100, 1, 1),
+            fn() => $transitions->updateAuthorizedOccupancy($fence, 4, 2),
+        ] as $fn) {
+            try {
+                $fn();
+                $this->fail('Expected LogicException for revoked occupancy.');
+            } catch (\LogicException $e) {
+                $this->assertStringContainsString('revoked', strtolower($e->getMessage()));
+            }
+        }
+
+        // 3. Stale revocation generation rejected
+        $authFence = $fencesTable->newEntity([
+            'occupancy_id' => 'occ-trans-2',
+            'authorization_state' => MduLifecycleStates::OCCUPANCY_AUTHORIZED,
+            'access_generation' => 5,
+            'cloud_id' => 1,
+            'realm_id' => 1,
+        ]);
+        try {
+            $transitions->revokeOccupancy($authFence, 4, 'rev-stale', $t1);
+            $this->fail('Expected LogicException for stale revocation generation.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('stale', strtolower($e->getMessage()));
+        }
+
+        // 4. markTargetConfirmed rejects missing sessionClosed & isolationVerified (Issue 27-B)
+        $target = $targetsTable->newEntity(['status' => MduLifecycleStates::TARGET_DISCONNECT_SENT]);
+        try {
+            $transitions->markTargetConfirmed($targetsTable, $target, ['confirmed' => true, 'sessionClosed' => false, 'isolationVerified' => false], $t1);
+            $this->fail('Expected LogicException when neither sessionClosed nor isolationVerified.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('without session closure', strtolower($e->getMessage()));
+        }
+
+        // 5. completeRevocation rejects incomplete prerequisites (Issue 27-B)
+        $revOp = $revTable->newEntity([
+            'phase' => MduLifecycleStates::REVOCATION_PHASE_SESSIONS,
+            'revocation_scope' => MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE,
+            'fence_confirmed' => 1,
+            'credential_disabled' => 1,
+            'credential_absent' => 0,
+            'evidence_valid' => 1,
+        ]);
+        try {
+            $transitions->completeRevocation($revTable, $revOp, $t1, [], false);
+            $this->fail('Expected LogicException for unverified zero-target corrective revocation.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('unused-credential', strtolower($e->getMessage()));
+        }
+
+        $unconfirmedTarget = $targetsTable->newEntity(['status' => MduLifecycleStates::TARGET_DISCONNECT_SENT, 'evidence_invalidated' => 0]);
+        try {
+            $transitions->completeRevocation($revTable, $revOp, $t1, [$unconfirmedTarget], false);
+            $this->fail('Expected LogicException for unconfirmed target.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('unconfirmed', strtolower($e->getMessage()));
+        }
+
+        // 6. transitionRevocationToFailed preserves evidence_valid unless explicitly invalidated (Issue 27-C)
+        $revOpPersist = $revTable->saveOrFail($revTable->newEntity([
+            'operation_id' => 'rev-fail-ev-1',
+            'occupancy_id' => 'occ-trans-ev',
+            'access_generation' => 1,
+            'revocation_scope' => MduLifecycleStates::REVOCATION_SCOPE_TERMINAL,
+            'request_intent_hash' => str_repeat('a', 64),
+            'phase' => MduLifecycleStates::REVOCATION_PHASE_SESSIONS,
+            'execution_status' => MduLifecycleStates::REVOCATION_EXEC_RUNNING,
+            'aggregate_status' => MduLifecycleStates::REVOCATION_AGG_PENDING,
+            'evidence_valid' => 1,
+            'max_retries' => 5,
+        ]));
+        $transitions->transitionRevocationToFailed(
+            $revTable,
+            $revOpPersist,
+            'simulated_fail',
+            $t1,
+            static function ($op, string $err, FrozenTime $ts): void {
+                $op->last_error = $err;
+            }
+        );
+        $this->assertSame(1, (int)$revOpPersist->evidence_valid);
+        $this->assertSame(MduLifecycleStates::REVOCATION_EXEC_FAILED, (string)$revOpPersist->execution_status);
     }
 
     public function testPpskPerlAuthTrackingAndRejectionPropagation(): void

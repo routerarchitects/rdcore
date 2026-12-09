@@ -657,26 +657,27 @@ class MduRevocationService
             $credDisabled = false;
             $credAbsent = false;
 
-            if ($revOp->revocation_scope === 'TERMINAL_OCCUPANCY') {
-                if ($fence->authorization_state === 'AUTHORIZED'
+            $appendError = function ($op, string $err, FrozenTime $ts): void {
+                $this->appendError($op, $err, $ts);
+            };
+
+            if ($revOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_TERMINAL) {
+                if ($fence->authorization_state === MduLifecycleStates::OCCUPANCY_AUTHORIZED
                     && (int)$revOp->access_generation < (int)$fence->access_generation
                 ) {
-                    $this->transitionClaimToFailed(
+                    $this->transitions->transitionRevocationToFailed(
                         $revTable,
                         $revOp,
                         'STALE_GENERATION: revocation generation is older than authorized fence.',
-                        $now
+                        $now,
+                        $appendError
                     );
                     $conn->commit();
 
                     return false;
                 }
 
-                $fence->authorization_state = 'REVOKED';
-                $fence->access_generation = max((int)$fence->access_generation, (int)$revOp->access_generation);
-                $fence->revoked_at = $fence->revoked_at ?? $now;
-                $fence->revocation_operation_id = $fence->revocation_operation_id ?? $revOp->operation_id;
-                $fence->active_credential_id = null;
+                $this->transitions->revokeOccupancy($fence, (int)$revOp->access_generation, $revOp->operation_id, $now);
                 $fencesTable->saveOrFail($fence);
 
                 $creds = $credsTable->find()
@@ -744,12 +745,14 @@ class MduRevocationService
                 }
             }
 
-            $revOp->fence_confirmed = 1;
-            $revOp->fence_confirmed_at = $revOp->fence_confirmed_at ?? $now;
-            $revOp->credential_disabled = $credDisabled ? 1 : 0;
-            $revOp->credential_absent = $credAbsent ? 1 : 0;
-            $revOp->phase = 'REVOKING_SESSIONS';
-            $revTable->saveOrFail($revOp);
+            $this->transitions->transitionRevocationToSessionPhase(
+                $revTable,
+                $revOp,
+                true,
+                $now,
+                $credDisabled,
+                $credAbsent
+            );
 
             $conn->commit();
 
@@ -881,61 +884,79 @@ class MduRevocationService
                     }
                 }
 
+                $appendError = function ($op, string $err, FrozenTime $ts): void {
+                    $this->appendError($op, $err, $ts);
+                };
+
                 $lockedOp->sessions_discovered_count = $totalTargets;
                 $lockedOp->sessions_confirmed_count = $confirmedTargets;
                 $lockedOp->worker_id = null;
                 $lockedOp->lease_expires_at = null;
 
                 if ($hadPermanentFailure || $persistedFailed) {
-                    $this->transitionClaimToFailed($revTable, $lockedOp, $lastError ?? 'Permanent enforcement failure.', $now);
+                    $this->transitions->transitionRevocationToFailed(
+                        $revTable,
+                        $lockedOp,
+                        $lastError ?? 'Permanent enforcement failure.',
+                        $now,
+                        $appendError
+                    );
                 } elseif ($hadRetryableFailure) {
                     $nextRetryCount = (int)$lockedOp->retry_count + 1;
-                    $lockedOp->retry_count = $nextRetryCount;
                     if ($nextRetryCount >= (int)$lockedOp->max_retries) {
-                        $this->transitionClaimToFailed(
+                        $lockedOp->retry_count = $nextRetryCount;
+                        $this->transitions->transitionRevocationToFailed(
                             $revTable,
                             $lockedOp,
                             $lastError ?? 'Automatic retry limit exhausted.',
-                            $now
+                            $now,
+                            $appendError
                         );
                     } else {
-                        $lockedOp->execution_status = 'RETRY_PENDING';
-                        $lockedOp->aggregate_status = 'PENDING';
-                        $lockedOp->next_retry_at = $now->addSeconds($this->computeBackoffSeconds($nextRetryCount));
-                        $this->appendError($lockedOp, $lastError ?? 'Retryable enforcement failure.', $now);
-                        $revTable->saveOrFail($lockedOp);
+                        $this->transitions->transitionRevocationToRetryPending(
+                            $revTable,
+                            $lockedOp,
+                            $nextRetryCount,
+                            $now->addSeconds($this->computeBackoffSeconds($nextRetryCount)),
+                            $lastError ?? 'Retryable enforcement failure.',
+                            $now,
+                            $appendError
+                        );
                     }
-                } elseif (
-                    $hadWaiting
-                    || $persistedWaiting
-                    || $confirmedTargets < $totalTargets
-                    || (
-                        $totalTargets === 0
-                        && (string)$lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL'
-                        && !$this->isCorrectiveCredentialProvenUnusedLocked($conn, $lockedOp)
-                    )
-                ) {
-                    $waitSeconds = max(1, (int)Configure::read('Mdu.revocation.waitingReconcileSeconds', 15));
-                    $lockedOp->execution_status = 'WAITING';
-                    $lockedOp->aggregate_status = 'PENDING';
-                    $lockedOp->next_retry_at = $now->addSeconds($waitSeconds);
-                    $effectiveError = $lastError;
-                    if ($effectiveError === null && $totalTargets === 0 && (string)$lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL') {
-                        $effectiveError = 'no_auth_or_accounting_records_unconfirmed_absence';
-                    }
-                    if ($effectiveError !== null) {
-                        $this->appendError($lockedOp, $effectiveError, $now);
-                    }
-                    $revTable->saveOrFail($lockedOp);
                 } else {
-                    // All discovered targets confirmed AND fence + credential disablement/absence verified.
-                    $lockedOp->phase = 'COMPLETED';
-                    $lockedOp->execution_status = 'SUCCEEDED';
-                    $lockedOp->aggregate_status = 'COMPLETED';
-                    $lockedOp->evidence_valid = 1;
-                    $lockedOp->next_retry_at = null;
-                    $lockedOp->completed_at = $now;
-                    $revTable->saveOrFail($lockedOp);
+                    $zeroTargetCorrective = $totalTargets === 0
+                        && (string)$lockedOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE;
+                    $unusedProven = $zeroTargetCorrective
+                        ? $this->isCorrectiveCredentialProvenUnusedLocked($conn, $lockedOp)
+                        : false;
+
+                    if ($hadWaiting
+                        || $persistedWaiting
+                        || $confirmedTargets < $totalTargets
+                        || ($zeroTargetCorrective && !$unusedProven)
+                    ) {
+                        $waitSeconds = max(1, (int)Configure::read('Mdu.revocation.waitingReconcileSeconds', 15));
+                        $effectiveError = $lastError;
+                        if ($effectiveError === null && $zeroTargetCorrective) {
+                            $effectiveError = 'no_auth_or_accounting_records_unconfirmed_absence';
+                        }
+                        $this->transitions->transitionRevocationToWaiting(
+                            $revTable,
+                            $lockedOp,
+                            $now->addSeconds($waitSeconds),
+                            $effectiveError,
+                            $now,
+                            $appendError
+                        );
+                    } else {
+                        $this->transitions->completeRevocation(
+                            $revTable,
+                            $lockedOp,
+                            $now,
+                            $allTargets,
+                            $unusedProven
+                        );
+                    }
                 }
             },
             'REVOKING_SESSIONS'
@@ -1151,9 +1172,11 @@ class MduRevocationService
     private function validateTargetSafetyLocked(Connection $conn, $lockedOp, $targetsTable, $freshTarget): ?array
     {
         if ($this->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
-            $freshTarget->status = MduLifecycleStates::TARGET_FAILED;
-            $freshTarget->last_error = 'Safety abort: username belongs to an active replacement credential.';
-            $targetsTable->saveOrFail($freshTarget);
+            $this->transitions->markTargetFailed(
+                $targetsTable,
+                $freshTarget,
+                'Safety abort: username belongs to an active replacement credential.'
+            );
 
             return ['action' => 'permanent_fail', 'error' => (string)$freshTarget->last_error];
         }
@@ -1291,16 +1314,18 @@ class MduRevocationService
                     return 'skipped';
                 }
                 if ($this->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
-                    $freshTarget->status = MduLifecycleStates::TARGET_FAILED;
-                    $freshTarget->last_error = 'Safety abort: username belongs to an active replacement credential.';
-                    $targetsTable->saveOrFail($freshTarget);
+                    $this->transitions->markTargetFailed(
+                        $targetsTable,
+                        $freshTarget,
+                        'Safety abort: username belongs to an active replacement credential.'
+                    );
 
                     return 'permanent_fail';
                 }
                 if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
                     return 'evidence_revision_mismatch';
                 }
-                $this->markTargetConfirmed($targetsTable, $freshTarget, $verify, $now);
+                $this->transitions->markTargetConfirmed($targetsTable, $freshTarget, $verify, $now);
 
                 return 'confirmed';
             },
@@ -1390,7 +1415,7 @@ class MduRevocationService
             $operationId,
             $workerId,
             $claimGen,
-            static function ($conn, $lockedOp) use (
+            function ($conn, $lockedOp) use (
                 $targetsTable,
                 $targetId,
                 $deliveryMethod,
@@ -1408,11 +1433,13 @@ class MduRevocationService
                 if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
                     return 'evidence_revision_mismatch';
                 }
-                $freshTarget->delivery_method = $deliveryMethod;
-                $freshTarget->enforcement_endpoint = $enforcementEndpoint;
-                $freshTarget->status = MduLifecycleStates::TARGET_WAITING_OFFLINE;
-                $freshTarget->last_error = $offlineReason;
-                $targetsTable->saveOrFail($freshTarget);
+                $this->transitions->markTargetWaiting(
+                    $targetsTable,
+                    $freshTarget,
+                    $offlineReason,
+                    $deliveryMethod,
+                    $enforcementEndpoint
+                );
 
                 return 'waiting';
             },
@@ -1553,7 +1580,7 @@ class MduRevocationService
             $operationId,
             $workerId,
             $claimGen,
-            static function ($conn, $lockedOp) use (
+            function ($conn, $lockedOp) use (
                 $targetsTable,
                 $targetId,
                 $deliveryMethod,
@@ -1575,15 +1602,14 @@ class MduRevocationService
                 if ((int)$freshTarget->attempt_count !== $expectedAttempts) {
                     return ['status' => 'skipped'];
                 }
-                $freshTarget->attempt_count = $expectedAttempts + 1;
-                $freshTarget->delivery_method = $deliveryMethod;
-                $freshTarget->enforcement_endpoint = $enforcementEndpoint;
-                $freshTarget->evidence_invalidated = 0;
-                $freshTarget->disconnect_ack = 1;
-                $freshTarget->status = MduLifecycleStates::TARGET_DISCONNECT_SENT;
-                $freshTarget->last_error = null;
-                $freshTarget->evidence_json = json_encode($dispatch);
-                $targetsTable->saveOrFail($freshTarget);
+                $this->transitions->markTargetDisconnectSent(
+                    $targetsTable,
+                    $freshTarget,
+                    $expectedAttempts + 1,
+                    $deliveryMethod,
+                    $enforcementEndpoint,
+                    $dispatch
+                );
 
                 return [
                     'status' => 'saved',
@@ -1629,7 +1655,7 @@ class MduRevocationService
                     if ((int)$freshTarget->evidence_revision !== $postExpectedRevision) {
                         return 'evidence_revision_mismatch';
                     }
-                    $this->markTargetConfirmed($targetsTable, $freshTarget, $postVerify, $now);
+                    $this->transitions->markTargetConfirmed($targetsTable, $freshTarget, $postVerify, $now);
 
                     return 'confirmed';
                 },
@@ -1695,9 +1721,23 @@ class MduRevocationService
 
                 if (!empty($reconcile['confirmed'])) {
                     $freshTarget->attempt_count = $expectedAttempts + 1;
-                    $this->markTargetConfirmed($targetsTable, $freshTarget, $reconcile, $now);
+                    $this->transitions->markTargetConfirmed($targetsTable, $freshTarget, $reconcile, $now);
 
                     return 'confirmed';
+                }
+
+                if (empty($dispatch['retryable'])) {
+                    $this->transitions->markTargetFailed(
+                        $targetsTable,
+                        $freshTarget,
+                        $err,
+                        $expectedAttempts + 1,
+                        $deliveryMethod,
+                        $enforcementEndpoint,
+                        $dispatch
+                    );
+
+                    return 'permanent_fail';
                 }
 
                 $freshTarget->attempt_count = $expectedAttempts + 1;
@@ -1706,14 +1746,6 @@ class MduRevocationService
                 $freshTarget->evidence_invalidated = 0;
                 $freshTarget->last_error = $err;
                 $freshTarget->evidence_json = json_encode($dispatch);
-
-                if (empty($dispatch['retryable'])) {
-                    $freshTarget->status = MduLifecycleStates::TARGET_FAILED;
-                    $targetsTable->saveOrFail($freshTarget);
-
-                    return 'permanent_fail';
-                }
-
                 $freshTarget->status = MduLifecycleStates::TARGET_PENDING;
                 $targetsTable->saveOrFail($freshTarget);
 
@@ -2074,24 +2106,12 @@ class MduRevocationService
         return $count > 0;
     }
 
-    private function markTargetConfirmed($targetsTable, $target, array $verify, FrozenTime $now): void
-    {
-        $target->status = 'CONFIRMED';
-        $target->session_closed_confirmed = !empty($verify['sessionClosed']) ? 1 : 0;
-        $target->isolation_verified = !empty($verify['isolationVerified']) ? 1 : 0;
-        $target->evidence_invalidated = 0;
-        $target->last_error = null;
-        $target->confirmed_at = $now;
-        $target->evidence_json = json_encode($verify);
-        $targetsTable->saveOrFail($target);
-    }
-
     private function isClaimValid($revOp, string $workerId, int $claimGen, FrozenTime $now): bool
     {
         if (!$revOp) {
             return false;
         }
-        if ($revOp->execution_status !== 'RUNNING') {
+        if ($revOp->execution_status !== MduLifecycleStates::REVOCATION_EXEC_RUNNING) {
             return false;
         }
         if ($revOp->worker_id !== $workerId || (int)$revOp->claim_generation !== $claimGen) {
@@ -2102,17 +2122,6 @@ class MduRevocationService
         }
 
         return true;
-    }
-
-    private function transitionClaimToFailed($revTable, $revOp, string $error, FrozenTime $now): void
-    {
-        $revOp->execution_status = 'FAILED';
-        $revOp->aggregate_status = 'FAILED';
-        $revOp->worker_id = null;
-        $revOp->lease_expires_at = null;
-        $revOp->next_retry_at = null;
-        $this->appendError($revOp, $error, $now);
-        $revTable->saveOrFail($revOp);
     }
 
     private function appendError($revOp, string $error, FrozenTime $now): void

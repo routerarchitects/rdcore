@@ -64,9 +64,15 @@ final class MduLifecycleTransitions
         string $revocationOpId,
         FrozenTime $now
     ): void {
+        if ($fence->authorization_state === MduLifecycleStates::OCCUPANCY_AUTHORIZED
+            && $accessGeneration < (int)$fence->access_generation
+        ) {
+            throw new LogicException('Cannot revoke occupancy with stale access_generation.');
+        }
+
         $fence->authorization_state = MduLifecycleStates::OCCUPANCY_REVOKED;
         $fence->access_generation = max((int)$fence->access_generation, $accessGeneration);
-        $fence->revocation_operation_id = $revocationOpId;
+        $fence->revocation_operation_id = $fence->revocation_operation_id ?? $revocationOpId;
         $fence->revoked_at = $fence->revoked_at ?? $now;
         $fence->active_credential_id = null;
     }
@@ -78,16 +84,18 @@ final class MduLifecycleTransitions
         ?FrozenTime $fenceConfirmedAt,
         bool $credentialDisabled,
         bool $credentialAbsent,
-        int $sessionsDiscoveredCount
+        ?int $sessionsDiscoveredCount = null
     ): void {
         $revOp->fence_confirmed = $fenceConfirmed ? 1 : 0;
         if ($fenceConfirmedAt !== null) {
-            $revOp->fence_confirmed_at = $fenceConfirmedAt;
+            $revOp->fence_confirmed_at = $revOp->fence_confirmed_at ?? $fenceConfirmedAt;
         }
         $revOp->credential_disabled = $credentialDisabled ? 1 : 0;
         $revOp->credential_absent = $credentialAbsent ? 1 : 0;
         $revOp->phase = MduLifecycleStates::REVOCATION_PHASE_SESSIONS;
-        $revOp->sessions_discovered_count = $sessionsDiscoveredCount;
+        if ($sessionsDiscoveredCount !== null) {
+            $revOp->sessions_discovered_count = $sessionsDiscoveredCount;
+        }
         $revTable->saveOrFail($revOp);
     }
 
@@ -130,11 +138,14 @@ final class MduLifecycleTransitions
         $revOp,
         string $error,
         FrozenTime $now,
-        callable $appendError
+        callable $appendError,
+        bool $invalidateEvidence = false
     ): void {
         $revOp->execution_status = MduLifecycleStates::REVOCATION_EXEC_FAILED;
         $revOp->aggregate_status = MduLifecycleStates::REVOCATION_AGG_FAILED;
-        $revOp->evidence_valid = 0;
+        if ($invalidateEvidence) {
+            $revOp->evidence_valid = 0;
+        }
         $revOp->worker_id = null;
         $revOp->lease_expires_at = null;
         $revOp->next_retry_at = null;
@@ -142,8 +153,37 @@ final class MduLifecycleTransitions
         $revTable->saveOrFail($revOp);
     }
 
-    public function completeRevocation($revTable, $revOp, FrozenTime $now): void
-    {
+    /**
+     * @param array<int,object> $lockedTargets
+     */
+    public function completeRevocation(
+        $revTable,
+        $revOp,
+        FrozenTime $now,
+        array $lockedTargets = [],
+        bool $zeroTargetUnusedVerified = false
+    ): void {
+        if ($revOp->phase !== MduLifecycleStates::REVOCATION_PHASE_SESSIONS) {
+            throw new LogicException('Cannot complete revocation outside REVOKING_SESSIONS phase.');
+        }
+        if (!(bool)$revOp->fence_confirmed) {
+            throw new LogicException('Cannot complete revocation without fence confirmation.');
+        }
+        if (!(bool)$revOp->credential_disabled && !(bool)$revOp->credential_absent) {
+            throw new LogicException('Cannot complete revocation without credential disablement or confirmed absence.');
+        }
+        foreach ($lockedTargets as $target) {
+            if ((string)$target->status !== MduLifecycleStates::TARGET_CONFIRMED || (bool)$target->evidence_invalidated) {
+                throw new LogicException('Cannot complete revocation while any target is unconfirmed or invalidated.');
+            }
+        }
+        if ($lockedTargets === []
+            && (string)$revOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE
+            && !$zeroTargetUnusedVerified
+        ) {
+            throw new LogicException('Cannot complete zero-target corrective revocation without verified unused-credential proof.');
+        }
+
         $revOp->phase = MduLifecycleStates::REVOCATION_PHASE_COMPLETED;
         $revOp->execution_status = MduLifecycleStates::REVOCATION_EXEC_SUCCEEDED;
         $revOp->aggregate_status = MduLifecycleStates::REVOCATION_AGG_COMPLETED;
@@ -156,43 +196,84 @@ final class MduLifecycleTransitions
     public function markTargetConfirmed(
         $targetsTable,
         $target,
-        FrozenTime $now,
-        string $method,
-        bool $sessionClosed,
-        bool $isolationVerified,
-        ?string $error = null
+        array $verify,
+        FrozenTime $now
     ): void {
+        $sessionClosed = !empty($verify['sessionClosed']);
+        $isolationVerified = !empty($verify['isolationVerified']);
+        if (!$sessionClosed && !$isolationVerified) {
+            throw new LogicException('Cannot confirm revocation target without session closure or verified isolation evidence.');
+        }
+
         $target->status = MduLifecycleStates::TARGET_CONFIRMED;
-        $target->delivery_method = $method;
         $target->session_closed_confirmed = $sessionClosed ? 1 : 0;
         $target->isolation_verified = $isolationVerified ? 1 : 0;
         $target->evidence_invalidated = 0;
+        $target->last_error = null;
         $target->confirmed_at = $now;
-        if ($error !== null) {
-            $target->last_error = $error;
-        }
+        $target->evidence_json = json_encode($verify);
         $targetsTable->saveOrFail($target);
     }
 
-    public function markTargetWaiting($targetsTable, $target, string $error): void
-    {
+    public function markTargetWaiting(
+        $targetsTable,
+        $target,
+        string $error,
+        ?string $deliveryMethod = null,
+        ?string $enforcementEndpoint = null
+    ): void {
+        if ($deliveryMethod !== null) {
+            $target->delivery_method = $deliveryMethod;
+        }
+        if ($enforcementEndpoint !== null) {
+            $target->enforcement_endpoint = $enforcementEndpoint;
+        }
         $target->status = MduLifecycleStates::TARGET_WAITING_OFFLINE;
         $target->last_error = $error;
         $targetsTable->saveOrFail($target);
     }
 
-    public function markTargetDisconnectSent($targetsTable, $target, int $newAttemptCount): void
-    {
+    public function markTargetDisconnectSent(
+        $targetsTable,
+        $target,
+        int $newAttemptCount,
+        string $deliveryMethod,
+        string $enforcementEndpoint,
+        array $dispatch
+    ): void {
         $target->attempt_count = $newAttemptCount;
+        $target->delivery_method = $deliveryMethod;
+        $target->enforcement_endpoint = $enforcementEndpoint;
+        $target->evidence_invalidated = 0;
         $target->disconnect_ack = 1;
         $target->status = MduLifecycleStates::TARGET_DISCONNECT_SENT;
-        $target->last_error = 'disconnect_ack_received_awaiting_session_stop_or_isolation';
+        $target->last_error = null;
+        $target->evidence_json = json_encode($dispatch);
         $targetsTable->saveOrFail($target);
     }
 
-    public function markTargetFailed($targetsTable, $target, string $error, int $newAttemptCount): void
-    {
-        $target->attempt_count = $newAttemptCount;
+    public function markTargetFailed(
+        $targetsTable,
+        $target,
+        string $error,
+        ?int $newAttemptCount = null,
+        ?string $deliveryMethod = null,
+        ?string $enforcementEndpoint = null,
+        ?array $dispatch = null
+    ): void {
+        if ($newAttemptCount !== null) {
+            $target->attempt_count = $newAttemptCount;
+        }
+        if ($deliveryMethod !== null) {
+            $target->delivery_method = $deliveryMethod;
+        }
+        if ($enforcementEndpoint !== null) {
+            $target->enforcement_endpoint = $enforcementEndpoint;
+        }
+        if ($dispatch !== null) {
+            $target->evidence_invalidated = 0;
+            $target->evidence_json = json_encode($dispatch);
+        }
         $target->status = MduLifecycleStates::TARGET_FAILED;
         $target->last_error = $error;
         $targetsTable->saveOrFail($target);
