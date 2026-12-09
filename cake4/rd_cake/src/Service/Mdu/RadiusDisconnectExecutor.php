@@ -167,6 +167,8 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         $acctUniqueId = (string)($target['acctuniqueid'] ?? '');
         $acctSessionId = (string)($target['acctsessionid'] ?? '');
         $username = (string)($target['username'] ?? '');
+        $mac = (string)($target['callingstationid'] ?? '');
+        $nasIdent = (string)($target['nasidentifier'] ?? '');
 
         $query = $radaccts->find();
         if ($radacctId !== null) {
@@ -179,12 +181,52 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
                 'Radaccts.username' => $username,
             ]);
         } else {
+            // Authentication-derived target without accounting identifiers: check if delayed radacct arrived.
+            if ($username !== '' && ($mac !== '' || $nasIdent !== '')) {
+                $delayedWhere = ['Radaccts.username' => $username];
+                if ($mac !== '') {
+                    $delayedWhere['Radaccts.callingstationid'] = $mac;
+                }
+                if ($nasIdent !== '') {
+                    $delayedWhere['Radaccts.nasidentifier'] = $nasIdent;
+                }
+                $delayedRow = $radaccts->find()->where($delayedWhere)->order(['Radaccts.radacctid' => 'DESC'])->first();
+                if ($delayedRow) {
+                    if ($delayedRow->acctstoptime !== null) {
+                        return [
+                            'confirmed' => true,
+                            'sessionClosed' => true,
+                            'isolationVerified' => false,
+                            'evidenceInvalidated' => false,
+                            'reason' => 'delayed_radacct_acctstoptime_recorded',
+                        ];
+                    }
+
+                    return [
+                        'confirmed' => false,
+                        'sessionClosed' => false,
+                        'isolationVerified' => false,
+                        'evidenceInvalidated' => false,
+                        'reason' => 'delayed_session_still_open_in_radacct',
+                    ];
+                }
+            }
+
+            // Optional authoritative AP client verifier (e.g. hostapd get_clients absence check).
+            $apVerifier = Configure::read('Mdu.revocation.apClientVerifier');
+            if (is_callable($apVerifier)) {
+                $apResult = $apVerifier($target);
+                if (is_array($apResult) && !empty($apResult['confirmed'])) {
+                    return $apResult;
+                }
+            }
+
             return [
                 'confirmed' => false,
                 'sessionClosed' => false,
                 'isolationVerified' => false,
                 'evidenceInvalidated' => false,
-                'reason' => 'insufficient_session_identifiers',
+                'reason' => 'auth_only_target_no_accounting_confirmation',
             ];
         }
 

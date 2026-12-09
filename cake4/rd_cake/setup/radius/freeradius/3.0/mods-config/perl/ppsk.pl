@@ -172,7 +172,11 @@ sub _prepare_statements {
             realm_vlans.vlan,
             realm_pmks.pmk,
             realm_pmks.ppsk,
-            mdu_credentials.id AS mdu_credential_id
+            mdu_credentials.id AS mdu_credential_id,
+            mdu_credentials.credential_ref,
+            mdu_credentials.occupancy_id,
+            mdu_credentials.realm_id AS mdu_realm_id,
+            mdu_occupancy_fences.cloud_id AS mdu_cloud_id
         FROM permanent_users
         LEFT JOIN realm_vlans ON realm_vlans.id = permanent_users.realm_vlan_id
         INNER JOIN realm_pmks ON realm_pmks.ppsk = permanent_users.ppsk
@@ -717,5 +721,56 @@ sub formulate_reply{
 	    if($row->{'session_limit'} > 0){
 		$RAD_CHECK{'Simultaneous-Use'} = $row->{'session_limit'};
 	    }
+    }
+
+    if(defined $row->{'mdu_credential_id'} && defined $row->{'credential_ref'}){
+        my $mac_norm = uc($RAD_REQUEST{'Calling-Station-Id'} // '');
+        if($mac_norm =~ /([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})/){
+            $mac_norm = "$1-$2-$3-$4-$5-$6";
+        }
+        my $nas_ident = $RAD_REQUEST{'NAS-Identifier'} // '';
+        my $nas_ip = $RAD_REQUEST{'NAS-IP-Address'} // '';
+        my $called_station = $RAD_REQUEST{'Called-Station-Id'} // '';
+
+        my $stmt_auth_track = $dbh->prepare(q{
+            INSERT INTO mdu_ppsk_auth_events
+                (credential_ref, occupancy_id, cloud_id, realm_id, username,
+                 callingstationid, nasidentifier, nasipaddress, calledstationid,
+                 authdate, created, modified)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+            ON DUPLICATE KEY UPDATE
+                authdate = VALUES(authdate),
+                calledstationid = VALUES(calledstationid),
+                modified = VALUES(modified)
+        });
+        $stmt_auth_track->execute(
+            $row->{'credential_ref'},
+            $row->{'occupancy_id'},
+            $row->{'mdu_cloud_id'},
+            $row->{'mdu_realm_id'},
+            $row->{'username'},
+            $mac_norm,
+            $nas_ident,
+            $nas_ip,
+            $called_station
+        );
+
+        # Re-verify credential & fence remain active/authorized after recording auth event
+        # to close the concurrent authentication vs revocation race.
+        my $stmt_recheck = $dbh->prepare(q{
+            SELECT c.status, f.authorization_state
+            FROM mdu_credentials c
+            INNER JOIN mdu_occupancy_fences f ON f.occupancy_id = c.occupancy_id
+            WHERE c.credential_ref = ?
+            LIMIT 1
+        });
+        $stmt_recheck->execute($row->{'credential_ref'});
+        my $state_row = $stmt_recheck->fetchrow_hashref();
+        if(!$state_row || ($state_row->{'status'} // '') ne 'ACTIVE' || ($state_row->{'authorization_state'} // '') ne 'AUTHORIZED'){
+            delete $RAD_REPLY{'Tunnel-Password'};
+            $RAD_REPLY{'Reply-Message'} = "MDU credential revoked during authentication";
+            $return = RLM_MODULE_REJECT;
+            return;
+        }
     }
 }

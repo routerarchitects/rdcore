@@ -982,13 +982,17 @@ class MduRevocationService
                         $this->appendError($lockedOp, $lastError ?? 'Retryable enforcement failure.', $now);
                         $revTable->saveOrFail($lockedOp);
                     }
-                } elseif ($hadWaiting || $persistedWaiting || $confirmedTargets < $totalTargets) {
+                } elseif ($hadWaiting || $persistedWaiting || $confirmedTargets < $totalTargets || ($totalTargets === 0 && (string)$lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL')) {
                     $waitSeconds = max(1, (int)Configure::read('Mdu.revocation.waitingReconcileSeconds', 15));
                     $lockedOp->execution_status = 'WAITING';
                     $lockedOp->aggregate_status = 'PENDING';
                     $lockedOp->next_retry_at = $now->addSeconds($waitSeconds);
-                    if ($lastError !== null) {
-                        $this->appendError($lockedOp, $lastError, $now);
+                    $effectiveError = $lastError;
+                    if ($effectiveError === null && $totalTargets === 0 && (string)$lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL') {
+                        $effectiveError = 'no_auth_or_accounting_records_unconfirmed_absence';
+                    }
+                    if ($effectiveError !== null) {
+                        $this->appendError($lockedOp, $effectiveError, $now);
                     }
                     $revTable->saveOrFail($lockedOp);
                 } else {
@@ -1065,6 +1069,18 @@ class MduRevocationService
                         return ['action' => 'permanent_fail', 'error' => (string)$freshTarget->last_error];
                     }
 
+                    // Do not blindly disconnect an auth-only MAC target (no Acct-Session-Id) if the MAC
+                    // already authenticated using an active replacement credential for this occupancy.
+                    if ($freshTarget->radacctid === null
+                        && $this->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)
+                    ) {
+                        $freshTarget->status = 'WAITING_OFFLINE';
+                        $freshTarget->last_error = 'mac_reauthenticated_with_replacement_credential_ambiguous_transport';
+                        $targetsTable->saveOrFail($freshTarget);
+
+                        return ['action' => 'waiting_ambiguous', 'error' => (string)$freshTarget->last_error];
+                    }
+
                     $remaining = $lockedOp->lease_expires_at->getTimestamp() - $now->getTimestamp();
                     if ($remaining < $minRemainingSeconds) {
                         if ($renewalsUsed >= $maxRenewals || (time() - $passStartedAt) >= $maxPassSeconds) {
@@ -1097,6 +1113,9 @@ class MduRevocationService
             }
             if ($prepAction === 'budget_exhausted') {
                 return ['status' => 'budget_exhausted'];
+            }
+            if ($prepAction === 'waiting_ambiguous') {
+                return ['status' => 'waiting', 'error' => $prep['result']['error']];
             }
 
             $targetArr = $prep['result']['target'];
@@ -1283,6 +1302,18 @@ class MduRevocationService
                         return ['action' => 'permanent_fail', 'error' => (string)$freshTarget->last_error];
                     }
 
+                    // Do not blindly disconnect an auth-only MAC target (no Acct-Session-Id) if the MAC
+                    // already authenticated using an active replacement credential for this occupancy.
+                    if ($freshTarget->radacctid === null
+                        && $this->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)
+                    ) {
+                        $freshTarget->status = 'WAITING_OFFLINE';
+                        $freshTarget->last_error = 'mac_reauthenticated_with_replacement_credential_ambiguous_transport';
+                        $targetsTable->saveOrFail($freshTarget);
+
+                        return ['action' => 'waiting_ambiguous', 'error' => (string)$freshTarget->last_error];
+                    }
+
                     $remaining = $lockedOp->lease_expires_at->getTimestamp() - $now->getTimestamp();
                     if ($remaining < $minRemainingSeconds) {
                         if ($renewalsUsed >= $maxRenewals || (time() - $passStartedAt) >= $maxPassSeconds) {
@@ -1319,6 +1350,9 @@ class MduRevocationService
             }
             if ($preAction === 'budget_exhausted') {
                 return ['status' => 'budget_exhausted'];
+            }
+            if ($preAction === 'waiting_ambiguous') {
+                return ['status' => 'waiting', 'error' => $preDispatch['result']['error']];
             }
             if ($preAction === 'evidence_revision_mismatch') {
                 if ($reconcileAttempts >= $maxReconcileRetries) {
@@ -1527,14 +1561,16 @@ class MduRevocationService
     }
 
     /**
-     * Insert open radacct session targets while caller already holds parent
-     * mdu_revocation_operations FOR UPDATE lock.
+     * Discover affected clients from BOTH primary successful PPSK authentication
+     * events (`mdu_ppsk_auth_events`) and supplementary open `radacct` sessions
+     * while holding parent `mdu_revocation_operations` FOR UPDATE lock.
      */
     private function discoverOpenSessionsForRevocationLocked(Connection $conn, $lockedOp): int
     {
         $locator = TableRegistry::getTableLocator();
         $credsTable = $locator->get('MduCredentials');
         $radaccts = $locator->get('Radaccts');
+        $targetsTable = $locator->get('MduRevocationTargets');
 
         $credQuery = $credsTable->find()->where(['occupancy_id' => $lockedOp->occupancy_id]);
         if ($lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL') {
@@ -1553,16 +1589,21 @@ class MduRevocationService
         }
 
         $usernamesToCredRef = [];
+        $credRefs = [];
         foreach ($creds as $cred) {
             if ($cred->status === 'ACTIVE') {
                 continue;
             }
             $usernamesToCredRef[$cred->username] = $cred->credential_ref;
+            $credRefs[] = (string)$cred->credential_ref;
         }
         if ($usernamesToCredRef === []) {
             return 0;
         }
 
+        $insertedOrEnriched = 0;
+
+        // 1. Supplementary accounting sessions: enrich auth-only targets in-place if matching, or insert new.
         $openSessions = $radaccts->find()
             ->where([
                 'Radaccts.username IN' => array_keys($usernamesToCredRef),
@@ -1570,8 +1611,55 @@ class MduRevocationService
             ])
             ->all();
 
-        $inserted = 0;
+        $existingTargets = $targetsTable->find()
+            ->where(['revocation_operation_id' => $lockedOp->operation_id])
+            ->epilog('FOR UPDATE')
+            ->all()
+            ->toList();
+
         foreach ($openSessions as $session) {
+            $normMac = $this->normalizeMacAddress((string)$session->callingstationid);
+            $nasIdent = (string)$session->nasidentifier;
+            $nasIp = (string)$session->nasipaddress;
+            $uname = (string)$session->username;
+
+            // Check if this radacct session is already tracked OR matches an auth-only target to enrich in-place.
+            $alreadyTrackedRadacct = false;
+            $matchedAuthTarget = null;
+            foreach ($existingTargets as $et) {
+                if ($et->radacctid !== null && (int)$et->radacctid === (int)$session->radacctid) {
+                    $alreadyTrackedRadacct = true;
+                    break;
+                }
+                if ($et->radacctid === null
+                    && (string)$et->username === $uname
+                    && $this->normalizeMacAddress((string)$et->callingstationid) === $normMac
+                    && (string)$et->nasidentifier === $nasIdent
+                    && (string)$et->nasipaddress === $nasIp
+                ) {
+                    $matchedAuthTarget = $et;
+                    break;
+                }
+            }
+            if ($alreadyTrackedRadacct) {
+                continue;
+            }
+
+            if ($matchedAuthTarget !== null) {
+                $matchedAuthTarget->radacctid = (int)$session->radacctid;
+                $matchedAuthTarget->acctsessionid = (string)$session->acctsessionid;
+                $matchedAuthTarget->acctuniqueid = (string)$session->acctuniqueid;
+                $matchedAuthTarget->operator_name = (string)($session->operator_name ?? '');
+                if ($matchedAuthTarget->status === 'CONFIRMED' || $matchedAuthTarget->status === 'WAITING_OFFLINE' || $matchedAuthTarget->status === 'DISCONNECT_SENT') {
+                    $matchedAuthTarget->status = 'PENDING';
+                    $matchedAuthTarget->evidence_invalidated = 1;
+                    $matchedAuthTarget->evidence_revision = (int)$matchedAuthTarget->evidence_revision + 1;
+                }
+                $targetsTable->saveOrFail($matchedAuthTarget);
+                $insertedOrEnriched++;
+                continue;
+            }
+
             $correlation = sprintf('radacct:%d:%s', (int)$session->radacctid, (string)$session->acctsessionid);
             $stmt = $conn->prepare(
                 "INSERT IGNORE INTO mdu_revocation_targets
@@ -1585,23 +1673,126 @@ class MduRevocationService
                 $lockedOp->operation_id,
                 $correlation,
                 $lockedOp->occupancy_id,
-                $usernamesToCredRef[$session->username] ?? null,
+                $usernamesToCredRef[$uname] ?? null,
                 (int)$session->radacctid,
-                (string)$session->username,
+                $uname,
                 (string)$session->acctsessionid,
                 (string)$session->acctuniqueid,
-                (string)$session->callingstationid,
+                $normMac,
                 (string)$session->calledstationid,
-                (string)$session->nasidentifier,
-                (string)$session->nasipaddress,
+                $nasIdent,
+                $nasIp,
                 (string)($session->operator_name ?? ''),
             ]);
             if ($stmt->rowCount() > 0) {
-                $inserted++;
+                $insertedOrEnriched++;
             }
         }
 
-        return $inserted;
+        // Reload targets after accounting merge so auth-event discovery skips already-covered (mac, ap) pairs.
+        $existingTargets = $targetsTable->find()
+            ->where(['revocation_operation_id' => $lockedOp->operation_id])
+            ->all()
+            ->toList();
+
+        // 2. Primary source: successful PPSK authentication events (`mdu_ppsk_auth_events`).
+        $placeholders = implode(', ', array_fill(0, count($credRefs), '?'));
+        $authStmt = $conn->prepare(
+            "SELECT credential_ref, username, callingstationid, nasidentifier, nasipaddress, calledstationid
+             FROM mdu_ppsk_auth_events
+             WHERE credential_ref IN ($placeholders)
+               AND occupancy_id = ?
+             ORDER BY id ASC"
+        );
+        $authStmt->execute(array_merge($credRefs, [(string)$lockedOp->occupancy_id]));
+        $authRows = $authStmt->fetchAll('assoc');
+
+        foreach ($authRows as $authRow) {
+            $credRef = (string)$authRow['credential_ref'];
+            $uname = (string)$authRow['username'];
+            $normMac = $this->normalizeMacAddress((string)$authRow['callingstationid']);
+            $nasIdent = (string)$authRow['nasidentifier'];
+            $nasIp = (string)$authRow['nasipaddress'];
+            $called = (string)$authRow['calledstationid'];
+
+            $alreadyCovered = false;
+            foreach ($existingTargets as $et) {
+                if ((string)$et->username === $uname
+                    && $this->normalizeMacAddress((string)$et->callingstationid) === $normMac
+                    && (string)$et->nasidentifier === $nasIdent
+                    && (string)$et->nasipaddress === $nasIp
+                ) {
+                    $alreadyCovered = true;
+                    break;
+                }
+            }
+            if ($alreadyCovered) {
+                continue;
+            }
+
+            $authCorrelation = 'auth:' . sha1($credRef . '|' . $normMac . '|' . $nasIdent . '|' . $nasIp);
+            $insAuth = $conn->prepare(
+                "INSERT IGNORE INTO mdu_revocation_targets
+                 (revocation_operation_id, target_correlation, occupancy_id, credential_ref, radacctid,
+                  username, acctsessionid, acctuniqueid, callingstationid, calledstationid,
+                  nasidentifier, nasipaddress, operator_name, delivery_method, enforcement_endpoint,
+                  status, created, modified)
+                 VALUES (?, ?, ?, ?, NULL, ?, '', '', ?, ?, ?, ?, '', 'RADIUS_COA', '', 'PENDING', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+            );
+            $insAuth->execute([
+                $lockedOp->operation_id,
+                $authCorrelation,
+                $lockedOp->occupancy_id,
+                $credRef,
+                $uname,
+                $normMac,
+                $called,
+                $nasIdent,
+                $nasIp,
+            ]);
+            if ($insAuth->rowCount() > 0) {
+                $insertedOrEnriched++;
+            }
+        }
+
+        return $insertedOrEnriched;
+    }
+
+    private function isTargetMacUsingNewerReplacementCredential(Connection $conn, $lockedOp, $target): bool
+    {
+        $mac = $this->normalizeMacAddress((string)$target->callingstationid);
+        if ($mac === '') {
+            return false;
+        }
+
+        $stmt = $conn->prepare(
+            "SELECT e.id
+             FROM mdu_ppsk_auth_events e
+             INNER JOIN mdu_credentials c ON c.credential_ref = e.credential_ref
+             WHERE e.occupancy_id = ?
+               AND e.callingstationid = ?
+               AND e.credential_ref != ?
+               AND c.status = 'ACTIVE'
+             ORDER BY e.authdate DESC
+             LIMIT 1"
+        );
+        $stmt->execute([
+            (string)$lockedOp->occupancy_id,
+            $mac,
+            (string)($target->credential_ref ?? ''),
+        ]);
+
+        return $stmt->fetch('assoc') !== false;
+    }
+
+    private function normalizeMacAddress(string $mac): string
+    {
+        $upper = strtoupper(trim($mac));
+        if (preg_match('/([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})/', $upper, $m) === 1) {
+            return sprintf('%s-%s-%s-%s-%s-%s', $m[1], $m[2], $m[3], $m[4], $m[5], $m[6]);
+        }
+
+        return $upper;
     }
 
     private function isUsernameCurrentlyActiveCredential(string $username): bool
