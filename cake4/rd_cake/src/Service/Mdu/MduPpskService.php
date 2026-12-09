@@ -806,7 +806,8 @@ class MduPpskService
                 );
             }
 
-            // 11. For authorized REPLACE, disable the prior active credential and persist scoped session cleanup atomically.
+            // 11. For authorized REPLACE, disable the prior active credential, clear its PMKs,
+            // and ALWAYS persist scoped corrective revocation cleanup (even without active radacct).
             $oldReplacedCred = null;
             $cleanupRevocationOpId = null;
             if ($operationType === 'REPLACE' && $existingActiveCred) {
@@ -815,44 +816,39 @@ class MduPpskService
                 $fence->active_credential_id = null;
                 $fencesTable->saveOrFail($fence);
 
-                $openSessions = $locator->get('Radaccts')->find()
-                    ->where(['username' => $oldReplacedCred->username, 'acctstoptime IS' => null])
-                    ->count();
-                if ($openSessions > 0) {
-                    $cleanupOpId = 'replace-cleanup:' . $input['operationId'];
-                    $cleanupIntentHash = $this->cipher->canonicalHash([
-                        'occupancyId' => $input['occupancyId'],
-                        'accessGeneration' => $input['accessGeneration'],
-                        'scope' => 'CORRECTIVE_CREDENTIAL',
-                        'targetCredentialRef' => $oldReplacedCred->credential_ref,
-                        'targetOperationId' => null,
-                    ]);
-                    $revOpEntity = $revTable->newEntity([
-                        'operation_id' => $cleanupOpId,
-                        'occupancy_id' => $input['occupancyId'],
-                        'access_generation' => $input['accessGeneration'],
-                        'revocation_scope' => 'CORRECTIVE_CREDENTIAL',
-                        'target_credential_ref' => $oldReplacedCred->credential_ref,
-                        'target_operation_id' => null,
-                        'request_intent_hash' => $cleanupIntentHash,
-                        'phase' => 'REVOKING_SESSIONS',
-                        'execution_status' => 'PENDING',
-                        'aggregate_status' => 'PENDING',
-                        'fence_confirmed' => 1,
-                        'fence_confirmed_at' => $authoritativeNow,
-                        'credential_disabled' => 1,
-                        'credential_absent' => 0,
-                        'sessions_discovered_count' => 0,
-                        'sessions_confirmed_count' => 0,
-                        'evidence_valid' => 1,
-                        'retry_count' => 0,
-                        'max_retries' => (int)Configure::read('Mdu.revocation.maxRetries', 5),
-                        'claim_generation' => 0,
-                        'diagnostics_json' => json_encode(['reason' => 'Disconnect sessions for replaced credential']),
-                    ]);
-                    $revTable->saveOrFail($revOpEntity);
-                    $cleanupRevocationOpId = $cleanupOpId;
-                }
+                $cleanupOpId = 'replace-cleanup:' . $input['operationId'];
+                $cleanupIntentHash = $this->cipher->canonicalHash([
+                    'occupancyId' => $input['occupancyId'],
+                    'accessGeneration' => $input['accessGeneration'],
+                    'scope' => 'CORRECTIVE_CREDENTIAL',
+                    'targetCredentialRef' => $oldReplacedCred->credential_ref,
+                    'targetOperationId' => null,
+                ]);
+                $revOpEntity = $revTable->newEntity([
+                    'operation_id' => $cleanupOpId,
+                    'occupancy_id' => $input['occupancyId'],
+                    'access_generation' => $input['accessGeneration'],
+                    'revocation_scope' => 'CORRECTIVE_CREDENTIAL',
+                    'target_credential_ref' => $oldReplacedCred->credential_ref,
+                    'target_operation_id' => null,
+                    'request_intent_hash' => $cleanupIntentHash,
+                    'phase' => 'REVOKING_SESSIONS',
+                    'execution_status' => 'PENDING',
+                    'aggregate_status' => 'PENDING',
+                    'fence_confirmed' => 1,
+                    'fence_confirmed_at' => $authoritativeNow,
+                    'credential_disabled' => 1,
+                    'credential_absent' => 0,
+                    'sessions_discovered_count' => 0,
+                    'sessions_confirmed_count' => 0,
+                    'evidence_valid' => 1,
+                    'retry_count' => 0,
+                    'max_retries' => (int)Configure::read('Mdu.revocation.maxRetries', 5),
+                    'claim_generation' => 0,
+                    'diagnostics_json' => json_encode(['reason' => 'Disconnect sessions for replaced credential']),
+                ]);
+                $revTable->saveOrFail($revOpEntity);
+                $cleanupRevocationOpId = $cleanupOpId;
             }
 
             // 12. Provision PermanentUser + MduCredential + Fence + Operation Outcome atomically using supplied username & PPSK.
@@ -950,11 +946,70 @@ class MduPpskService
                 ]),
             ]);
 
+                // Final pre-commit authoritative deadline & safety-margin validation while holding fence lock.
+                $finalNow = $this->authoritativeNow($conn);
+                $marginSeconds = max(0.0, (float)Configure::read('Mdu.ppsk.commitSafetyMarginSeconds', 1.0));
+                $marginUs = (int)round($marginSeconds * 1000000);
+                $finalDeadlineCutoff = $marginUs > 0 ? $finalNow->modify(sprintf('+%d microseconds', $marginUs)) : $finalNow;
+                if ($finalNow >= $input['accessValidUntil'] || $finalDeadlineCutoff >= $input['accessValidUntil']) {
+                    $conn->rollback();
+
+                    return $this->recordDeadlineFailureSeparateTx(
+                        $conn,
+                        $opsTable,
+                        $fencesTable,
+                        $operationType,
+                        $input,
+                        $realm,
+                        $realmVlan,
+                        $intentHash,
+                        $finalNow,
+                        $finalNow >= $input['accessValidUntil']
+                            ? 'Credential creation authorization deadline (accessValidUntil) expired before commit.'
+                            : 'Insufficient authorization time remaining before accessValidUntil commit safety margin.'
+                    );
+                }
+
+                // Record authoritative commit-boundary timestamp immediately before commit.
+                $op->committed_at = $finalNow;
+                $op->evidence_json = json_encode([
+                    'username' => $username,
+                    'authoritativeCommitTime' => $this->formatTime($finalNow),
+                    'gatewayPolicyRef' => $input['gatewayPolicyRef'],
+                    'gatewayAppliedAt' => $this->formatTime($input['gatewayAppliedAt']),
+                    'isolationVerified' => true,
+                    'replacedCredentialRef' => $oldReplacedCred ? $oldReplacedCred->credential_ref : null,
+                    'priorCredentialCleanupOperationId' => $cleanupRevocationOpId,
+                ]);
+                $opsTable->saveOrFail($op);
+
                 $conn->commit();
+
+                $postCommitVerifier = Configure::read('Mdu.ppsk.postCommitVerifier');
+                if (is_callable($postCommitVerifier) && !$postCommitVerifier($input['operationId'], $input, $conn)) {
+                    return $this->reconcileUncertainCommit(
+                        $conn,
+                        $locator,
+                        $opsTable,
+                        $fencesTable,
+                        $credsTable,
+                        $input['operationId'],
+                        $input['occupancyId'],
+                        (int)$credEntity->id,
+                        $finalNow
+                    );
+                }
                 break;
             } catch (Throwable $e) {
                 if ($conn->inTransaction()) {
                     $conn->rollback();
+                }
+                if ($e->getMessage() === 'AUTHORITATIVE_TIME_UNAVAILABLE') {
+                    return $this->errorResult(
+                        503,
+                        'AUTHORITATIVE_TIME_UNAVAILABLE',
+                        'Authoritative database UTC time could not be obtained; failing closed.'
+                    );
                 }
                 if ($this->isUniqueConstraintViolation($e, 'uk_mdu_op_id')) {
                     $raced = $opsTable->find()->where(['operation_id' => $input['operationId']])->first();
@@ -964,6 +1019,19 @@ class MduPpskService
                 }
                 if ($attempt < 3 && $this->isTransientSerializationException($e)) {
                     continue;
+                }
+                if (str_contains(strtolower($e->getMessage()), 'commit')) {
+                    return $this->reconcileUncertainCommit(
+                        $conn,
+                        $locator,
+                        $opsTable,
+                        $fencesTable,
+                        $credsTable,
+                        $input['operationId'],
+                        $input['occupancyId'],
+                        null,
+                        null
+                    );
                 }
                 throw $e;
             }
@@ -1016,22 +1084,159 @@ class MduPpskService
 
     public function authoritativeNow(Connection $conn): FrozenTime
     {
-        if ($this->clockProvider !== null) {
-            $provided = ($this->clockProvider)();
+        $provider = $this->clockProvider ?? Configure::read('Mdu.ppsk.clockProvider');
+        if ($provider !== null && is_callable($provider)) {
+            try {
+                $provided = $provider($conn);
+            } catch (Throwable $e) {
+                throw new \RuntimeException('AUTHORITATIVE_TIME_UNAVAILABLE', 0, $e);
+            }
             if ($provided instanceof FrozenTime) {
                 return $provided->setTimezone('UTC');
             }
+            if (is_string($provided) && trim($provided) !== '') {
+                return new FrozenTime($provided, new DateTimeZone('UTC'));
+            }
 
-            return new FrozenTime((string)$provided, new DateTimeZone('UTC'));
+            throw new \RuntimeException('AUTHORITATIVE_TIME_UNAVAILABLE');
         }
 
-        $row = $conn->execute('SELECT UTC_TIMESTAMP(6) AS now_utc')->fetch('assoc');
+        try {
+            $row = $conn->execute('SELECT UTC_TIMESTAMP(6) AS now_utc')->fetch('assoc');
+        } catch (Throwable $e) {
+            throw new \RuntimeException('AUTHORITATIVE_TIME_UNAVAILABLE', 0, $e);
+        }
+
         $ts = $row['now_utc'] ?? null;
-        if ($ts === null) {
-            return FrozenTime::now('UTC');
+        if ($ts === null || trim((string)$ts) === '') {
+            throw new \RuntimeException('AUTHORITATIVE_TIME_UNAVAILABLE');
         }
 
         return new FrozenTime((string)$ts, new DateTimeZone('UTC'));
+    }
+
+    /**
+     * Persist durable CREATION_DEADLINE_EXPIRED failure in a separate locked
+     * transaction after rolling back all credential/fence/PMK mutations.
+     */
+    private function recordDeadlineFailureSeparateTx(
+        Connection $conn,
+        $opsTable,
+        $fencesTable,
+        string $operationType,
+        array $input,
+        $realm,
+        $realmVlan,
+        string $intentHash,
+        FrozenTime $evaluatedAt,
+        string $errorMessage
+    ): array {
+        $conn->begin();
+        try {
+            $this->acquireOccupancyFenceLock($conn, $input['occupancyId']);
+            $fencesTable->find()->where(['occupancy_id' => $input['occupancyId']])->epilog('FOR UPDATE')->first();
+
+            $existing = $this->findOperationForUpdate($opsTable, $input['operationId']);
+            if ($existing !== null) {
+                return $this->handleExistingOperation($conn, $existing, $intentHash);
+            }
+
+            return $this->recordFailureAndCommit(
+                $conn,
+                $opsTable,
+                $operationType,
+                $input,
+                $realm,
+                $realmVlan,
+                $intentHash,
+                $evaluatedAt,
+                'DEFINITIVE_FAILURE',
+                422,
+                'CREATION_DEADLINE_EXPIRED',
+                $errorMessage
+            );
+        } catch (Throwable $e) {
+            if ($conn->inTransaction()) {
+                $conn->rollback();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Fail-closed reconciliation when commit completion or commit timing is uncertain.
+     * Disables any newly committed credential without terminally revoking the occupancy.
+     */
+    private function reconcileUncertainCommit(
+        Connection $conn,
+        $locator,
+        $opsTable,
+        $fencesTable,
+        $credsTable,
+        string $operationId,
+        string $occupancyId,
+        ?int $credentialId,
+        ?FrozenTime $now
+    ): array {
+        $conn->begin();
+        try {
+            $this->acquireOccupancyFenceLock($conn, $occupancyId);
+            $fence = $fencesTable->find()->where(['occupancy_id' => $occupancyId])->epilog('FOR UPDATE')->first();
+            $op = $this->findOperationForUpdate($opsTable, $operationId);
+
+            if (!$op) {
+                $conn->rollback();
+
+                return $this->errorResult(
+                    503,
+                    'PROVISIONING_UNCERTAIN',
+                    'Provisioning commit outcome is uncertain; no confirmed credential was established.'
+                );
+            }
+
+            $effNow = $now ?? $this->authoritativeNow($conn);
+            $targetCred = $credentialId !== null
+                ? $credsTable->find()->where(['id' => $credentialId])->epilog('FOR UPDATE')->first()
+                : ($op->credential_id !== null
+                    ? $credsTable->find()->where(['id' => $op->credential_id])->epilog('FOR UPDATE')->first()
+                    : null);
+
+            if ($targetCred && (string)$targetCred->status === 'ACTIVE') {
+                $cleanupOpId = 'uncertain-cleanup:' . $operationId;
+                $this->disableCredentialEntity($locator, $targetCred, $cleanupOpId, $effNow, 'terminated');
+                if ($fence && (int)$fence->active_credential_id === (int)$targetCred->id) {
+                    $fence->active_credential_id = null;
+                    if ($fence->authorization_state === 'AUTHORIZED') {
+                        $fence->authorization_state = 'ABSENT';
+                    }
+                    $fencesTable->saveOrFail($fence);
+                }
+            }
+
+            $op->logical_result = 'DEFINITIVE_FAILURE';
+            $op->http_status = 422;
+            $op->committed_at = null;
+            $op->error_code = 'CREATION_DEADLINE_EXPIRED';
+            $op->error_message = 'Credential commit timing exceeded authorization deadline; credential disabled fail-closed.';
+            $opsTable->saveOrFail($op);
+
+            $conn->commit();
+
+            return [
+                'status' => 422,
+                'body' => $this->formatPpskOperationResponse($op, $fence),
+            ];
+        } catch (Throwable $e) {
+            if ($conn->inTransaction()) {
+                $conn->rollback();
+            }
+
+            return $this->errorResult(
+                503,
+                'PROVISIONING_UNCERTAIN',
+                'Provisioning commit outcome is uncertain and fail-closed reconciliation is pending.'
+            );
+        }
     }
 
     private function formatPpskOperationResponse($op, $fence = null, $cred = null): array
@@ -1049,7 +1254,8 @@ class MduPpskService
                 ->first();
         }
 
-        return [
+        $evidenceDecoded = $this->decodeJson($op->evidence_json) ?? [];
+        $out = [
             'success' => $op->logical_result === 'SUCCEEDED',
             'operationId' => $op->operation_id,
             'operationKind' => 'CREDENTIAL_PROVISIONING',
@@ -1057,7 +1263,7 @@ class MduPpskService
             'logicalResult' => $op->logical_result,
             'authoritativeAbsence' => in_array($op->logical_result, ['DEFINITIVE_FAILURE', 'REJECTED'], true) && $op->credential_id === null,
             'credentialRef' => $op->credential_ref,
-            'username' => $cred ? $cred->username : (($this->decodeJson($op->evidence_json)['username'] ?? null)),
+            'username' => $cred ? $cred->username : ($evidenceDecoded['username'] ?? null),
             'committedAt' => $this->formatTime($op->committed_at),
             'errorCode' => $op->error_code,
             'errorMessage' => $op->error_message,
@@ -1072,9 +1278,14 @@ class MduPpskService
                 'gatewayPolicyRef' => $op->gateway_policy_ref,
                 'gatewayAppliedAt' => $this->formatTime($op->gateway_applied_at),
             ],
-            'evidence' => $this->decodeJson($op->evidence_json) ?? [],
+            'evidence' => $evidenceDecoded,
             'currentStatus' => $this->readCurrentOccupancyStatus((string)$op->occupancy_id, $fence),
         ];
+        if (!empty($evidenceDecoded['priorCredentialCleanupOperationId'])) {
+            $out['priorCredentialCleanupOperationId'] = $evidenceDecoded['priorCredentialCleanupOperationId'];
+        }
+
+        return $out;
     }
 
     private function recordFailureAndCommit(

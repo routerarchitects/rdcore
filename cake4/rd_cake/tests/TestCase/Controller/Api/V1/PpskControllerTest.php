@@ -35,6 +35,7 @@ class PpskControllerTest extends TestCase
         Configure::write('Mdu.trustedProxies', []);
 
         $conn = ConnectionManager::get('default');
+        $conn->execute('DELETE FROM mdu_ppsk_auth_events');
         $conn->execute('DELETE FROM mdu_revocation_targets');
         $conn->execute('DELETE FROM mdu_revocation_operations');
         $conn->execute('DELETE FROM mdu_ppsk_operations');
@@ -875,7 +876,7 @@ class PpskControllerTest extends TestCase
         $this->assertSame($this->cloudId, (int)$fenceCheck->cloud_id);
         $this->assertSame($this->realmId, (int)$fenceCheck->realm_id);
         $this->assertSame(2, (int)$fenceCheck->access_generation);
-        $this->assertSame(0, $revOps->find()->where(['occupancy_id' => 'occ-own-1'])->count());
+        $this->assertSame(1, $revOps->find()->where(['occupancy_id' => 'occ-own-1', 'revocation_scope' => 'CORRECTIVE_CREDENTIAL'])->count());
 
         // 4. Cross-Realm occupancy replacement within same Cloud by authorized Cloud-scoped or global client -> 409 OCCUPANCY_REALM_CONFLICT.
         foreach ([$this->cloudOnlyToken, $this->globalToken] as $idx => $tok) {
@@ -932,6 +933,234 @@ class PpskControllerTest extends TestCase
         $this->post('/api/v1/ppsk/ensure-active', json_encode($lateSameOwner));
         $this->assertResponseCode(409);
         $this->assertSame('OCCUPANCY_REVOKED', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+    }
+
+    public function testCreationDeadlineEnforcementAndRollbackBoundaries(): void
+    {
+        $puTable = TableRegistry::getTableLocator()->get('PermanentUsers');
+        $pmksTable = TableRegistry::getTableLocator()->get('RealmPmks');
+        $radcheckTable = TableRegistry::getTableLocator()->get('Radchecks');
+        $credsTable = TableRegistry::getTableLocator()->get('MduCredentials');
+        $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+        $opsTable = TableRegistry::getTableLocator()->get('MduPpskOperations');
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+
+        $baseNow = new FrozenTime('2026-12-09T12:00:00Z');
+        $deadline = $baseNow->addSeconds(30);
+
+        try {
+            // TC-01: Successful provisioning before deadline -> committedAt & authoritativeCommitTime reflect final boundary time
+            $tc1Calls = 0;
+            $tc1Final = $baseNow->addSeconds(5);
+            Configure::write('Mdu.ppsk.commitSafetyMarginSeconds', 1.0);
+            Configure::write('Mdu.ppsk.clockProvider', static function () use (&$tc1Calls, $baseNow, $tc1Final): FrozenTime {
+                $tc1Calls++;
+                return $tc1Calls === 1 ? $baseNow : $tc1Final;
+            });
+
+            $tc1Payload = $this->validEnsurePayload('op-dl-tc01', 'occ-dl-tc01', 1, 'dl_tc01@mdu', 'DlSecretTc01');
+            $tc1Payload['accessValidUntil'] = $deadline->format('Y-m-d\TH:i:s\Z');
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/ensure-active', json_encode($tc1Payload));
+            $this->assertResponseCode(201);
+            $tc1Body = json_decode((string)$this->_response->getBody(), true);
+            $this->assertSame('2026-12-09T12:00:05.000000Z', $tc1Body['committedAt']);
+            $this->assertSame('2026-12-09T12:00:05.000000Z', $tc1Body['evidence']['authoritativeCommitTime']);
+            $tc1Cred = $credsTable->find()->where(['credential_ref' => $tc1Body['credentialRef']])->firstOrFail();
+            $this->assertSame('ACTIVE', (string)$tc1Cred->status);
+            $tc1Fence = $fencesTable->find()->where(['occupancy_id' => 'occ-dl-tc01'])->firstOrFail();
+            $this->assertSame((int)$tc1Cred->id, (int)$tc1Fence->active_credential_id);
+
+            // TC-07 & TC-08: Advance time past accessValidUntil -> replay returns original 200 OK without duplicate,
+            // and existing PPSK remains ACTIVE/usable after commercial internet expiry.
+            Configure::write('Mdu.ppsk.clockProvider', static fn(): FrozenTime => $deadline->addHours(5));
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/ensure-active', json_encode($tc1Payload));
+            $this->assertResponseCode(200);
+            $this->assertSame($tc1Body['credentialRef'], json_decode((string)$this->_response->getBody(), true)['credentialRef']);
+            $this->assertSame(1, $credsTable->find()->where(['occupancy_id' => 'occ-dl-tc01'])->count());
+
+            $this->setAuthHeaders($this->fullToken);
+            $this->get('/api/v1/ppsk/credentials/' . $tc1Body['credentialRef'] . '/secret');
+            $this->assertResponseCode(200);
+            $this->assertSame('DlSecretTc01', json_decode((string)$this->_response->getBody(), true)['ppsk']);
+
+            // TC-02: Deadline already expired before initial validation -> 422 CREATION_DEADLINE_EXPIRED, zero credentials
+            $tc2Payload = $this->validEnsurePayload('op-dl-tc02', 'occ-dl-tc02', 1, 'dl_tc02@mdu', 'DlSecretTc02');
+            $tc2Payload['accessValidUntil'] = $deadline->format('Y-m-d\TH:i:s\Z');
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/ensure-active', json_encode($tc2Payload));
+            $this->assertResponseCode(422);
+            $this->assertSame('CREATION_DEADLINE_EXPIRED', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+            $this->assertFalse($puTable->exists(['username' => 'dl_tc02@mdu']));
+            $this->assertFalse($credsTable->exists(['occupancy_id' => 'occ-dl-tc02']));
+
+            // TC-03: Deadline expires DURING provisioning -> initial passes, final fails -> complete rollback
+            $tc3Calls = 0;
+            Configure::write('Mdu.ppsk.clockProvider', static function () use (&$tc3Calls, $baseNow, $deadline): FrozenTime {
+                $tc3Calls++;
+                return $tc3Calls === 1 ? $baseNow : $deadline->addSeconds(5);
+            });
+            $tc3Payload = $this->validEnsurePayload('op-dl-tc03', 'occ-dl-tc03', 1, 'dl_tc03@mdu', 'DlSecretTc03');
+            $tc3Payload['accessValidUntil'] = $deadline->format('Y-m-d\TH:i:s\Z');
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/ensure-active', json_encode($tc3Payload));
+            $this->assertResponseCode(422);
+            $this->assertSame('CREATION_DEADLINE_EXPIRED', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+            $this->assertFalse($puTable->exists(['username' => 'dl_tc03@mdu']));
+            $this->assertFalse($pmksTable->exists(['ppsk' => 'DlSecretTc03']));
+            $this->assertFalse($radcheckTable->exists(['username' => 'dl_tc03@mdu']));
+            $this->assertFalse($credsTable->exists(['occupancy_id' => 'occ-dl-tc03']));
+            $f3 = $fencesTable->find()->where(['occupancy_id' => 'occ-dl-tc03'])->first();
+            $this->assertNull($f3 ? $f3->active_credential_id : null);
+            $op3 = $opsTable->find()->where(['operation_id' => 'op-dl-tc03'])->firstOrFail();
+            $this->assertSame('DEFINITIVE_FAILURE', (string)$op3->logical_result);
+            $this->assertNull($op3->committed_at);
+
+            // TC-05: Exact deadline boundary (finalNow == accessValidUntil) -> rejected 422
+            $tc5Calls = 0;
+            Configure::write('Mdu.ppsk.commitSafetyMarginSeconds', 0.0);
+            Configure::write('Mdu.ppsk.clockProvider', static function () use (&$tc5Calls, $baseNow, $deadline): FrozenTime {
+                $tc5Calls++;
+                return $tc5Calls === 1 ? $baseNow : $deadline;
+            });
+            $tc5Payload = $this->validEnsurePayload('op-dl-tc05', 'occ-dl-tc05', 1, 'dl_tc05@mdu', 'DlSecretTc05');
+            $tc5Payload['accessValidUntil'] = $deadline->format('Y-m-d\TH:i:s\Z');
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/ensure-active', json_encode($tc5Payload));
+            $this->assertResponseCode(422);
+            $this->assertFalse($credsTable->exists(['occupancy_id' => 'occ-dl-tc05']));
+
+            // TC-09: Insufficient remaining commit safety margin -> rejected 422 & rolled back
+            $tc9Calls = 0;
+            Configure::write('Mdu.ppsk.commitSafetyMarginSeconds', 5.0);
+            Configure::write('Mdu.ppsk.clockProvider', static function () use (&$tc9Calls, $baseNow, $deadline): FrozenTime {
+                $tc9Calls++;
+                return $tc9Calls === 1 ? $baseNow : $deadline->subSeconds(2);
+            });
+            $tc9Payload = $this->validEnsurePayload('op-dl-tc09', 'occ-dl-tc09', 1, 'dl_tc09@mdu', 'DlSecretTc09');
+            $tc9Payload['accessValidUntil'] = $deadline->format('Y-m-d\TH:i:s\Z');
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/ensure-active', json_encode($tc9Payload));
+            $this->assertResponseCode(422);
+            $this->assertSame('CREATION_DEADLINE_EXPIRED', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+            $this->assertFalse($credsTable->exists(['occupancy_id' => 'occ-dl-tc09']));
+
+            // TC-06: Deadline expires DURING replacement -> rolls back, preserving original credential & PMK
+            $tc6Calls = 0;
+            Configure::write('Mdu.ppsk.commitSafetyMarginSeconds', 1.0);
+            Configure::write('Mdu.ppsk.clockProvider', static function () use (&$tc6Calls, $baseNow, $deadline): FrozenTime {
+                $tc6Calls++;
+                return $tc6Calls === 1 ? $baseNow : $deadline->addSeconds(2);
+            });
+            $tc6Rep = $this->validEnsurePayload('op-dl-tc06-rep', 'occ-dl-tc01', 2, 'dl_tc06_new@mdu', 'DlSecretTc06New');
+            $tc6Rep['accessValidUntil'] = $deadline->format('Y-m-d\TH:i:s\Z');
+            $tc6Rep['billingResourceVersion'] = 20;
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/replace', json_encode($tc6Rep));
+            $this->assertResponseCode(422);
+            $this->assertSame('ACTIVE', (string)$credsTable->find()->where(['credential_ref' => $tc1Body['credentialRef']])->firstOrFail()->status);
+            $this->assertTrue($pmksTable->exists(['ppsk' => 'DlSecretTc01']));
+            $this->assertFalse($credsTable->exists(['username' => 'dl_tc06_new@mdu']));
+            $this->assertFalse($revTable->exists(['operation_id' => 'replace-cleanup:op-dl-tc06-rep']));
+
+            // TC-10: Uncertain/delayed commit verification -> fail-closed disables newly created cred without terminally revoking occupancy
+            Configure::write('Mdu.ppsk.clockProvider', static fn(): FrozenTime => $baseNow);
+            Configure::write('Mdu.ppsk.postCommitVerifier', static fn(): bool => false);
+            $tc10Payload = $this->validEnsurePayload('op-dl-tc10', 'occ-dl-tc10', 1, 'dl_tc10@mdu', 'DlSecretTc10');
+            $tc10Payload['accessValidUntil'] = $deadline->format('Y-m-d\TH:i:s\Z');
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/ensure-active', json_encode($tc10Payload));
+            $this->assertResponseCode(422);
+            $tc10Cred = $credsTable->find()->where(['occupancy_id' => 'occ-dl-tc10'])->firstOrFail();
+            $this->assertSame('REVOKED', (string)$tc10Cred->status);
+            $tc10Fence = $fencesTable->find()->where(['occupancy_id' => 'occ-dl-tc10'])->firstOrFail();
+            $this->assertNotSame('REVOKED', (string)$tc10Fence->authorization_state, 'Uncertain single credential outcome must not terminally revoke whole occupancy.');
+            $this->assertNull($tc10Fence->active_credential_id);
+            Configure::delete('Mdu.ppsk.postCommitVerifier');
+
+            // Retry of same operationId returns 422 without creating duplicate usable credential
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/ensure-active', json_encode($tc10Payload));
+            $this->assertResponseCode(422);
+            $this->assertSame(1, $credsTable->find()->where(['occupancy_id' => 'occ-dl-tc10'])->count());
+
+            // TC-11: Authoritative DB time unavailable -> fails closed 503 AUTHORITATIVE_TIME_UNAVAILABLE
+            Configure::write('Mdu.ppsk.clockProvider', static fn() => null);
+            $tc11Payload = $this->validEnsurePayload('op-dl-tc11', 'occ-dl-tc11', 1, 'dl_tc11@mdu', 'DlSecretTc11');
+            $tc11Payload['accessValidUntil'] = $deadline->format('Y-m-d\TH:i:s\Z');
+            $this->setAuthHeaders($this->fullToken);
+            $this->post('/api/v1/ppsk/ensure-active', json_encode($tc11Payload));
+            $this->assertResponseCode(503);
+            $this->assertSame('AUTHORITATIVE_TIME_UNAVAILABLE', json_decode((string)$this->_response->getBody(), true)['errorCode']);
+            $this->assertFalse($credsTable->exists(['occupancy_id' => 'occ-dl-tc11']));
+            $this->assertFalse($opsTable->exists(['operation_id' => 'op-dl-tc11']));
+            Configure::delete('Mdu.ppsk.clockProvider');
+
+            // TC-04: Deadline expires during actual DB lock wait on independent connection -> rejected, no usable credential
+            $fencesTable->saveOrFail($fencesTable->newEntity([
+                'occupancy_id' => 'occ-dl-lock',
+                'authorization_state' => 'ABSENT',
+                'access_generation' => 0,
+            ]));
+            $dbCfg = ConnectionManager::getConfig('test') ?? ConnectionManager::getConfig('default');
+            $pdo = new \PDO(
+                sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', $dbCfg['host'], (int)($dbCfg['port'] ?? 3306), $dbCfg['database']),
+                $dbCfg['username'],
+                $dbCfg['password'],
+                [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
+            );
+            $timeStmt = $pdo->query('SELECT UTC_TIMESTAMP(6)');
+            $dbNowRow = $timeStmt->fetchColumn();
+            $timeStmt->closeCursor();
+            $shortFuture = (new FrozenTime((string)$dbNowRow, new \DateTimeZone('UTC')))->addSeconds(2);
+
+            $tmpDir = sys_get_temp_dir() . '/mdu_dl_lock_' . uniqid('', true);
+            mkdir($tmpDir, 0777, true);
+            $workerScript = $tmpDir . '/dl_worker.php';
+            $workerBootstrap = file_exists(ROOT . '/tests/bootstrap_mdu.php')
+                ? 'require ' . var_export(ROOT . '/tests/bootstrap_mdu.php', true) . ";\n"
+                : 'require ' . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n";
+            file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\n" . $workerBootstrap . <<<'PHP'
+use App\Service\Mdu\MduPpskService;
+$payload = json_decode($argv[1], true);
+echo json_encode((new MduPpskService())->ensureActive($payload, null));
+PHP
+            );
+            $lockPayload = $this->validEnsurePayload('op-dl-lock-1', 'occ-dl-lock', 1, 'dl_lock@mdu', 'DlLockSecret1');
+            $lockPayload['accessValidUntil'] = $shortFuture->format('Y-m-d\TH:i:s\Z');
+
+            $pdo->beginTransaction();
+            $lockStmt = $pdo->query("SELECT id FROM mdu_occupancy_fences WHERE occupancy_id = 'occ-dl-lock' FOR UPDATE");
+            $lockStmt->fetchAll();
+            $lockStmt->closeCursor();
+            $proc = proc_open(
+                ['php', $workerScript, json_encode($lockPayload)],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes
+            );
+            fclose($pipes[0]);
+            // Hold lock across the 2-second deadline using authoritative DB clock
+            sleep(3);
+            $pdo->commit();
+            $out = stream_get_contents($pipes[1]);
+            $err = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $code = proc_close($proc);
+            @unlink($workerScript);
+            @rmdir($tmpDir);
+
+            $this->assertSame(0, $code, $err . ' / ' . $out);
+            $lockRes = json_decode((string)$out, true);
+            $this->assertSame(422, $lockRes['status']);
+            $this->assertSame('CREATION_DEADLINE_EXPIRED', $lockRes['body']['errorCode']);
+            $this->assertFalse($credsTable->exists(['occupancy_id' => 'occ-dl-lock']));
+        } finally {
+            Configure::delete('Mdu.ppsk.clockProvider');
+            Configure::delete('Mdu.ppsk.postCommitVerifier');
+            Configure::delete('Mdu.ppsk.commitSafetyMarginSeconds');
+        }
     }
 
     private function validEnsurePayload(
