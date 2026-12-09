@@ -399,7 +399,7 @@ jobs:
         run: |
           set -euo pipefail
           # Default deployment enforces HTTPS and rejects untrusted X-Forwarded-Proto: https
-          for path in /api/v1/ppsk/operations/ci-smoke /api/v1/mdu/clouds /api/v1/mdu/realms /api/v1/mdu/nas /api/v1/mdu/dynamic-clients; do
+          for path in /api/v1/ppsk/operations/ci-smoke /api/v1/mdu/clouds/1 /api/v1/mdu/realms/1 /api/v1/mdu/nas/1 /api/v1/mdu/dynamic-clients/by-nas-identifier/ci-smoke; do
             code="$(docker exec radiusdesk curl -s -o /tmp/mdu_resp.json -w "%{http_code}" -H "X-Forwarded-Proto: https" "http://127.0.0.1${path}")"
             echo "Default HTTPS enforcement check ${path} -> HTTP ${code}"
             test "${code}" = "403"
@@ -409,7 +409,7 @@ jobs:
           # With trusted proxy enabled, X-Forwarded-Proto: https passes HTTPS check and reaches CakePHP auth (401 without token)
           cd docker
           RADIUSDESK_MDU_TRUST_PROXY_PROTO=true RADIUSDESK_MDU_TRUSTED_PROXIES=127.0.0.1 docker compose up -d --wait radiusdesk
-          for path in /api/v1/ppsk/operations/ci-smoke /api/v1/mdu/clouds /api/v1/mdu/realms /api/v1/mdu/nas /api/v1/mdu/dynamic-clients; do
+          for path in /api/v1/ppsk/operations/ci-smoke /api/v1/mdu/clouds/1 /api/v1/mdu/realms/1 /api/v1/mdu/nas/1 /api/v1/mdu/dynamic-clients/by-nas-identifier/ci-smoke; do
             code="$(docker exec radiusdesk curl -s -o /tmp/mdu_resp.json -w "%{http_code}" -H "X-Forwarded-Proto: https" "http://127.0.0.1${path}")"
             echo "Trusted proxy check ${path} -> HTTP ${code}"
             test "${code}" = "401"
