@@ -426,6 +426,12 @@ jobs:
           # With trusted proxy enabled, X-Forwarded-Proto: https passes HTTPS check and reaches CakePHP Bearer auth (401 AUTHENTICATION_REQUIRED)
           cd docker
           RADIUSDESK_MDU_TRUST_PROXY_PROTO=true RADIUSDESK_MDU_TRUSTED_PROXIES=127.0.0.1 docker compose up -d --wait radiusdesk
+          for _ in $(seq 1 30); do
+            if docker exec radiusdesk curl -s -o /dev/null http://127.0.0.1/api/v1/ppsk/operations/ci-smoke 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
           for path in /api/v1/ppsk/operations/ci-smoke /api/v1/mdu/clouds/1 /api/v1/mdu/realms/1 /api/v1/mdu/nas/1 /api/v1/mdu/dynamic-clients/by-nas-identifier/ci-smoke; do
             assert_mdu_http "${path}" "401" "AUTHENTICATION_REQUIRED" -H "X-Forwarded-Proto: https"
             # Without forwarded HTTPS header, transport check still rejects with 426 INSECURE_TRANSPORT
