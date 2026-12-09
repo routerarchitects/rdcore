@@ -383,6 +383,17 @@ verify_migration() {
                 AND column_name='default_key'
                 AND COALESCE(COLUMN_DEFAULT, '__NULL__') IN (CONCAT(CHAR(39), CHAR(39)), '')") == 1 ]]
             ;;
+        mdu_revocation_evidence_revision)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='mdu_revocation_targets'
+                AND column_name='evidence_revision'") == 1 ]]
+            ;;
+        mdu_ppsk_auth_events)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.tables
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='mdu_ppsk_auth_events'") == 1 ]]
+            ;;
         *) echo "Unknown migration verifier: $1" >&2; return 1 ;;
     esac
 }
