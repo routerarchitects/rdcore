@@ -394,6 +394,50 @@ jobs:
           docker exec radiusdesk bash -lc 'timeout 15 radclient -x 127.0.0.1:1813 acct testing123 < /tmp/acct.req | tee /tmp/acct.out'
           docker exec radiusdesk bash -lc 'grep -E "Received Accounting-Response" /tmp/acct.out'
 
+      - name: MDU and PPSK HTTP entrypoint smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          assert_mdu_http() {
+            local path="$1"
+            local expected_code="$2"
+            local expected_err="$3"
+            shift 3
+            local code body actual_err
+            code="$(docker exec radiusdesk curl -s -o /tmp/mdu_resp.json -w "%{http_code}" "$@" "http://127.0.0.1${path}")"
+            body="$(docker exec radiusdesk head -c 512 /tmp/mdu_resp.json 2>/dev/null || true)"
+            if [[ "${code}" != "${expected_code}" ]]; then
+              echo "FAIL endpoint=${path} expected_http=${expected_code} actual_http=${code} body=${body}" >&2
+              return 1
+            fi
+            actual_err="$(docker exec radiusdesk php -r '$d = json_decode((string)@file_get_contents("/tmp/mdu_resp.json"), true); echo is_array($d) ? (string)($d["errorCode"] ?? "") : "";')"
+            if [[ "${actual_err}" != "${expected_err}" ]]; then
+              echo "FAIL endpoint=${path} expected_errorCode=${expected_err} actual_errorCode=${actual_err} body=${body}" >&2
+              return 1
+            fi
+            echo "PASS endpoint=${path} http=${code} errorCode=${actual_err}"
+          }
+
+          # Default deployment enforces HTTPS and rejects untrusted X-Forwarded-Proto: https
+          for path in /api/v1/ppsk/operations/ci-smoke /api/v1/mdu/clouds/1 /api/v1/mdu/realms/1 /api/v1/mdu/nas/1 /api/v1/mdu/dynamic-clients/by-nas-identifier/ci-smoke; do
+            assert_mdu_http "${path}" "426" "INSECURE_TRANSPORT" -H "X-Forwarded-Proto: https"
+          done
+
+          # With trusted proxy enabled, X-Forwarded-Proto: https passes HTTPS check and reaches CakePHP Bearer auth (401 AUTHENTICATION_REQUIRED)
+          cd docker
+          RADIUSDESK_MDU_TRUST_PROXY_PROTO=true RADIUSDESK_MDU_TRUSTED_PROXIES=127.0.0.1 docker compose up -d --wait radiusdesk
+          for _ in $(seq 1 30); do
+            if docker exec radiusdesk curl -s -o /dev/null http://127.0.0.1/api/v1/ppsk/operations/ci-smoke 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          for path in /api/v1/ppsk/operations/ci-smoke /api/v1/mdu/clouds/1 /api/v1/mdu/realms/1 /api/v1/mdu/nas/1 /api/v1/mdu/dynamic-clients/by-nas-identifier/ci-smoke; do
+            assert_mdu_http "${path}" "401" "AUTHENTICATION_REQUIRED" -H "X-Forwarded-Proto: https"
+            # Without forwarded HTTPS header, transport check still rejects with 426 INSECURE_TRANSPORT
+            assert_mdu_http "${path}" "426" "INSECURE_TRANSPORT"
+          done
+
       - name: Dump logs on failure
         if: failure()
         shell: bash

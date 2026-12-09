@@ -1,0 +1,1953 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Test\TestCase\Service\Mdu;
+
+use App\Service\Mdu\MduDatabaseClock;
+use App\Service\Mdu\MduLifecycleStates;
+use App\Service\Mdu\MduLifecycleTransitions;
+use App\Service\Mdu\MduPpskService;
+use App\Service\Mdu\MduRevocationService;
+use App\Service\Mdu\MduTransactionRetry;
+use App\Service\Mdu\MduSessionEnforcementInterface;
+use Cake\Datasource\ConnectionManager;
+use Cake\I18n\FrozenTime;
+use Cake\ORM\TableRegistry;
+use Cake\TestSuite\TestCase;
+
+class MduRevocationServiceTest extends TestCase
+{
+    private int $realmId;
+    private int $realmVlanId;
+    private int $profileId;
+
+    public function setUp(): void
+    {
+        parent::setUp();
+        $conn = ConnectionManager::get('default');
+        $conn->execute('DELETE FROM mdu_ppsk_auth_events');
+        $conn->execute('DELETE FROM mdu_revocation_targets');
+        $conn->execute('DELETE FROM mdu_revocation_operations');
+        $conn->execute('DELETE FROM mdu_ppsk_operations');
+        $conn->execute('DELETE FROM mdu_credentials');
+        $conn->execute('DELETE FROM mdu_occupancy_fences');
+        $conn->execute('DELETE FROM radacct');
+        $conn->execute('DELETE FROM realm_pmks');
+        $conn->execute('DELETE FROM realm_ssids');
+        $conn->execute('DELETE FROM realm_vlans');
+        $conn->execute('DELETE FROM radcheck');
+        $conn->execute('DELETE FROM radreply');
+        $conn->execute('DELETE FROM permanent_users');
+        $conn->execute('DELETE FROM profiles');
+        $conn->execute('DELETE FROM realms');
+        $conn->execute('DELETE FROM clouds');
+
+        $clouds = TableRegistry::getTableLocator()->get('Clouds');
+        $cloud = $clouds->newEntity(['name' => 'Rev Test Cloud', 'description' => 'Test']);
+        $clouds->saveOrFail($cloud);
+
+        $realms = TableRegistry::getTableLocator()->get('Realms');
+        $realm = $realms->newEntity(['name' => 'rev-prop', 'cloud_id' => $cloud->id, 't_c_content' => '']);
+        $realms->saveOrFail($realm);
+        $this->realmId = (int)$realm->id;
+
+        $vlans = TableRegistry::getTableLocator()->get('RealmVlans');
+        $rv = $vlans->newEntity(['realm_id' => $this->realmId, 'vlan' => 2201, 'name' => 'Apt 201', 'comment' => 'Unit']);
+        $vlans->saveOrFail($rv);
+        $this->realmVlanId = (int)$rv->id;
+
+        $profiles = TableRegistry::getTableLocator()->get('Profiles');
+        $profile = $profiles->newEntity(['name' => 'Rev Profile', 'cloud_id' => $cloud->id]);
+        $profiles->saveOrFail($profile);
+        $this->profileId = (int)$profile->id;
+    }
+
+    public function testDisconnectAckRequiresActualSessionClosureAndPreservesUnrelatedSessions(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $res1 = $ppskSvc->ensureActive($this->ensurePayload('op-r1', 'occ-r1'));
+        $res2 = $ppskSvc->ensureActive($this->ensurePayload('op-r2', 'occ-unrelated'));
+        $this->assertSame(201, $res1['status']);
+        $this->assertSame(201, $res2['status']);
+
+        $creds = TableRegistry::getTableLocator()->get('MduCredentials');
+        $cred1 = $creds->find()->where(['credential_ref' => $res1['body']['credentialRef']])->first();
+        $cred2 = $creds->find()->where(['credential_ref' => $res2['body']['credentialRef']])->first();
+
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+        $sess1 = $radaccts->newEntity([
+            'acctsessionid' => 'sess-rev-1',
+            'acctuniqueid' => 'uniq-rev-1',
+            'username' => $cred1->username,
+            'nasipaddress' => '10.20.0.10',
+            'nasidentifier' => 'ap-ax835-1',
+            'callingstationid' => 'AA-BB-CC-DD-EE-01',
+            'calledstationid' => '00-11-22-33-44-55:Mango-MDU',
+            'acctinputoctets' => 0,
+            'acctoutputoctets' => 0,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(10),
+        ]);
+        $radaccts->saveOrFail($sess1);
+
+        $sessUnrelated = $radaccts->newEntity([
+            'acctsessionid' => 'sess-unrelated-2',
+            'acctuniqueid' => 'uniq-unrelated-2',
+            'username' => $cred2->username,
+            'nasipaddress' => '10.20.0.10',
+            'nasidentifier' => 'ap-ax835-1',
+            'callingstationid' => 'AA-BB-CC-DD-EE-02',
+            'calledstationid' => '00-11-22-33-44-55:Mango-MDU',
+            'acctinputoctets' => 0,
+            'acctoutputoctets' => 0,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(10),
+        ]);
+        $radaccts->saveOrFail($sessUnrelated);
+
+        $executor = new FakeEnforcementExecutor();
+        $revSvc = new MduRevocationService($executor);
+
+        $init = $revSvc->initiateRevocation([
+            'operationId' => 'rev-ack-test',
+            'occupancyId' => 'occ-r1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]);
+        $this->assertSame(202, $init['status']);
+        $this->assertTrue($init['body']['fenceConfirmation']['fenceConfirmed']);
+        $this->assertSame('PENDING', $init['body']['aggregateStatus']);
+
+        // Pass 1: Disconnect-ACK received, but acctstoptime is STILL NULL -> MUST stay WAITING / PENDING!
+        $pass1 = $revSvc->processOperation('rev-ack-test', 'worker-1');
+        $this->assertSame('REVOKING_SESSIONS', $pass1['phase']);
+        $this->assertSame('WAITING', $pass1['executionStatus']);
+        $this->assertSame('PENDING', $pass1['aggregateStatus']);
+        $this->assertSame([$cred1->username], $executor->dispatchedUsernames);
+
+        // Now AP sends Accounting-Stop -> next pass confirms and completes!
+        $sess1->acctstoptime = FrozenTime::now('UTC');
+        $radaccts->saveOrFail($sess1);
+
+        $conn = ConnectionManager::get('default');
+        $conn->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = 'rev-ack-test'");
+        $pass2 = $revSvc->processOperation('rev-ack-test', 'worker-2');
+        $this->assertSame('COMPLETED', $pass2['phase']);
+        $this->assertSame('SUCCEEDED', $pass2['executionStatus']);
+        $this->assertSame('COMPLETED', $pass2['aggregateStatus']);
+
+        // Unrelated session was never touched.
+        $this->assertNotContains($cred2->username, $executor->dispatchedUsernames);
+    }
+
+    public function testOfflineApWaitsRetryExhaustionFailsAndManualRetryResumesWithoutClearingFence(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $res = $ppskSvc->ensureActive($this->ensurePayload('op-off-1', 'occ-off-1'));
+        $cred = TableRegistry::getTableLocator()->get('MduCredentials')->find()
+            ->where(['credential_ref' => $res['body']['credentialRef']])
+            ->first();
+
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+        $sess = $radaccts->newEntity([
+            'acctsessionid' => 'sess-off-1',
+            'acctuniqueid' => 'uniq-off-1',
+            'username' => $cred->username,
+            'nasipaddress' => '10.20.0.11',
+            'nasidentifier' => 'ap-offline-1',
+            'callingstationid' => 'AA-BB-CC-DD-EE-11',
+            'acctinputoctets' => 0,
+            'acctoutputoctets' => 0,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(5),
+        ]);
+        $radaccts->saveOrFail($sess);
+
+        $executor = new FakeEnforcementExecutor();
+        $executor->reachable = false;
+        $revSvc = new MduRevocationService($executor);
+
+        $revSvc->initiateRevocation([
+            'operationId' => 'rev-off-1',
+            'occupancyId' => 'occ-off-1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]);
+
+        // Offline AP enters WAITING (not COMPLETED, not FAILED).
+        $p1 = $revSvc->processOperation('rev-off-1', 'w1');
+        $this->assertSame('WAITING', $p1['executionStatus']);
+        $this->assertSame('PENDING', $p1['aggregateStatus']);
+
+        // AP comes online but returns transient NAK/timeout until retries exhausted -> FAILED.
+        $executor->reachable = true;
+        $executor->ackNext = false;
+        $conn = ConnectionManager::get('default');
+        $conn->execute("UPDATE mdu_revocation_operations SET max_retries = 2, next_retry_at = NULL WHERE operation_id = 'rev-off-1'");
+
+        $p2 = $revSvc->processOperation('rev-off-1', 'w1');
+        $this->assertSame('RETRY_PENDING', $p2['executionStatus']);
+        $conn->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = 'rev-off-1'");
+        $p3 = $revSvc->processOperation('rev-off-1', 'w1');
+        $this->assertSame('FAILED', $p3['executionStatus']);
+        $this->assertSame('FAILED', $p3['aggregateStatus']);
+
+        // Fence remains REVOKED and credential remains REVOKED even while FAILED!
+        $fence = TableRegistry::getTableLocator()->get('MduOccupancyFences')->find()
+            ->where(['occupancy_id' => 'occ-off-1'])->first();
+        $this->assertSame('REVOKED', $fence->authorization_state);
+
+        // Authorized manual retry schedules PENDING without clearing fence/phase, and succeeds when session stops.
+        $retryRes = $revSvc->retryRevocation('rev-off-1');
+        $this->assertSame(202, $retryRes['status']);
+        $this->assertSame('REVOKING_SESSIONS', $retryRes['body']['execution']['phase']);
+        $this->assertTrue($retryRes['body']['fenceConfirmation']['fenceConfirmed']);
+
+        $executor->ackNext = true;
+        $sess->acctstoptime = FrozenTime::now('UTC');
+        $radaccts->saveOrFail($sess);
+        $p4 = $revSvc->processOperation('rev-off-1', 'w2');
+        $this->assertSame('COMPLETED', $p4['aggregateStatus']);
+    }
+
+    public function testCorrectiveRevocationDoesNotTerminallyRevokeOccupancyAndAbandonedClaimRecovers(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $res = $ppskSvc->ensureActive($this->ensurePayload('op-corr-1', 'occ-corr-1'));
+        $credRef = $res['body']['credentialRef'];
+        $cred = TableRegistry::getTableLocator()->get('MduCredentials')->find()
+            ->where(['credential_ref' => $credRef])
+            ->firstOrFail();
+
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+        $sess = $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'sess-corr-1',
+            'acctuniqueid' => 'uniq-corr-1',
+            'username' => $cred->username,
+            'nasipaddress' => '10.20.0.15',
+            'nasidentifier' => 'ap-corr-1',
+            'callingstationid' => 'AA-BB-CC-DD-EE-55',
+            'acctinputoctets' => 0,
+            'acctoutputoctets' => 0,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(5),
+        ]));
+
+        $executor = new class($radaccts, $sess) extends FakeEnforcementExecutor {
+            private $radaccts;
+            private $sess;
+            public function __construct($r, $s) { $this->radaccts = $r; $this->sess = $s; }
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                $this->sess->acctstoptime = FrozenTime::now('UTC');
+                $this->radaccts->saveOrFail($this->sess);
+                return parent::dispatchDisconnect($target, $endpoint);
+            }
+        };
+        $revSvc = new MduRevocationService($executor);
+
+        // Defer fence install to simulate abandoned RUNNING worker claim recovery.
+        $revSvc->initiateRevocation([
+            'operationId' => 'rev-corr-1',
+            'occupancyId' => 'occ-corr-1',
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetCredentialRef' => $credRef,
+        ], null, true);
+
+        // Simulate crashed worker holding an expired lease.
+        $conn = ConnectionManager::get('default');
+        $conn->execute(
+            "UPDATE mdu_revocation_operations
+             SET execution_status = 'RUNNING',
+                 worker_id = 'crashed-worker',
+                 lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 SECOND),
+                 claim_generation = 1
+             WHERE operation_id = 'rev-corr-1'"
+        );
+
+        // While corrective revocation is unresolved, new ensure-active is blocked.
+        $blocked = $ppskSvc->ensureActive($this->ensurePayload('op-corr-2', 'occ-corr-1', 2));
+        $this->assertSame(409, $blocked['status']);
+        $this->assertSame('REVOCATION_UNRESOLVED', $blocked['body']['errorCode']);
+
+        // Recovery worker claims expired lease (claim_generation increments to 2) and completes corrective revocation.
+        $done = $revSvc->processOperation('rev-corr-1', 'recovery-worker');
+        $this->assertSame('COMPLETED', $done['aggregateStatus']);
+
+        // Occupancy fence is NOT terminally REVOKED, and the new authorized ensure-active succeeds with 1 active key!
+        $fence = TableRegistry::getTableLocator()->get('MduOccupancyFences')->find()
+            ->where(['occupancy_id' => 'occ-corr-1'])->first();
+        $this->assertSame('AUTHORIZED', $fence->authorization_state);
+
+        $allowed = $ppskSvc->ensureActive($this->ensurePayload('op-corr-3', 'occ-corr-1', 2, 'user-occ-corr-1-g2', 'SuppliedPpskCorrG2'));
+        $this->assertSame(201, $allowed['status']);
+        $this->assertNotSame($credRef, $allowed['body']['credentialRef']);
+        $this->assertSame('user-occ-corr-1-g2', $allowed['body']['username']);
+    }
+
+    public function testScheduledReconciliationForUnavailableAp(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $res = $ppskSvc->ensureActive($this->ensurePayload('op-reconn-1', 'occ-reconn-1'));
+        $cred = TableRegistry::getTableLocator()->get('MduCredentials')->find()
+            ->where(['credential_ref' => $res['body']['credentialRef']])
+            ->first();
+
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+        $sess = $radaccts->newEntity([
+            'acctsessionid' => 'sess-reconn-1',
+            'acctuniqueid' => 'uniq-reconn-1',
+            'username' => $cred->username,
+            'nasipaddress' => '10.20.0.12',
+            'nasidentifier' => 'ap-reconn-1',
+            'callingstationid' => 'AA-BB-CC-DD-EE-22',
+            'acctinputoctets' => 0,
+            'acctoutputoctets' => 0,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(5),
+        ]);
+        $radaccts->saveOrFail($sess);
+
+        $executor = new FakeEnforcementExecutor();
+        $executor->reachable = false;
+        $revSvc = new MduRevocationService($executor);
+
+        $revSvc->initiateRevocation([
+            'operationId' => 'rev-reconn-1',
+            'occupancyId' => 'occ-reconn-1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]);
+        $waiting = $revSvc->processOperation('rev-reconn-1', 'w1');
+        $this->assertSame('WAITING', $waiting['executionStatus']);
+
+        // Scheduled reconciliation respects next_retry_at (cannot claim early).
+        $earlyClaim = $revSvc->acquireClaim('rev-reconn-1', 'w-early');
+        $this->assertNull($earlyClaim);
+
+        // Repeated WAITING reconciliation does not exhaust the automatic failure retry budget.
+        ConnectionManager::get('default')->execute("UPDATE mdu_revocation_operations SET next_retry_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE operation_id = 'rev-reconn-1'");
+        $waitingAgain = $revSvc->processOperation('rev-reconn-1', 'w-wait2');
+        $this->assertSame('WAITING', $waitingAgain['executionStatus']);
+        $opRow = TableRegistry::getTableLocator()->get('MduRevocationOperations')->find()
+            ->where(['operation_id' => 'rev-reconn-1'])->firstOrFail();
+        $this->assertSame(0, (int)$opRow->retry_count);
+
+        // AP becomes reachable during scheduled reconciliation -> disconnect & verify -> COMPLETED.
+        $executor->reachable = true;
+        ConnectionManager::get('default')->execute("UPDATE mdu_revocation_operations SET next_retry_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE operation_id = 'rev-reconn-1'");
+        $revSvc->processOperation('rev-reconn-1', 'w2');
+        $sess->acctstoptime = FrozenTime::now('UTC');
+        $radaccts->saveOrFail($sess);
+        ConnectionManager::get('default')->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = 'rev-reconn-1'");
+        $done = $revSvc->processOperation('rev-reconn-1', 'w3');
+        $this->assertSame('COMPLETED', $done['aggregateStatus']);
+
+        // Fence stays terminally REVOKED.
+        $fence = TableRegistry::getTableLocator()->get('MduOccupancyFences')->find()
+            ->where(['occupancy_id' => 'occ-reconn-1'])->first();
+        $this->assertSame('REVOKED', $fence->authorization_state);
+    }
+
+    public function testAtomicWorkerClaimFencingLeaseRenewalAndConcurrency(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+
+        $newPdo = static function (): \PDO {
+            $cfg = ConnectionManager::get('default')->config();
+            $host = (string)($cfg['host'] ?? env('MDU_TEST_DB_HOST', '127.0.0.1'));
+            $port = (int)($cfg['port'] ?? env('MDU_TEST_DB_PORT', 3306));
+            $db = (string)($cfg['database'] ?? env('MDU_TEST_DB_NAME', 'rd_test'));
+            $user = (string)($cfg['username'] ?? env('MDU_TEST_DB_USER', 'rd'));
+            $pass = (string)($cfg['password'] ?? env('MDU_TEST_DB_PASSWORD', 'rd'));
+
+            $pdo = new \PDO(
+                sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', $host, $port, $db),
+                $user,
+                $pass
+            );
+            $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+
+            return $pdo;
+        };
+
+        // Helper to seed an occupancy + open radacct session + REVOKING_SESSIONS operation ready to claim.
+        $seedRevOp = function (string $prefix) use ($ppskSvc, $radaccts, $revTable): array {
+            $res = $ppskSvc->ensureActive($this->ensurePayload('op-' . $prefix, 'occ-' . $prefix));
+            $cred = TableRegistry::getTableLocator()->get('MduCredentials')->find()
+                ->where(['credential_ref' => $res['body']['credentialRef']])
+                ->firstOrFail();
+
+            $sess = $radaccts->saveOrFail($radaccts->newEntity([
+                'acctsessionid' => 'sess-' . $prefix,
+                'acctuniqueid' => 'uniq-' . $prefix,
+                'username' => $cred->username,
+                'nasipaddress' => '10.20.99.10',
+                'nasidentifier' => 'ap-' . $prefix,
+                'callingstationid' => 'AA-BB-CC-DD-99-01',
+                'acctinputoctets' => 0,
+                'acctoutputoctets' => 0,
+                'acctstarttime' => FrozenTime::now('UTC')->subMinutes(5),
+            ]));
+
+            $revSvc = new MduRevocationService(new FakeEnforcementExecutor());
+            $revSvc->initiateRevocation([
+                'operationId' => 'rev-' . $prefix,
+                'occupancyId' => 'occ-' . $prefix,
+                'accessGeneration' => 2,
+                'scope' => 'TERMINAL_OCCUPANCY',
+            ]);
+
+            $op = $revTable->find()->where(['operation_id' => 'rev-' . $prefix])->firstOrFail();
+            $this->assertSame('REVOKING_SESSIONS', (string)$op->phase);
+
+            return ['cred' => $cred, 'sess' => $sess, 'op' => $op];
+        };
+
+        // --- Part 1: Direct executeWithValidClaim & production lease renewal contracts ---
+        $s1 = $seedRevOp('claim-direct');
+        $revSvc = new MduRevocationService(new FakeEnforcementExecutor());
+        $claimA = $revSvc->acquireClaim('rev-claim-direct', 'worker-A');
+        $this->assertNotNull($claimA);
+        $genA = (int)$claimA->claim_generation;
+
+        // Valid worker discovers & updates target -> succeeds
+        $validTargetUpdate = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-A',
+            $genA,
+            static function ($conn, $lockedOp) use ($targetsTable): int {
+                $t = $targetsTable->saveOrFail($targetsTable->newEntity([
+                    'revocation_operation_id' => $lockedOp->operation_id,
+                    'target_correlation' => 'corr-direct-1',
+                    'occupancy_id' => $lockedOp->occupancy_id,
+                    'username' => 'u_direct',
+                    'status' => 'PENDING',
+                ]));
+
+                return (int)$t->id;
+            },
+            'REVOKING_SESSIONS'
+        );
+        $this->assertTrue($validTargetUpdate['claimed']);
+        $directTargetId = (int)$validTargetUpdate['result'];
+
+        // Expire Worker A's lease on an independent DB connection -> Worker A update rejected;
+        // Worker B acquires claim -> Worker A cannot update target, overwrite confirmation, record failure, or complete.
+        $pdo1 = $newPdo();
+        $pdo1->prepare("UPDATE mdu_revocation_operations SET lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 SECOND) WHERE operation_id = ?")
+            ->execute(['rev-claim-direct']);
+
+        $expiredWrite = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-A',
+            $genA,
+            static function () use ($targetsTable, $directTargetId): void {
+                $t = $targetsTable->get($directTargetId);
+                $t->status = 'FAILED';
+                $targetsTable->saveOrFail($t);
+            }
+        );
+        $this->assertFalse($expiredWrite['claimed']);
+
+        // Worker B claims operation cleanly
+        $claimB = $revSvc->acquireClaim('rev-claim-direct', 'worker-B');
+        $this->assertNotNull($claimB);
+        $this->assertGreaterThan($genA, (int)$claimB->claim_generation);
+
+        // Superseded Worker A cannot modify target / completion
+        $supersededTargetWrite = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-A',
+            $genA,
+            static function () use ($targetsTable, $directTargetId): void {
+                $t = $targetsTable->get($directTargetId);
+                $t->status = 'FAILED';
+                $t->last_error = 'stale failure';
+                $targetsTable->saveOrFail($t);
+            }
+        );
+        $this->assertFalse($supersededTargetWrite['claimed']);
+
+        // Worker B confirms target; stale Worker A cannot overwrite confirmation or aggregate completion
+        $workerBConfirm = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-B',
+            (int)$claimB->claim_generation,
+            static function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable, $directTargetId): void {
+                $t = $targetsTable->get($directTargetId);
+                $t->status = 'CONFIRMED';
+                $t->confirmed_at = $now;
+                $targetsTable->saveOrFail($t);
+            }
+        );
+        $this->assertTrue($workerBConfirm['claimed']);
+
+        $staleCompletion = $revSvc->executeWithValidClaim(
+            'rev-claim-direct',
+            'worker-A',
+            $genA,
+            static function ($conn, $lockedOp) use ($revTable): void {
+                $lockedOp->phase = 'COMPLETED';
+                $lockedOp->aggregate_status = 'COMPLETED';
+                $revTable->saveOrFail($lockedOp);
+            }
+        );
+        $this->assertFalse($staleCompletion['claimed']);
+        $this->assertSame('CONFIRMED', (string)$targetsTable->get($directTargetId)->status);
+        $this->assertSame('REVOKING_SESSIONS', (string)$revTable->find()->where(['operation_id' => 'rev-claim-direct'])->firstOrFail()->phase);
+
+        // --- Part 2: Lease expires DURING verifyEnforcement (deterministic independent-connection takeover mid-call) ---
+        $s2 = $seedRevOp('exp-verify');
+        $pdoVerify = $newPdo();
+        $verifyTakeoverExec = new class($pdoVerify, $radaccts, $s2['sess']) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            public bool $triggered = false;
+
+            public function __construct(\PDO $pdo, $radaccts, $sess)
+            {
+                $this->pdo = $pdo;
+                $this->radaccts = $radaccts;
+                $this->sess = $sess;
+            }
+
+            public function verifyEnforcement(array $target): array
+            {
+                if (!$this->triggered) {
+                    $this->triggered = true;
+                    // Session closes while Worker 1 verifies, AND lease expires -> Worker 2 steals claim!
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                    $this->pdo->exec("UPDATE mdu_revocation_operations SET worker_id = 'worker-2', lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 SECOND), claim_generation = claim_generation + 1 WHERE operation_id = 'rev-exp-verify'");
+                }
+
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $svcVerifyRace = new MduRevocationService($verifyTakeoverExec);
+        $resVerifyRace = $svcVerifyRace->processOperation('rev-exp-verify', 'worker-1');
+        $this->assertSame('claim_lost', $resVerifyRace['status']);
+        // Stale Worker 1 confirmation MUST NOT be written; target remains PENDING and op remains REVOKING_SESSIONS!
+        $targetVerify = $targetsTable->find()->where(['revocation_operation_id' => 'rev-exp-verify'])->firstOrFail();
+        $this->assertSame('PENDING', (string)$targetVerify->status);
+        $this->assertNull($targetVerify->confirmed_at);
+        $this->assertSame('REVOKING_SESSIONS', (string)$revTable->find()->where(['operation_id' => 'rev-exp-verify'])->firstOrFail()->phase);
+
+        // --- Part 3: Lease expires DURING dispatchDisconnect + uncertain effect recovery by new worker ---
+        $s3 = $seedRevOp('exp-dispatch');
+        $pdoDispatch = $newPdo();
+        $dispatchTakeoverExec = new class($pdoDispatch, $radaccts, $s3['sess']) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            public bool $triggered = false;
+
+            public function __construct(\PDO $pdo, $radaccts, $sess)
+            {
+                $this->pdo = $pdo;
+                $this->radaccts = $radaccts;
+                $this->sess = $sess;
+            }
+
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                $res = parent::dispatchDisconnect($target, $endpoint);
+                if (!$this->triggered) {
+                    $this->triggered = true;
+                    // Disconnect ACTUALLY closed the session on the AP, AND Worker 1's lease expired -> Worker B takes over!
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                    $this->pdo->exec("UPDATE mdu_revocation_operations SET worker_id = 'worker-takeover', lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 SECOND), claim_generation = claim_generation + 1 WHERE operation_id = 'rev-exp-dispatch'");
+                }
+
+                return $res;
+            }
+        };
+        $svcDispatchRace = new MduRevocationService($dispatchTakeoverExec);
+        $resDispatchRace = $svcDispatchRace->processOperation('rev-exp-dispatch', 'worker-1');
+        $this->assertSame('claim_lost', $resDispatchRace['status']);
+        // Worker 1's stale dispatch result (DISCONNECT_SENT / attempt_count=1) MUST be discarded!
+        $targetDispatch = $targetsTable->find()->where(['revocation_operation_id' => 'rev-exp-dispatch'])->firstOrFail();
+        $this->assertSame('PENDING', (string)$targetDispatch->status);
+        $this->assertSame(0, (int)$targetDispatch->attempt_count);
+        $this->assertSame(0, (int)$targetDispatch->disconnect_ack);
+
+        // Now recovery Worker 2 claims operation: MUST verify enforcement FIRST and confirm WITHOUT repeating dispatchDisconnect!
+        $recoveryExec = new FakeEnforcementExecutor();
+        $svcRecovery = new MduRevocationService($recoveryExec);
+        $recovered = $svcRecovery->processOperation('rev-exp-dispatch', 'worker-2');
+        $this->assertSame('COMPLETED', $recovered['aggregateStatus']);
+        $this->assertSame([], $recoveryExec->dispatchedUsernames, 'Recovery worker must verify actual session closure instead of blindly repeating disconnect.');
+        $this->assertSame('CONFIRMED', (string)$targetsTable->find()->where(['revocation_operation_id' => 'rev-exp-dispatch'])->firstOrFail()->status);
+
+        // --- Part 4: Evidence invalidation races with worker confirmation -> immediate reconciliation completes cleanly at revision 1 ---
+        $s4 = $seedRevOp('inv-race');
+        $pdoInv = $newPdo();
+
+        $invRaceExec = new class($pdoInv, $radaccts, $s4['sess']) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            public int $verifyCalls = 0;
+
+            public function __construct(\PDO $pdo, $radaccts, $sess)
+            {
+                $this->pdo = $pdo;
+                $this->radaccts = $radaccts;
+                $this->sess = $sess;
+            }
+
+            public function verifyEnforcement(array $target): array
+            {
+                $this->verifyCalls++;
+                if ($this->verifyCalls === 1) {
+                    // Session closes right as worker verifies, AND concurrent evidence invalidation bumps revision!
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                    $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = evidence_revision + 1, last_error = 'concurrent_ap_reconnect' WHERE revocation_operation_id = 'rev-inv-race'");
+                }
+
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $svcInvRace = new MduRevocationService($invRaceExec);
+        $invOutcome = $svcInvRace->processOperation('rev-inv-race', 'worker-inv');
+        // Outdated confirmation at revision 0 was rejected; same worker immediately reconciled at revision 1 and confirmed!
+        $this->assertSame(2, $invRaceExec->verifyCalls);
+        $this->assertSame('COMPLETED', $invOutcome['aggregateStatus']);
+        $invTarget = $targetsTable->find()->where(['revocation_operation_id' => 'rev-inv-race'])->firstOrFail();
+        $this->assertSame(1, (int)$invTarget->evidence_revision);
+        $this->assertSame(0, (int)$invTarget->evidence_invalidated);
+        $this->assertSame('CONFIRMED', (string)$invTarget->status);
+    }
+
+    public function testEvidenceRevisionReconciliationAndBounds(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+
+        $newPdo = static function (): \PDO {
+            $cfg = ConnectionManager::get('default')->config();
+            $pdo = new \PDO(
+                sprintf(
+                    'mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4',
+                    (string)($cfg['host'] ?? env('MDU_TEST_DB_HOST', '127.0.0.1')),
+                    (int)($cfg['port'] ?? env('MDU_TEST_DB_PORT', 3306)),
+                    (string)($cfg['database'] ?? env('MDU_TEST_DB_NAME', 'rd_test'))
+                ),
+                (string)($cfg['username'] ?? env('MDU_TEST_DB_USER', 'rd')),
+                (string)($cfg['password'] ?? env('MDU_TEST_DB_PASSWORD', 'rd'))
+            );
+            $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+
+            return $pdo;
+        };
+
+        $seedRev = function (string $prefix) use ($ppskSvc, $radaccts, $revTable): array {
+            $res = $ppskSvc->ensureActive($this->ensurePayload('op-' . $prefix, 'occ-' . $prefix));
+            $cred = TableRegistry::getTableLocator()->get('MduCredentials')->find()
+                ->where(['credential_ref' => $res['body']['credentialRef']])
+                ->firstOrFail();
+
+            $sess = $radaccts->saveOrFail($radaccts->newEntity([
+                'acctsessionid' => 'sess-' . $prefix,
+                'acctuniqueid' => 'uniq-' . $prefix,
+                'username' => $cred->username,
+                'nasipaddress' => '10.30.0.10',
+                'nasidentifier' => 'ap-' . $prefix,
+                'callingstationid' => 'AA-BB-CC-DD-30-01',
+                'acctinputoctets' => 0,
+                'acctoutputoctets' => 0,
+                'acctstarttime' => FrozenTime::now('UTC')->subMinutes(5),
+            ]));
+
+            $revSvc = new MduRevocationService(new FakeEnforcementExecutor());
+            $revSvc->initiateRevocation([
+                'operationId' => 'rev-' . $prefix,
+                'occupancyId' => 'occ-' . $prefix,
+                'accessGeneration' => 2,
+                'scope' => 'TERMINAL_OCCUPANCY',
+            ]);
+
+            // Run one offline pass so the target row exists in PENDING/WAITING_OFFLINE when needed
+            return ['cred' => $cred, 'sess' => $sess, 'op' => $revTable->find()->where(['operation_id' => 'rev-' . $prefix])->firstOrFail()];
+        };
+
+        // TC-01: Normal execution without invalidation -> CONFIRMED, evidence_invalidated=0, evidence_revision=0
+        $tc1 = $seedRev('tc01');
+        $tc1['sess']->acctstoptime = FrozenTime::now('UTC');
+        // Insert target via initial open-session discovery by keeping open until verifyEnforcement
+        $tc1['sess']->acctstoptime = null;
+        $radaccts->saveOrFail($tc1['sess']);
+        $tc1Exec = new class($radaccts, $tc1['sess']) extends FakeEnforcementExecutor {
+            private $radaccts;
+            private $sess;
+            public function __construct($r, $s) { $this->radaccts = $r; $this->sess = $s; }
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                $this->sess->acctstoptime = FrozenTime::now('UTC');
+                $this->radaccts->saveOrFail($this->sess);
+                return parent::dispatchDisconnect($target, $endpoint);
+            }
+        };
+        $tc1Res = (new MduRevocationService($tc1Exec))->processOperation('rev-tc01', 'w-tc01');
+        $this->assertSame('COMPLETED', $tc1Res['aggregateStatus']);
+        $t1 = $targetsTable->find()->where(['revocation_operation_id' => 'rev-tc01'])->firstOrFail();
+        $this->assertSame('CONFIRMED', (string)$t1->status);
+        $this->assertSame(0, (int)$t1->evidence_invalidated);
+        $this->assertSame(0, (int)$t1->evidence_revision);
+
+        // TC-02: Invalidation during initial verification -> outdated result rejected, same worker verifies fresh
+        $tc2 = $seedRev('tc02');
+        $pdo2 = $newPdo();
+        $tc2Exec = new class($pdo2, $radaccts, $tc2['sess']) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            public int $verifyCount = 0;
+            public function __construct(\PDO $pdo, $r, $s) { $this->pdo = $pdo; $this->radaccts = $r; $this->sess = $s; }
+            public function verifyEnforcement(array $target): array
+            {
+                $this->verifyCount++;
+                if ($this->verifyCount === 1) {
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                    $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = evidence_revision + 1, last_error = 'tc02_invalidated' WHERE revocation_operation_id = 'rev-tc02'");
+                }
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $tc2Res = (new MduRevocationService($tc2Exec))->processOperation('rev-tc02', 'w-tc02');
+        $this->assertSame(2, $tc2Exec->verifyCount);
+        $this->assertSame('COMPLETED', $tc2Res['aggregateStatus']);
+        $t2 = $targetsTable->find()->where(['revocation_operation_id' => 'rev-tc02'])->firstOrFail();
+        $this->assertSame('CONFIRMED', (string)$t2->status);
+        $this->assertSame(1, (int)$t2->evidence_revision);
+        $this->assertSame(0, (int)$t2->evidence_invalidated);
+
+        // TC-03 & TC-04: Invalidation during dispatchDisconnect + session already closed -> ACK does not overwrite invalidation,
+        // fresh verification confirms target WITHOUT sending a second disconnect!
+        $tc4 = $seedRev('tc04');
+        $pdo4 = $newPdo();
+        $tc4Exec = new class($pdo4, $radaccts, $tc4['sess'], $targetsTable) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            private $targets;
+            public int $verifyCount = 0;
+            public function __construct(\PDO $pdo, $r, $s, $t) { $this->pdo = $pdo; $this->radaccts = $r; $this->sess = $s; $this->targets = $t; }
+            public function verifyEnforcement(array $target): array
+            {
+                $this->verifyCount++;
+                return parent::verifyEnforcement($target);
+            }
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                $res = parent::dispatchDisconnect($target, $endpoint);
+                // Session closed by AP AND invalidation occurred before worker processed ACK
+                $this->sess->acctstoptime = FrozenTime::now('UTC');
+                $this->radaccts->saveOrFail($this->sess);
+                $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = evidence_revision + 1, last_error = 'tc04_reconnect' WHERE revocation_operation_id = 'rev-tc04'");
+                return $res;
+            }
+        };
+        $tc4Res = (new MduRevocationService($tc4Exec))->processOperation('rev-tc04', 'w-tc04');
+        $this->assertSame('COMPLETED', $tc4Res['aggregateStatus']);
+        $this->assertCount(1, $tc4Exec->dispatchedUsernames, 'Must not dispatch a second disconnect when fresh verification sees session closed.');
+        $this->assertSame(2, $tc4Exec->verifyCount);
+        $t4 = $targetsTable->find()->where(['revocation_operation_id' => 'rev-tc04'])->firstOrFail();
+        $this->assertSame('CONFIRMED', (string)$t4->status);
+        $this->assertSame(1, (int)$t4->evidence_revision);
+        $this->assertSame(0, (int)$t4->attempt_count, 'Outdated ACK must not overwrite target with DISCONNECT_SENT/attempt_count.');
+
+        // TC-05: Invalidation during dispatchDisconnect while session stays OPEN -> fresh verification then retries disconnect
+        $tc5 = $seedRev('tc05');
+        $pdo5 = $newPdo();
+        $tc5Exec = new class($pdo5, $radaccts, $tc5['sess']) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            public int $dispatchCalls = 0;
+            public int $verifyCalls = 0;
+            public function __construct(\PDO $pdo, $r, $s) { $this->pdo = $pdo; $this->radaccts = $r; $this->sess = $s; }
+            public function verifyEnforcement(array $target): array
+            {
+                $this->verifyCalls++;
+                return parent::verifyEnforcement($target);
+            }
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                $this->dispatchCalls++;
+                $res = parent::dispatchDisconnect($target, $endpoint);
+                if ($this->dispatchCalls === 1) {
+                    // Session remains open; invalidation forces fresh verify before second dispatch
+                    $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = evidence_revision + 1, last_error = 'tc05_reconnect' WHERE revocation_operation_id = 'rev-tc05'");
+                } else {
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                }
+                return $res;
+            }
+        };
+        $tc5Res = (new MduRevocationService($tc5Exec))->processOperation('rev-tc05', 'w-tc05');
+        $this->assertSame('COMPLETED', $tc5Res['aggregateStatus']);
+        $this->assertSame(2, $tc5Exec->dispatchCalls);
+        $this->assertSame(3, $tc5Exec->verifyCalls); // initial + post-mismatch fresh verify + post-2nd-ACK verify
+        $this->assertSame(1, (int)$targetsTable->find()->where(['revocation_operation_id' => 'rev-tc05'])->firstOrFail()->evidence_revision);
+
+        // TC-06: Repeated invalidation when evidence_invalidated=1 and evidence_revision=5 -> bumps to 6 & rejects outdated verify
+        $tc6 = $seedRev('tc06');
+        $pdo6 = $newPdo();
+        $tc6Exec = new class($radaccts, $tc6['sess'], $pdo6) extends FakeEnforcementExecutor {
+            private $radaccts;
+            private $sess;
+            private \PDO $pdo;
+            public int $verifyCalls = 0;
+            public function __construct($r, $s, \PDO $pdo) { $this->radaccts = $r; $this->sess = $s; $this->pdo = $pdo; }
+            public function verifyEnforcement(array $target): array
+            {
+                $this->verifyCalls++;
+                if ($this->verifyCalls === 1) {
+                    // Seed pre-existing invalidated=1, revision=5 before triggering another invalidation
+                    $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = 5 WHERE revocation_operation_id = 'rev-tc06'");
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                    $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = evidence_revision + 1, last_error = 'tc06_repeat_inv' WHERE revocation_operation_id = 'rev-tc06'");
+                }
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $tc6Res = (new MduRevocationService($tc6Exec))->processOperation('rev-tc06', 'w-tc06');
+        $this->assertSame(2, $tc6Exec->verifyCalls);
+        $this->assertSame('COMPLETED', $tc6Res['aggregateStatus']);
+        $t6 = $targetsTable->find()->where(['revocation_operation_id' => 'rev-tc06'])->firstOrFail();
+        $this->assertSame(6, (int)$t6->evidence_revision);
+        $this->assertSame(0, (int)$t6->evidence_invalidated);
+
+        // TC-07: Reconciliation retry limit (default 3) -> stops at 3 retries, preserves invalidation, schedules WAITING, retry_count=0
+        $tc7 = $seedRev('tc07');
+        $pdo7 = $newPdo();
+        $tc7Exec = new class($pdo7, $radaccts, $tc7['sess']) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            public int $verifyCalls = 0;
+            public function __construct(\PDO $pdo, $r, $s) { $this->pdo = $pdo; $this->radaccts = $r; $this->sess = $s; }
+            public function verifyEnforcement(array $target): array
+            {
+                $this->verifyCalls++;
+                $this->sess->acctstoptime = FrozenTime::now('UTC');
+                $this->radaccts->saveOrFail($this->sess);
+                $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = evidence_revision + 1, last_error = 'tc07_storm' WHERE revocation_operation_id = 'rev-tc07'");
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $tc7Res = (new MduRevocationService($tc7Exec))->processOperation('rev-tc07', 'w-tc07');
+        $this->assertSame(4, $tc7Exec->verifyCalls); // 1 initial + 3 bounded reconciliation retries
+        $this->assertSame('WAITING', $tc7Res['executionStatus']);
+        $this->assertSame('PENDING', $tc7Res['aggregateStatus']);
+        $op7 = $revTable->find()->where(['operation_id' => 'rev-tc07'])->firstOrFail();
+        $this->assertSame(0, (int)$op7->retry_count, 'Revision mismatch alone must not consume enforcement failure retry budget.');
+        $t7 = $targetsTable->find()->where(['revocation_operation_id' => 'rev-tc07'])->firstOrFail();
+        $this->assertSame(4, (int)$t7->evidence_revision);
+        $this->assertSame(1, (int)$t7->evidence_invalidated);
+        $this->assertNotSame('CONFIRMED', (string)$t7->status);
+
+        // TC-08: Lease expires during reconciliation -> current worker stops, cannot renew, Worker 2 acquires & reconciles cleanly
+        $tc8 = $seedRev('tc08');
+        $pdo8 = $newPdo();
+        $tc8Exec = new class($radaccts, $tc8['sess'], $pdo8) extends FakeEnforcementExecutor {
+            private $radaccts;
+            private $sess;
+            private \PDO $pdo;
+            public int $verifyCalls = 0;
+            public function __construct($r, $s, \PDO $pdo) { $this->radaccts = $r; $this->sess = $s; $this->pdo = $pdo; }
+            public function verifyEnforcement(array $target): array
+            {
+                $this->verifyCalls++;
+                $this->sess->acctstoptime = FrozenTime::now('UTC');
+                $this->radaccts->saveOrFail($this->sess);
+                $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = evidence_revision + 1, last_error = 'tc08_inv' WHERE revocation_operation_id = 'rev-tc08'");
+                $this->pdo->exec("UPDATE mdu_revocation_operations SET lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 SECOND) WHERE operation_id = 'rev-tc08'");
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $tc8Svc = new MduRevocationService($tc8Exec);
+        $tc8Res = $tc8Svc->processOperation('rev-tc08', 'w-tc08-1');
+        $this->assertSame('claim_lost', $tc8Res['status']);
+        $this->assertSame(1, $tc8Exec->verifyCalls);
+        $op8Stale = $revTable->find()->where(['operation_id' => 'rev-tc08'])->firstOrFail();
+        $staleClaim = $tc8Svc->executeWithValidClaim('rev-tc08', 'w-tc08-1', (int)$op8Stale->claim_generation, static fn() => true);
+        $this->assertFalse($staleClaim['claimed']);
+        // Worker 2 acquires & reconciles to completion
+        $tc8W2 = (new MduRevocationService(new FakeEnforcementExecutor()))->processOperation('rev-tc08', 'w-tc08-2');
+        $this->assertSame('COMPLETED', $tc8W2['aggregateStatus']);
+
+        // TC-09: Worker takeover during reconciliation via real acquireClaim()
+        $tc9 = $seedRev('tc09');
+        $pdo9 = $newPdo();
+        $workerBSvc = new MduRevocationService(new FakeEnforcementExecutor());
+        $tc9Exec = new class($radaccts, $tc9['sess'], $pdo9, $workerBSvc) extends FakeEnforcementExecutor {
+            private $radaccts;
+            private $sess;
+            private \PDO $pdo;
+            private MduRevocationService $workerBSvc;
+            public ?int $workerBGen = null;
+            public function __construct($r, $s, \PDO $pdo, MduRevocationService $wb) { $this->radaccts = $r; $this->sess = $s; $this->pdo = $pdo; $this->workerBSvc = $wb; }
+            public function verifyEnforcement(array $target): array
+            {
+                if ($this->workerBGen === null) {
+                    $this->sess->acctstoptime = FrozenTime::now('UTC');
+                    $this->radaccts->saveOrFail($this->sess);
+                    // Expire Worker A's lease, then Worker B acquires via actual acquireClaim()!
+                    $this->pdo->exec("UPDATE mdu_revocation_operations SET lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 SECOND) WHERE operation_id = 'rev-tc09'");
+                    $claimB = $this->workerBSvc->acquireClaim('rev-tc09', 'w-tc09-B');
+                    $this->workerBGen = $claimB ? (int)$claimB->claim_generation : null;
+                }
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $tc9ResA = (new MduRevocationService($tc9Exec))->processOperation('rev-tc09', 'w-tc09-A');
+        $this->assertNotNull($tc9Exec->workerBGen);
+        $this->assertSame('claim_lost', $tc9ResA['status']);
+        $t9 = $targetsTable->find()->where(['revocation_operation_id' => 'rev-tc09'])->firstOrFail();
+        $this->assertSame('PENDING', (string)$t9->status);
+        $op9 = $revTable->find()->where(['operation_id' => 'rev-tc09'])->firstOrFail();
+        $this->assertSame('w-tc09-B', (string)$op9->worker_id);
+        $this->assertSame('REVOKING_SESSIONS', (string)$op9->phase);
+
+        // TC-10: AP unreachable during fresh reconciliation -> WAITING_OFFLINE, latest revision preserved, op not completed
+        $tc10 = $seedRev('tc10');
+        $pdo10 = $newPdo();
+        $tc10Exec = new class($pdo10) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            public int $verifyCalls = 0;
+            public function __construct(\PDO $pdo) { $this->pdo = $pdo; }
+            public function verifyEnforcement(array $target): array
+            {
+                $this->verifyCalls++;
+                if ($this->verifyCalls === 1) {
+                    $this->reachable = false;
+                    $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = evidence_revision + 1, last_error = 'tc10_offline' WHERE revocation_operation_id = 'rev-tc10'");
+                    return ['confirmed' => true, 'sessionClosed' => true, 'isolationVerified' => false, 'evidenceInvalidated' => false, 'reason' => 'stale_ok'];
+                }
+                return ['confirmed' => false, 'sessionClosed' => false, 'isolationVerified' => false, 'evidenceInvalidated' => false, 'reason' => 'still_open'];
+            }
+        };
+        $tc10Res = (new MduRevocationService($tc10Exec))->processOperation('rev-tc10', 'w-tc10');
+        $this->assertSame('WAITING', $tc10Res['executionStatus']);
+        $this->assertSame('PENDING', $tc10Res['aggregateStatus']);
+        $t10 = $targetsTable->find()->where(['revocation_operation_id' => 'rev-tc10'])->firstOrFail();
+        $this->assertSame('WAITING_OFFLINE', (string)$t10->status);
+        $this->assertSame(1, (int)$t10->evidence_revision);
+
+        // TC-11: Invalidation during post-disconnect verification -> outdated confirmation rejected, fresh verify confirms
+        $tc11 = $seedRev('tc11');
+        $pdo11 = $newPdo();
+        $tc11Exec = new class($pdo11, $radaccts, $tc11['sess']) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private $radaccts;
+            private $sess;
+            public int $verifyCalls = 0;
+            public function __construct(\PDO $pdo, $r, $s) { $this->pdo = $pdo; $this->radaccts = $r; $this->sess = $s; }
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                $res = parent::dispatchDisconnect($target, $endpoint);
+                $this->sess->acctstoptime = FrozenTime::now('UTC');
+                $this->radaccts->saveOrFail($this->sess);
+                return $res;
+            }
+            public function verifyEnforcement(array $target): array
+            {
+                $this->verifyCalls++;
+                if ($this->verifyCalls === 2) {
+                    // Post-ACK verification: invalidate right as post-disconnect verify runs!
+                    $this->pdo->exec("UPDATE mdu_revocation_targets SET evidence_invalidated = 1, evidence_revision = evidence_revision + 1, last_error = 'tc11_post_ack_inv' WHERE revocation_operation_id = 'rev-tc11'");
+                }
+                return parent::verifyEnforcement($target);
+            }
+        };
+        $tc11Res = (new MduRevocationService($tc11Exec))->processOperation('rev-tc11', 'w-tc11');
+        $this->assertSame(3, $tc11Exec->verifyCalls); // 1 pre-dispatch + 2 post-ACK (invalidated) + 3 fresh verify
+        $this->assertCount(1, $tc11Exec->dispatchedUsernames);
+        $this->assertSame('COMPLETED', $tc11Res['aggregateStatus']);
+        $t11 = $targetsTable->find()->where(['revocation_operation_id' => 'rev-tc11'])->firstOrFail();
+        $this->assertSame('CONFIRMED', (string)$t11->status);
+        $this->assertSame(1, (int)$t11->evidence_revision);
+        $this->assertSame(0, (int)$t11->evidence_invalidated);
+    }
+
+    public function testAuthTrackingReplacementCleanupAndDisconnectWithoutAccounting(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $conn = ConnectionManager::get('default');
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $credsTable = TableRegistry::getTableLocator()->get('MduCredentials');
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+
+        $recordAuth = static function (
+            string $credRef,
+            string $occId,
+            int $realmId,
+            string $username,
+            string $mac,
+            string $nasIdent,
+            string $nasIp
+        ) use ($conn): void {
+            $stmt = $conn->prepare(
+                "INSERT INTO mdu_ppsk_auth_events
+                    (credential_ref, occupancy_id, cloud_id, realm_id, username,
+                     callingstationid, nasidentifier, nasipaddress, calledstationid,
+                     authdate, created, modified)
+                 VALUES (?, ?, 1, ?, ?, ?, ?, ?, '00-11-22-33-44-55:MDU', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                 ON DUPLICATE KEY UPDATE authdate = VALUES(authdate), modified = VALUES(modified)"
+            );
+            $stmt->execute([$credRef, $occId, $realmId, $username, $mac, $nasIdent, $nasIp]);
+        };
+
+        // TC-01 & TC-11: Replacement WITHOUT accounting records ALWAYS persists corrective cleanup & replay is idempotent
+        $c1 = $ppskSvc->ensureActive($this->ensurePayload('op-noacct-1', 'occ-noacct-1', 1, 'noacct_g1@mdu', 'NoAcctPpsk1'));
+        $this->assertSame(201, $c1['status']);
+        $rep1Payload = $this->ensurePayload('op-noacct-rep1', 'occ-noacct-1', 2, 'noacct_g2@mdu', 'NoAcctPpsk2');
+        $rep1 = $ppskSvc->replace($rep1Payload);
+        $this->assertSame(201, $rep1['status']);
+        $cleanupOpId = $rep1['body']['priorCredentialCleanupOperationId'] ?? null;
+        $this->assertSame('replace-cleanup:op-noacct-rep1', $cleanupOpId);
+        $cleanupRow = $revTable->find()->where(['operation_id' => $cleanupOpId])->firstOrFail();
+        $this->assertSame('CORRECTIVE_CREDENTIAL', (string)$cleanupRow->revocation_scope);
+        $this->assertSame($c1['body']['credentialRef'], (string)$cleanupRow->target_credential_ref);
+
+        // TC-11: Idempotent replay returns same credential & cleanup ID without creating duplicate cleanup op
+        $rep1Replay = $ppskSvc->replace($rep1Payload);
+        $this->assertSame(200, $rep1Replay['status']);
+        $this->assertSame($cleanupOpId, $rep1Replay['body']['priorCredentialCleanupOperationId']);
+        $this->assertSame(1, $revTable->find()->where(['operation_id' => $cleanupOpId])->count());
+
+        // Unused PPSK replacement with mandatory auth tracking enabled completes cleanly without AP interaction
+        $zeroRes = (new MduRevocationService(new FakeEnforcementExecutor()))->processOperation($cleanupOpId, 'w-zero');
+        $this->assertSame('SUCCEEDED', $zeroRes['executionStatus']);
+        $this->assertSame('COMPLETED', $zeroRes['aggregateStatus']);
+
+        // TC-02: Successful authentication WITHOUT radacct -> discovers auth-only target & dispatches Disconnect without Acct-Session-Id
+        $c2 = $ppskSvc->ensureActive($this->ensurePayload('op-authonly-1', 'occ-authonly-1', 1, 'authonly_g1@mdu', 'AuthOnlyPpsk1'));
+        $recordAuth($c2['body']['credentialRef'], 'occ-authonly-1', $this->realmId, 'authonly_g1@mdu', 'AA-BB-CC-DD-01-01', 'ap-auth-1', '10.40.0.1');
+        $rep2 = $ppskSvc->replace($this->ensurePayload('op-authonly-rep', 'occ-authonly-1', 2, 'authonly_g2@mdu', 'AuthOnlyPpsk2'));
+        $cleanup2Id = $rep2['body']['priorCredentialCleanupOperationId'];
+
+        $authOnlyExec = new class extends FakeEnforcementExecutor {
+            /** @var array<int,array> */
+            public array $dispatchedTargets = [];
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                $this->dispatchedTargets[] = $target;
+                return parent::dispatchDisconnect($target, $endpoint);
+            }
+        };
+        $authOnlyRes = (new MduRevocationService($authOnlyExec))->processOperation($cleanup2Id, 'w-ao-1');
+        $this->assertCount(1, $authOnlyExec->dispatchedTargets);
+        $this->assertNull($authOnlyExec->dispatchedTargets[0]['radacctid']);
+        $this->assertSame('', (string)$authOnlyExec->dispatchedTargets[0]['acctsessionid']);
+        $this->assertSame('AA-BB-CC-DD-01-01', (string)$authOnlyExec->dispatchedTargets[0]['callingstationid']);
+        $this->assertSame('ap-auth-1', (string)$authOnlyExec->dispatchedTargets[0]['nasidentifier']);
+        // Auth-only target cannot confirm closure solely from missing radacct -> stays WAITING/PENDING
+        $this->assertSame('WAITING', $authOnlyRes['executionStatus']);
+        $this->assertSame('PENDING', $authOnlyRes['aggregateStatus']);
+
+        // Verify real RadiusDisconnectExecutor::verifyEnforcement does NOT auto-confirm auth-only targets with missing radacct
+        $realVerify = (new \App\Service\Mdu\RadiusDisconnectExecutor())->verifyEnforcement($authOnlyExec->dispatchedTargets[0]);
+        $this->assertFalse($realVerify['confirmed']);
+        $this->assertSame('auth_only_target_no_accounting_confirmation', $realVerify['reason']);
+
+        // TC-05: Delayed Accounting-Start arrives after auth-only target -> enriches existing target in-place without duplicating
+        $delayedSess = $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'delayed-sess-1',
+            'acctuniqueid' => 'delayed-uniq-1',
+            'username' => 'authonly_g1@mdu',
+            'nasipaddress' => '10.40.0.1',
+            'nasidentifier' => 'ap-auth-1',
+            'callingstationid' => 'AA-BB-CC-DD-01-01',
+            'acctinputoctets' => 0,
+            'acctoutputoctets' => 0,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(1),
+        ]));
+        $conn->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = ?", [$cleanup2Id]);
+        $delayedRes = (new MduRevocationService(new FakeEnforcementExecutor()))->processOperation($cleanup2Id, 'w-ao-2');
+        $this->assertSame(1, $targetsTable->find()->where(['revocation_operation_id' => $cleanup2Id])->count(), 'Delayed Accounting-Start must enrich auth-only target in-place.');
+        $enrichedTarget = $targetsTable->find()->where(['revocation_operation_id' => $cleanup2Id])->firstOrFail();
+        $this->assertSame((int)$delayedSess->radacctid, (int)$enrichedTarget->radacctid);
+        $this->assertSame('delayed-sess-1', (string)$enrichedTarget->acctsessionid);
+        $this->assertSame('PENDING', $delayedRes['aggregateStatus']);
+
+        // TC-03, TC-04, TC-07 & TC-14: Mixed discovery (1 auth+radacct, 1 auth-only across 2 APs) + tenant isolation
+        $cMix = $ppskSvc->ensureActive($this->ensurePayload('op-mix-1', 'occ-mix-1', 1, 'mix_g1@mdu', 'MixPpsk11'));
+        $recordAuth($cMix['body']['credentialRef'], 'occ-mix-1', $this->realmId, 'mix_g1@mdu', '11-22-33-44-55-01', 'ap-mix-1', '10.40.0.11');
+        $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'mix-sess-1',
+            'acctuniqueid' => 'mix-uniq-1',
+            'username' => 'mix_g1@mdu',
+            'nasipaddress' => '10.40.0.11',
+            'nasidentifier' => 'ap-mix-1',
+            'callingstationid' => '11-22-33-44-55-01',
+            'acctinputoctets' => 0,
+            'acctoutputoctets' => 0,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(2),
+        ]));
+        // Second client auth-only on two APs (roaming across ap-mix-2 and ap-mix-3)
+        $recordAuth($cMix['body']['credentialRef'], 'occ-mix-1', $this->realmId, 'mix_g1@mdu', '11-22-33-44-55-02', 'ap-mix-2', '10.40.0.12');
+        $recordAuth($cMix['body']['credentialRef'], 'occ-mix-1', $this->realmId, 'mix_g1@mdu', '11-22-33-44-55-02', 'ap-mix-3', '10.40.0.13');
+        // Unrelated tenant auth event (TC-14 tenant isolation)
+        $recordAuth('cred_other_tenant', 'occ-other-tenant', $this->realmId + 99, 'other_tenant@mdu', '99-99-99-99-99-99', 'ap-other', '10.99.0.1');
+
+        $repMix = $ppskSvc->replace($this->ensurePayload('op-mix-rep', 'occ-mix-1', 2, 'mix_g2@mdu', 'MixPpsk22'));
+        $mixCleanupId = $repMix['body']['priorCredentialCleanupOperationId'];
+        $mixExec = new FakeEnforcementExecutor();
+        $mixRes = (new MduRevocationService($mixExec))->processOperation($mixCleanupId, 'w-mix-1');
+        // Exactly 3 targets (1 merged auth+radacct + 2 auth-only AP targets), zero cross-tenant leakage!
+        $this->assertSame(3, $targetsTable->find()->where(['revocation_operation_id' => $mixCleanupId])->count());
+        $this->assertCount(3, $mixExec->dispatchedUsernames);
+        $this->assertSame('PENDING', $mixRes['aggregateStatus']);
+
+        // TC-06: Client already authenticated using replacement PPSK -> do NOT disconnect replacement session or revoke replacement cred
+        $cRepProtect = $ppskSvc->ensureActive($this->ensurePayload('op-prot-1', 'occ-prot-1', 1, 'prot_g1@mdu', 'ProtPpsk1'));
+        $recordAuth($cRepProtect['body']['credentialRef'], 'occ-prot-1', $this->realmId, 'prot_g1@mdu', 'AA-11-22-33-44-99', 'ap-prot-1', '10.40.0.50');
+        $repProt = $ppskSvc->replace($this->ensurePayload('op-prot-2', 'occ-prot-1', 2, 'prot_g2@mdu', 'ProtPpsk2'));
+        // Client MAC re-authenticated with the NEW active replacement credential!
+        $recordAuth($repProt['body']['credentialRef'], 'occ-prot-1', $this->realmId, 'prot_g2@mdu', 'AA-11-22-33-44-99', 'ap-prot-1', '10.40.0.50');
+        $protExec = new FakeEnforcementExecutor();
+        $protRes = (new MduRevocationService($protExec))->processOperation($repProt['body']['priorCredentialCleanupOperationId'], 'w-prot');
+        $this->assertSame([], $protExec->dispatchedUsernames, 'Must not blindly disconnect MAC already authenticated on replacement credential.');
+        $this->assertSame('ACTIVE', (string)$credsTable->find()->where(['credential_ref' => $repProt['body']['credentialRef']])->firstOrFail()->status);
+        $this->assertSame('PENDING', $protRes['aggregateStatus']);
+
+        // TC-08: Auth-only target with unreachable AP -> WAITING_OFFLINE, cleanup stays PENDING
+        $cOff = $ppskSvc->ensureActive($this->ensurePayload('op-ao-off-1', 'occ-ao-off-1', 1, 'ao_off_g1@mdu', 'AoOffPpsk1'));
+        $recordAuth($cOff['body']['credentialRef'], 'occ-ao-off-1', $this->realmId, 'ao_off_g1@mdu', 'BB-11-22-33-44-00', 'ap-ao-off', '10.40.0.60');
+        $repOff = $ppskSvc->replace($this->ensurePayload('op-ao-off-2', 'occ-ao-off-1', 2, 'ao_off_g2@mdu', 'AoOffPpsk2'));
+        $offExec = new FakeEnforcementExecutor();
+        $offExec->reachable = false;
+        $offRes = (new MduRevocationService($offExec))->processOperation($repOff['body']['priorCredentialCleanupOperationId'], 'w-ao-off');
+        $this->assertSame('WAITING', $offRes['executionStatus']);
+        $this->assertSame('PENDING', $offRes['aggregateStatus']);
+        $this->assertSame('WAITING_OFFLINE', (string)$targetsTable->find()->where(['revocation_operation_id' => $repOff['body']['priorCredentialCleanupOperationId']])->firstOrFail()->status);
+
+        // TC-10: Replacement transaction rollback -> original credential untouched, no orphan cleanup or partial replacement
+        $cRb = $ppskSvc->ensureActive($this->ensurePayload('op-rb-1', 'occ-rb-1', 1, 'rb_g1@mdu', 'RbPpsk111'));
+        $badClock = new MduPpskService(null, static function () {
+            static $n = 0;
+            $n++;
+            return $n === 1 ? new FrozenTime('2026-12-09T12:00:00Z') : new FrozenTime('2026-12-09T12:05:00Z');
+        });
+        $rbRep = $this->ensurePayload('op-rb-2', 'occ-rb-1', 2, 'rb_g2@mdu', 'RbPpsk222');
+        $rbRep['accessValidUntil'] = '2026-12-09T12:01:00Z';
+        $rbRes = $badClock->replace($rbRep);
+        $this->assertSame(422, $rbRes['status']);
+        $this->assertSame('ACTIVE', (string)$credsTable->find()->where(['credential_ref' => $cRb['body']['credentialRef']])->firstOrFail()->status);
+        $this->assertFalse($revTable->exists(['operation_id' => 'replace-cleanup:op-rb-2']));
+        $this->assertFalse($credsTable->exists(['username' => 'rb_g2@mdu']));
+
+        // TC-12: Worker ownership fencing on auth-only target -> stale worker rejected
+        $cFence = $ppskSvc->ensureActive($this->ensurePayload('op-aof-1', 'occ-aof-1', 1, 'aof_g1@mdu', 'AofPpsk1'));
+        $recordAuth($cFence['body']['credentialRef'], 'occ-aof-1', $this->realmId, 'aof_g1@mdu', 'CC-11-22-33-44-00', 'ap-aof', '10.40.0.70');
+        $repFence = $ppskSvc->replace($this->ensurePayload('op-aof-2', 'occ-aof-1', 2, 'aof_g2@mdu', 'AofPpsk2'));
+        $aofCleanupId = $repFence['body']['priorCredentialCleanupOperationId'];
+        $cfg = ConnectionManager::get('default')->config();
+        $pdo = new \PDO(
+            sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', $cfg['host'], (int)($cfg['port'] ?? 3306), $cfg['database']),
+            $cfg['username'],
+            $cfg['password'],
+            [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
+        );
+        $aofExec = new class($pdo, $aofCleanupId) extends FakeEnforcementExecutor {
+            private \PDO $pdo;
+            private string $opId;
+            public function __construct(\PDO $pdo, string $opId) { $this->pdo = $pdo; $this->opId = $opId; }
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                $this->pdo->prepare("UPDATE mdu_revocation_operations SET worker_id = 'w-aof-B', lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 SECOND), claim_generation = claim_generation + 1 WHERE operation_id = ?")
+                    ->execute([$this->opId]);
+                return parent::dispatchDisconnect($target, $endpoint);
+            }
+        };
+        $aofRes = (new MduRevocationService($aofExec))->processOperation($aofCleanupId, 'w-aof-A');
+        $this->assertSame('claim_lost', $aofRes['status']);
+        $this->assertSame('PENDING', (string)$targetsTable->find()->where(['revocation_operation_id' => $aofCleanupId])->firstOrFail()->status);
+
+        // TC-13: Concurrent PPSK authentication & revocation -> auth event recorded before revocation is discovered,
+        // while revoked/disabled credential is rejected on recheck
+        $cRace = $ppskSvc->ensureActive($this->ensurePayload('op-arace-1', 'occ-arace-1', 1, 'arace_g1@mdu', 'AracePpsk1'));
+        $recordAuth($cRace['body']['credentialRef'], 'occ-arace-1', $this->realmId, 'arace_g1@mdu', 'DD-11-22-33-44-00', 'ap-arace', '10.40.0.80');
+        $revSvcRace = new MduRevocationService(new FakeEnforcementExecutor());
+        $revSvcRace->initiateRevocation([
+            'operationId' => 'rev-arace-1',
+            'occupancyId' => 'occ-arace-1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]);
+        $araceRes = $revSvcRace->processOperation('rev-arace-1', 'w-arace');
+        $this->assertSame('PENDING', $araceRes['aggregateStatus']);
+        $this->assertSame(1, $targetsTable->find()->where(['revocation_operation_id' => 'rev-arace-1', 'callingstationid' => 'DD-11-22-33-44-00'])->count());
+    }
+
+    public function testUnusedPpskCorrectiveRevocationAndEvidenceProtection(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $locator = TableRegistry::getTableLocator();
+        $revTable = $locator->get('MduRevocationOperations');
+        $authTable = $locator->get('MduPpskAuthEvents');
+        $radaccts = $locator->get('Radaccts');
+        $conn = ConnectionManager::get('default');
+
+        // TC-01 & TC-02: Unused PPSK-A -> replace with PPSK-B -> cleanup completes without AP interaction -> replace PPSK-B with PPSK-C succeeds
+        $resA = $ppskSvc->ensureActive($this->ensurePayload('op-unused-1', 'occ-unused-1', 1, 'unused_a@mdu', 'UnusedPpskA1'));
+        $this->assertSame(201, $resA['status']);
+
+        $resB = $ppskSvc->replace($this->ensurePayload('op-unused-2', 'occ-unused-1', 2, 'unused_b@mdu', 'UnusedPpskB2'));
+        $this->assertSame(201, $resB['status']);
+        $cleanupA = $resB['body']['priorCredentialCleanupOperationId'];
+
+        $exec = new FakeEnforcementExecutor();
+        $revSvc = new MduRevocationService($exec);
+        $doneA = $revSvc->processOperation($cleanupA, 'w-unused-1');
+        $this->assertSame('COMPLETED', $doneA['aggregateStatus']);
+        $this->assertSame('SUCCEEDED', $doneA['executionStatus']);
+        $this->assertSame([], $exec->dispatchedUsernames, 'Unused PPSK cleanup must complete without AP disconnect.');
+
+        // Consecutive unused replacement PPSK-B -> PPSK-C succeeds without REVOCATION_UNRESOLVED
+        $resC = $ppskSvc->replace($this->ensurePayload('op-unused-3', 'occ-unused-1', 3, 'unused_c@mdu', 'UnusedPpskC3'));
+        $this->assertSame(201, $resC['status']);
+        $cleanupB = $resC['body']['priorCredentialCleanupOperationId'];
+
+        // TC-06: Contradictory radacct record without mdu_ppsk_auth_events -> must NOT complete as unused
+        $closedAcct = $radaccts->newEntity([
+            'acctsessionid' => 'sess-contra-1',
+            'acctuniqueid' => 'uniq-contra-1',
+            'username' => 'unused_b@mdu',
+            'nasipaddress' => '10.50.0.10',
+            'nasidentifier' => 'ap-contra',
+            'callingstationid' => 'AA-BB-CC-DD-EE-77',
+            'acctinputoctets' => 100,
+            'acctoutputoctets' => 200,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(10),
+            'acctstoptime' => FrozenTime::now('UTC')->subMinutes(5),
+        ]);
+        $radaccts->saveOrFail($closedAcct);
+
+        $waitContra = $revSvc->processOperation($cleanupB, 'w-contra-1');
+        $this->assertSame('WAITING', $waitContra['executionStatus']);
+        $this->assertSame('PENDING', $waitContra['aggregateStatus']);
+
+        // TC-07: Incomplete tracking coverage -> fails closed in WAITING even with zero targets
+        $resD = $ppskSvc->ensureActive($this->ensurePayload('op-incomp-1', 'occ-incomp-1', 1, 'incomp_a@mdu', 'IncompPpsk1'));
+        $this->assertSame(201, $resD['status']);
+        $resD2 = $ppskSvc->replace($this->ensurePayload('op-incomp-2', 'occ-incomp-1', 2, 'incomp_b@mdu', 'IncompPpsk2'));
+        $this->assertSame(201, $resD2['status']);
+        $cleanupIncomp = $resD2['body']['priorCredentialCleanupOperationId'];
+
+        \Cake\Core\Configure::write('Mdu.revocation.mandatoryAuthTrackingEnabled', false);
+        try {
+            $waitIncomp = $revSvc->processOperation($cleanupIncomp, 'w-incomp');
+            $this->assertSame('WAITING', $waitIncomp['executionStatus']);
+            $this->assertSame('PENDING', $waitIncomp['aggregateStatus']);
+        } finally {
+            \Cake\Core\Configure::write('Mdu.revocation.mandatoryAuthTrackingEnabled', true);
+        }
+
+        // Now with mandatory tracking enabled, it completes cleanly
+        $conn->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = ?", [$cleanupIncomp]);
+        $doneIncomp = $revSvc->processOperation($cleanupIncomp, 'w-incomp-2');
+        $this->assertSame('COMPLETED', $doneIncomp['aggregateStatus']);
+
+        // TC-08: Authentication evidence retention -> cannot delete while credential is ACTIVE or revocation unresolved
+        $resKeep = $ppskSvc->ensureActive($this->ensurePayload('op-keep-1', 'occ-keep-1', 1, 'keep_a@mdu', 'KeepPpsk1'));
+        $keepCredRef = $resKeep['body']['credentialRef'];
+        $conn->execute(
+            "INSERT INTO mdu_ppsk_auth_events (credential_ref, occupancy_id, cloud_id, realm_id, username, callingstationid, nasidentifier, nasipaddress, calledstationid, authdate, created, modified)
+             VALUES (?, 'occ-keep-1', NULL, ?, 'keep_a@mdu', '11-22-33-44-55-66', 'ap-keep', '10.60.0.10', 'ssid', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))",
+            [$keepCredRef, $this->realmId]
+        );
+        $authEntity = $authTable->find()->where(['credential_ref' => $keepCredRef])->firstOrFail();
+        $this->assertFalse($authTable->delete($authEntity), 'Auth evidence must not be deleted while credential is ACTIVE.');
+
+        // Replace -> credential revoked, but corrective revocation is unresolved -> still protected
+        $resKeep2 = $ppskSvc->replace($this->ensurePayload('op-keep-2', 'occ-keep-1', 2, 'keep_b@mdu', 'KeepPpsk2'));
+        $this->assertSame(201, $resKeep2['status']);
+        $this->assertFalse($authTable->delete($authEntity), 'Auth evidence must not be deleted while corrective revocation is unresolved.');
+        $this->assertTrue($authTable->exists(['credential_ref' => $keepCredRef]));
+    }
+
+    public function testProductionLeaseRenewalAndSharedBudget(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $res = $ppskSvc->ensureActive($this->ensurePayload('op-lease-prod-1', 'occ-lease-prod-1', 1, 'lease_prod@mdu', 'LeaseProd1'));
+        $this->assertSame(201, $res['status']);
+
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+        $sess = $radaccts->newEntity([
+            'acctsessionid' => 'sess-lease-prod-1',
+            'acctuniqueid' => 'uniq-lease-prod-1',
+            'username' => 'lease_prod@mdu',
+            'nasipaddress' => '10.70.0.10',
+            'nasidentifier' => 'ap-lease-prod',
+            'callingstationid' => 'AA-BB-CC-DD-EE-88',
+            'acctinputoctets' => 0,
+            'acctoutputoctets' => 0,
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(5),
+        ]);
+        $radaccts->saveOrFail($sess);
+
+        $revSvc = new MduRevocationService(new FakeEnforcementExecutor());
+        $revSvc->initiateRevocation([
+            'operationId' => 'rev-lease-prod-1',
+            'occupancyId' => 'occ-lease-prod-1',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]);
+        $claim = $revSvc->acquireClaim('rev-lease-prod-1', 'w-lease-prod');
+        $this->assertNotNull($claim);
+        $gen = (int)$claim->claim_generation;
+
+        // Set remaining lease below minRemainingSeconds (10s) -> production processOperation renews lease while preserving claim_generation
+        $conn = ConnectionManager::get('default');
+        $conn->execute(
+            "UPDATE mdu_revocation_operations SET lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 2 SECOND) WHERE operation_id = 'rev-lease-prod-1'"
+        );
+        $before = TableRegistry::getTableLocator()->get('MduRevocationOperations')->find()
+            ->where(['operation_id' => 'rev-lease-prod-1'])->firstOrFail();
+
+        // Different worker cannot steal active claim
+        $stealRes = $revSvc->processOperation('rev-lease-prod-1', 'w-lease-prod-2');
+        $this->assertFalse($stealRes['claimed'] ?? true);
+
+        // With maxLeaseRenewals = 0 and short lease (< minLeaseRemainingSeconds), shared renewal budget prevents renewal and defers
+        $conn->execute(
+            "UPDATE mdu_revocation_operations SET execution_status = 'PENDING', worker_id = NULL, lease_expires_at = NULL WHERE operation_id = 'rev-lease-prod-1'"
+        );
+        \Cake\Core\Configure::write('Mdu.revocation.leaseSeconds', 5);
+        \Cake\Core\Configure::write('Mdu.revocation.minLeaseRemainingSeconds', 10);
+        \Cake\Core\Configure::write('Mdu.revocation.maxLeaseRenewals', 0);
+        try {
+            $budgetExec = new FakeEnforcementExecutor();
+            $budgetRes = (new MduRevocationService($budgetExec))->processOperation('rev-lease-prod-1', 'w-budget');
+            $this->assertSame('WAITING', $budgetRes['executionStatus']);
+            $this->assertSame([], $budgetExec->dispatchedUsernames, 'Budget exhaustion must defer before dispatch.');
+        } finally {
+            \Cake\Core\Configure::delete('Mdu.revocation.maxLeaseRenewals');
+        }
+
+        // Now with renewal budget available, worker claims with short lease (5s < 10s threshold) and renews lease during production verification/dispatch!
+        $conn->execute(
+            "UPDATE mdu_revocation_operations SET execution_status = 'PENDING', worker_id = NULL, lease_expires_at = NULL, next_retry_at = NULL WHERE operation_id = 'rev-lease-prod-1'"
+        );
+        try {
+            $exec = new FakeEnforcementExecutor();
+            $exec->ackNext = true;
+            $resOp = (new MduRevocationService($exec))->processOperation('rev-lease-prod-1', 'w-renew');
+            $this->assertSame('WAITING', $resOp['executionStatus']);
+            $this->assertSame(['lease_prod@mdu'], $exec->dispatchedUsernames);
+        } finally {
+            \Cake\Core\Configure::delete('Mdu.revocation.leaseSeconds');
+            \Cake\Core\Configure::delete('Mdu.revocation.minLeaseRemainingSeconds');
+        }
+        $after = TableRegistry::getTableLocator()->get('MduRevocationOperations')->find()
+            ->where(['operation_id' => 'rev-lease-prod-1'])->firstOrFail();
+        $this->assertGreaterThan($gen, (int)$after->claim_generation);
+        $this->assertNotSame($before->lease_expires_at, $after->lease_expires_at);
+    }
+
+    public function testTransactionRetryClassificationRollbackAndFailureHandling(): void
+    {
+        /** @var \Cake\Database\Connection $conn */
+        $conn = ConnectionManager::get('default');
+        $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+
+        // 1. Rollback-before-retry with real MariaDB mutations: attempt 1 inserts a row and throws retryable error ->
+        // attempt 1's row MUST be rolled back, and only attempt 2's row persists after commit.
+        $attempts = 0;
+        $val = MduTransactionRetry::runWithRetry($conn, static function () use (&$attempts, $conn): string {
+            $attempts++;
+            if ($attempts === 1) {
+                $conn->execute(
+                    "INSERT INTO mdu_occupancy_fences (occupancy_id, access_generation, authorization_state, created, modified)
+                     VALUES ('occ-retry-rb-1', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+                );
+                $e = new \PDOException('SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock');
+                $e->errorInfo = ['40001', 1213, 'Deadlock'];
+                throw new \RuntimeException('Wrapped deadlock', 0, $e);
+            }
+            $conn->execute(
+                "INSERT INTO mdu_occupancy_fences (occupancy_id, access_generation, authorization_state, created, modified)
+                 VALUES ('occ-retry-rb-2', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+            );
+
+            return 'ok';
+        }, 3);
+        $this->assertSame('ok', $val);
+        $this->assertSame(2, $attempts);
+        $this->assertFalse($fencesTable->exists(['occupancy_id' => 'occ-retry-rb-1']), 'Attempt 1 mutation must be rolled back before retry.');
+        $this->assertTrue($fencesTable->exists(['occupancy_id' => 'occ-retry-rb-2']), 'Attempt 2 mutation must persist after commit.');
+
+        // 2. Retry exhaustion propagates original exception after exact maxAttempts
+        $exhaustAttempts = 0;
+        try {
+            MduTransactionRetry::runWithRetry($conn, static function () use (&$exhaustAttempts): void {
+                $exhaustAttempts++;
+                $e = new \PDOException('1020 Record has changed since last read');
+                $e->errorInfo = ['HY000', 1020, 'Record has changed'];
+                throw $e;
+            }, 2);
+            $this->fail('Expected retry exhaustion to throw.');
+        } catch (\PDOException $e) {
+            $this->assertSame(2, $exhaustAttempts);
+        }
+
+        // 3. Non-retryable application exception, unique constraint violation, and invalid SQL do not retry
+        $nonRetryAttempts = 0;
+        try {
+            MduTransactionRetry::runWithRetry($conn, static function () use (&$nonRetryAttempts): void {
+                $nonRetryAttempts++;
+                throw new \RuntimeException('non-retryable');
+            }, 3);
+            $this->fail('Expected non-retryable exception.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame(1, $nonRetryAttempts);
+        }
+
+        $dupAttempts = 0;
+        try {
+            MduTransactionRetry::runWithRetry($conn, static function () use (&$dupAttempts, $conn): void {
+                $dupAttempts++;
+                $conn->execute(
+                    "INSERT INTO mdu_occupancy_fences (occupancy_id, access_generation, authorization_state, created, modified)
+                     VALUES ('occ-retry-rb-2', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+                );
+            }, 3);
+            $this->fail('Expected duplicate key exception.');
+        } catch (\Throwable $e) {
+            $this->assertSame(1, $dupAttempts, 'Unique constraint violation must not be retried.');
+        }
+
+        $badSqlAttempts = 0;
+        try {
+            MduTransactionRetry::runWithRetry($conn, static function () use (&$badSqlAttempts, $conn): void {
+                $badSqlAttempts++;
+                $conn->execute('SELECT * FROM non_existent_table_xyz');
+            }, 3);
+            $this->fail('Expected invalid SQL exception.');
+        } catch (\Throwable $e) {
+            $this->assertSame(1, $badSqlAttempts, 'Invalid SQL must not be retried.');
+        }
+
+        // 4. Invalid retry limit rejected
+        try {
+            MduTransactionRetry::runWithRetry($conn, static fn() => true, 0);
+            $this->fail('Expected InvalidArgumentException for maxAttempts=0.');
+        } catch (\InvalidArgumentException $e) {
+            $this->assertStringContainsString('maxAttempts', $e->getMessage());
+        }
+
+        // 5. Execution inside caller-owned transaction executes once without retrying
+        $nestedAttempts = 0;
+        $conn->begin();
+        try {
+            try {
+                MduTransactionRetry::runWithRetry($conn, static function () use (&$nestedAttempts): void {
+                    $nestedAttempts++;
+                    $e = new \PDOException('1213 Deadlock');
+                    $e->errorInfo = ['40001', 1213, 'Deadlock'];
+                    throw $e;
+                }, 3);
+                $this->fail('Expected nested retryable exception to propagate without retry.');
+            } catch (\PDOException $e) {
+                $this->assertSame(1, $nestedAttempts);
+            }
+        } finally {
+            if ($conn->inTransaction()) {
+                $conn->rollback();
+            }
+        }
+    }
+
+    public function testRealMariadbDeadlockRecovery(): void
+    {
+        /** @var \Cake\Database\Connection $conn */
+        $conn = ConnectionManager::get('default');
+        $cfg = $conn->config();
+        $host = (string)($cfg['host'] ?? env('MDU_TEST_DB_HOST', '127.0.0.1'));
+        $port = (int)($cfg['port'] ?? env('MDU_TEST_DB_PORT', 3306));
+        $db = (string)($cfg['database'] ?? env('MDU_TEST_DB_NAME', 'rd_test'));
+        $user = (string)($cfg['username'] ?? env('MDU_TEST_DB_USER', 'rd'));
+        $pass = (string)($cfg['password'] ?? env('MDU_TEST_DB_PASS', 'rd'));
+
+        // Seed three distinct fence rows: background worker modifies 2 rows (occ-dl-2, occ-dl-3) so InnoDB
+        // always picks the lower-weight PHP transaction (1 row) as the deadlock victim.
+        $conn->execute(
+            "INSERT INTO mdu_occupancy_fences (occupancy_id, access_generation, authorization_state, created, modified)
+             VALUES ('occ-dl-1', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)),
+                    ('occ-dl-2', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)),
+                    ('occ-dl-3', 1, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+        );
+
+        $readyFile = tempnam(sys_get_temp_dir(), 'dl_ready_');
+        $goFile = tempnam(sys_get_temp_dir(), 'dl_go_');
+        @unlink($readyFile);
+        @unlink($goFile);
+
+        // Background PHP worker holds write locks on occ-dl-2 and occ-dl-3 (higher undo weight so InnoDB picks PHP as victim),
+        // waits for goFile (created by PHP after PHP locks occ-dl-1), then requests FOR UPDATE on occ-dl-1.
+        $workerScript = sprintf(
+            '<?php
+            $pdo = new PDO("mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4", %s, %s, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+            $pdo->exec("SET SESSION innodb_lock_wait_timeout = 5");
+            $pdo->beginTransaction();
+            $pdo->exec("UPDATE mdu_occupancy_fences SET access_generation = 2 WHERE occupancy_id IN (\'occ-dl-2\', \'occ-dl-3\')");
+            file_put_contents(%s, "locked");
+            $deadline = microtime(true) + 5.0;
+            while (!file_exists(%s) && microtime(true) < $deadline) { usleep(10000); }
+            usleep(150000);
+            try {
+                $pdo->query("SELECT id FROM mdu_occupancy_fences WHERE occupancy_id = \'occ-dl-1\' FOR UPDATE")->fetchAll();
+                $pdo->commit();
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) { $pdo->rollBack(); }
+            }
+            ',
+            addslashes($host),
+            $port,
+            addslashes($db),
+            var_export($user, true),
+            var_export($pass, true),
+            var_export($readyFile, true),
+            var_export($goFile, true)
+        );
+        $scriptPath = tempnam(sys_get_temp_dir(), 'dl_worker_');
+        file_put_contents($scriptPath, $workerScript);
+        $proc = proc_open('php ' . escapeshellarg($scriptPath), [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $this->assertIsResource($proc);
+
+        $waitStart = microtime(true);
+        while (!file_exists($readyFile) && (microtime(true) - $waitStart) < 5.0) {
+            usleep(10000);
+        }
+        $this->assertFileExists($readyFile);
+
+        $attempts = 0;
+        $deadlockObserved = false;
+        try {
+            $result = MduTransactionRetry::runWithRetry($conn, static function () use (&$attempts, &$deadlockObserved, $conn, $goFile): string {
+                $attempts++;
+                // Perform a write on attempt 1 that must be rolled back when MariaDB aborts this victim transaction
+                $conn->execute("UPDATE mdu_occupancy_fences SET revocation_reason = ? WHERE occupancy_id = 'occ-dl-1'", ['attempt_' . $attempts]);
+                if ($attempts === 1) {
+                    @file_put_contents($goFile, 'go');
+                    try {
+                        $conn->execute("SELECT id FROM mdu_occupancy_fences WHERE occupancy_id = 'occ-dl-2' FOR UPDATE")->fetchAll();
+                    } catch (\Throwable $e) {
+                        if (MduTransactionRetry::isRetryableTransactionException($e)) {
+                            $deadlockObserved = true;
+                        }
+                        throw $e;
+                    }
+                } else {
+                    $conn->execute("SELECT id FROM mdu_occupancy_fences WHERE occupancy_id = 'occ-dl-2' FOR UPDATE")->fetchAll();
+                }
+
+                return 'recovered';
+            }, 3);
+            $this->assertSame('recovered', $result);
+        } finally {
+            proc_close($proc);
+            @unlink($scriptPath);
+            @unlink($readyFile);
+            @unlink($goFile);
+        }
+
+        $this->assertTrue($deadlockObserved, 'Expected real MariaDB 1213 deadlock exception on attempt 1.');
+        $this->assertSame(2, $attempts);
+        $row1 = TableRegistry::getTableLocator()->get('MduOccupancyFences')->find()->where(['occupancy_id' => 'occ-dl-1'])->firstOrFail();
+        $this->assertSame('attempt_2', (string)$row1->revocation_reason, 'Only attempt 2 mutation should remain after attempt 1 deadlock rollback.');
+    }
+
+    public function testLifecycleTransitionGuardsAndHistoricalEvidence(): void
+    {
+        $transitions = new MduLifecycleTransitions();
+        $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $t1 = new FrozenTime('2026-12-09T10:00:00Z');
+        $t2 = new FrozenTime('2026-12-09T11:00:00Z');
+
+        // 1. Repeated revokeOccupancy preserves original revocation_operation_id & revoked_at (Issue 27-C)
+        $fence = $fencesTable->newEntity([
+            'occupancy_id' => 'occ-trans-1',
+            'authorization_state' => MduLifecycleStates::OCCUPANCY_AUTHORIZED,
+            'access_generation' => 2,
+            'cloud_id' => 1,
+            'realm_id' => 1,
+        ]);
+        $transitions->revokeOccupancy($fence, 2, 'rev-orig-1', $t1);
+        $this->assertSame('rev-orig-1', (string)$fence->revocation_operation_id);
+        $this->assertSame($t1->toIso8601String(), $fence->revoked_at->toIso8601String());
+
+        $transitions->revokeOccupancy($fence, 3, 'rev-second-2', $t2);
+        $this->assertSame('rev-orig-1', (string)$fence->revocation_operation_id, 'Original revocation_operation_id must be preserved.');
+        $this->assertSame($t1->toIso8601String(), $fence->revoked_at->toIso8601String(), 'Original revoked_at must be preserved.');
+        $this->assertSame(3, (int)$fence->access_generation);
+
+        // 2. Revoked occupancy cannot be authorized or updated, nor reassigned across Cloud/Realm (Issue 27-B)
+        foreach ([
+            fn() => $transitions->authorizeOccupancy($fence, 4, 1, 1, null, 100, 1, 1),
+            fn() => $transitions->updateAuthorizedOccupancy($fence, 4, 2),
+        ] as $fn) {
+            try {
+                $fn();
+                $this->fail('Expected LogicException for revoked occupancy.');
+            } catch (\LogicException $e) {
+                $this->assertStringContainsString('revoked', strtolower($e->getMessage()));
+            }
+        }
+
+        // 3. Stale revocation generation rejected
+        $authFence = $fencesTable->newEntity([
+            'occupancy_id' => 'occ-trans-2',
+            'authorization_state' => MduLifecycleStates::OCCUPANCY_AUTHORIZED,
+            'access_generation' => 5,
+            'cloud_id' => 1,
+            'realm_id' => 1,
+        ]);
+        try {
+            $transitions->revokeOccupancy($authFence, 4, 'rev-stale', $t1);
+            $this->fail('Expected LogicException for stale revocation generation.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('stale', strtolower($e->getMessage()));
+        }
+
+        // 4. markTargetConfirmed rejects missing sessionClosed & isolationVerified (Issue 27-B)
+        $target = $targetsTable->newEntity(['status' => MduLifecycleStates::TARGET_DISCONNECT_SENT]);
+        try {
+            $transitions->markTargetConfirmed($targetsTable, $target, ['confirmed' => true, 'sessionClosed' => false, 'isolationVerified' => false], $t1);
+            $this->fail('Expected LogicException when neither sessionClosed nor isolationVerified.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('without session closure', strtolower($e->getMessage()));
+        }
+
+        // 5. completeRevocation rejects incomplete prerequisites (Issue 27-B)
+        $revOp = $revTable->newEntity([
+            'phase' => MduLifecycleStates::REVOCATION_PHASE_SESSIONS,
+            'revocation_scope' => MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE,
+            'fence_confirmed' => 1,
+            'credential_disabled' => 1,
+            'credential_absent' => 0,
+            'evidence_valid' => 1,
+        ]);
+        try {
+            $transitions->completeRevocation($revTable, $revOp, $t1, [], false);
+            $this->fail('Expected LogicException for unverified zero-target corrective revocation.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('unused-credential', strtolower($e->getMessage()));
+        }
+
+        $unconfirmedTarget = $targetsTable->newEntity(['status' => MduLifecycleStates::TARGET_DISCONNECT_SENT, 'evidence_invalidated' => 0]);
+        try {
+            $transitions->completeRevocation($revTable, $revOp, $t1, [$unconfirmedTarget], false);
+            $this->fail('Expected LogicException for unconfirmed target.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('unconfirmed', strtolower($e->getMessage()));
+        }
+
+        // 6. transitionRevocationToFailed preserves evidence_valid unless explicitly invalidated (Issue 27-C)
+        $revOpPersist = $revTable->saveOrFail($revTable->newEntity([
+            'operation_id' => 'rev-fail-ev-1',
+            'occupancy_id' => 'occ-trans-ev',
+            'access_generation' => 1,
+            'revocation_scope' => MduLifecycleStates::REVOCATION_SCOPE_TERMINAL,
+            'request_intent_hash' => str_repeat('a', 64),
+            'phase' => MduLifecycleStates::REVOCATION_PHASE_SESSIONS,
+            'execution_status' => MduLifecycleStates::REVOCATION_EXEC_RUNNING,
+            'aggregate_status' => MduLifecycleStates::REVOCATION_AGG_PENDING,
+            'evidence_valid' => 1,
+            'max_retries' => 5,
+        ]));
+        $transitions->transitionRevocationToFailed(
+            $revTable,
+            $revOpPersist,
+            'simulated_fail',
+            $t1,
+            static function ($op, string $err, FrozenTime $ts): void {
+                $op->last_error = $err;
+            }
+        );
+        $this->assertSame(1, (int)$revOpPersist->evidence_valid);
+        $this->assertSame(MduLifecycleStates::REVOCATION_EXEC_FAILED, (string)$revOpPersist->execution_status);
+    }
+
+    public function testPpskPerlAuthTrackingAndRejectionPropagation(): void
+    {
+        $hasPerlDbi = trim((string)shell_exec('perl -MDBI -e 1 >/dev/null 2>&1; echo $?')) === '0';
+        if (!$hasPerlDbi) {
+            $this->markTestSkipped('Perl DBI is not installed in this runtime.');
+        }
+
+        $ppskSvc = new MduPpskService();
+        $locator = TableRegistry::getTableLocator();
+        $conn = ConnectionManager::get('default');
+        $cfg = $conn->config();
+
+        // Seed RealmSsid, DynamicClient, Non-MDU PermanentUser, and MDU PermanentUser
+        $ssidsTable = $locator->get('RealmSsids');
+        $ssid = $ssidsTable->saveOrFail($ssidsTable->newEntity([
+            'realm_id' => $this->realmId,
+            'name' => 'MDU-Test-SSID',
+        ]));
+
+        $dcTable = $locator->get('DynamicClients');
+        $realmRow = $locator->get('Realms')->get($this->realmId);
+        $cloudId = $realmRow->cloud_id !== null ? (int)$realmRow->cloud_id : null;
+        $dc = $dcTable->saveOrFail($dcTable->newEntity([
+            'name' => 'dc-perl-test',
+            'nasidentifier' => 'ap-perl-1',
+            'calledstationid' => '',
+            'type' => 'private_psk',
+            'active' => 1,
+            'available_to_siblings' => 1,
+            'cloud_id' => $cloudId,
+            'data_limit_active' => 0,
+            'daily_data_limit_active' => 0,
+            'default_vlan' => 0,
+            'default_key' => '',
+        ]));
+        $dcrTable = $locator->get('DynamicClientRealms');
+        $dcrTable->saveOrFail($dcrTable->newEntity([
+            'dynamic_client_id' => (int)$dc->id,
+            'realm_id' => $this->realmId,
+        ]));
+
+        // 1. MDU credential
+        $mduRes = $ppskSvc->ensureActive($this->ensurePayload('op-perl-1', 'occ-perl-1', 1, 'perl_mdu@mdu', 'PerlMduSecret1'));
+        $this->assertSame(201, $mduRes['status']);
+        $mduCredRef = (string)$mduRes['body']['credentialRef'];
+        $mduPmkRow = $locator->get('RealmPmks')->find()->where(['ppsk' => 'PerlMduSecret1'])->firstOrFail();
+
+        // 2. Non-MDU credential
+        $puTable = $locator->get('PermanentUsers');
+        $puTable->saveOrFail($puTable->newEntity([
+            'username' => 'perl_nonmdu@mdu',
+            'password' => 'Pass1234',
+            'token' => '',
+            'name' => 'NonMdu',
+            'surname' => 'User',
+            'address' => '',
+            'phone' => '',
+            'email' => '',
+            'auth_type' => 'sql',
+            'active' => 1,
+            'admin_state' => 'active',
+            'realm_id' => $this->realmId,
+            'realm' => 'MDU Revocation Realm',
+            'realm_vlan_id' => $this->realmVlanId,
+            'cloud_id' => $cloudId,
+            'ppsk' => 'PerlNonMduSecret1',
+            'track_auth' => 0,
+            'track_acct' => 1,
+        ]));
+        $nonMduPmkRow = $locator->get('RealmPmks')->find()->where(['ppsk' => 'PerlNonMduSecret1'])->firstOrFail();
+
+        $ppskPlPath = ROOT . '/setup/radius/freeradius/3.0/mods-config/perl/ppsk.pl';
+        $runPerlAuth = function (string $pmkHex, string $macHex) use ($ppskPlPath, $cfg): array {
+            $dbHost = (string)($cfg['host'] ?? env('MDU_TEST_DB_HOST', '127.0.0.1'));
+            $dbPort = (int)($cfg['port'] ?? env('MDU_TEST_DB_PORT', 3306));
+            $dbName = (string)($cfg['database'] ?? env('MDU_TEST_DB_NAME', 'rd_test'));
+            $dbUser = (string)($cfg['username'] ?? env('MDU_TEST_DB_USER', 'rd'));
+            $dbPass = (string)($cfg['password'] ?? env('MDU_TEST_DB_PASS', 'rd'));
+
+            // Compute valid EAPOL MIC for zeroed Key-Frame using PMK
+            $script = <<<'PERL'
+use strict;
+use warnings;
+use Digest::HMAC_SHA1 qw(hmac_sha1);
+package radiusd;
+sub radlog { }
+package main;
+our (%RAD_REQUEST, %RAD_CHECK, %RAD_REPLY, %conf, $return);
+do $ARGV[0];
+die "Failed to load ppsk.pl: $@ $!" if $@ || $!;
+$conf{db_host} = $ARGV[1];
+$conf{db_port} = $ARGV[2];
+$conf{db_name} = $ARGV[3];
+$conf{db_user} = $ARGV[4];
+$conf{db_passwd} = $ARGV[5];
+
+my $pmk_hex = $ARGV[6];
+my $mac_hex = $ARGV[7];
+my $pmk = pack('H*', $pmk_hex);
+my $anonce = "\x01" x 32;
+my $snonce = "\x02" x 32;
+my $ap_mac = pack('H*', '001122334455');
+my $sta_mac = pack('H*', $mac_hex);
+my $ptk = PRF_512($pmk, "Pairwise key expansion", ($sta_mac lt $ap_mac ? $sta_mac : $ap_mac) . ($sta_mac lt $ap_mac ? $ap_mac : $sta_mac) . ($anonce lt $snonce ? $anonce : $snonce) . ($anonce lt $snonce ? $snonce : $anonce));
+my $kck = substr($ptk, 0, 16);
+# 17B header + 32B SNonce (at EAPOL2 offset 31..62) + 32B zero = 81B, then 16B MIC, then 2B KDL
+my $hdr_and_pad = ("\x00" x 17) . $snonce . ("\x00" x 32);
+my $mic = substr(hmac_sha1($hdr_and_pad . ("\x00" x 16) . ("\x00" x 2), $kck), 0, 16);
+my $kf = $hdr_and_pad . $mic . ("\x00" x 2);
+
+%RAD_REQUEST = (
+    'User-Name' => $mac_hex,
+    'Calling-Station-Id' => $mac_hex,
+    'Called-Station-Id' => '00-11-22-33-44-55:MDU-Test-SSID',
+    'NAS-Identifier' => 'ap-perl-1',
+    'NAS-IP-Address' => '10.80.0.1',
+    'WLAN-AKM-Suite' => 1027074,
+    'FreeRADIUS-802.1X-Anonce' => '0x' . unpack('H*', $anonce),
+    'FreeRADIUS-802.1X-EAPoL-Key-Msg' => '0x' . unpack('H*', $kf),
+);
+%RAD_CHECK = ();
+%RAD_REPLY = ();
+
+my $rc = authorize();
+print "RC=$rc\n";
+print "PW=" . ($RAD_REPLY{'Tunnel-Password'} // '') . "\n";
+print "MSG=" . ($RAD_REPLY{'Reply-Message'} // '') . "\n";
+PERL;
+
+            $tmp = tempnam(sys_get_temp_dir(), 'ppsk_test_');
+            file_put_contents($tmp, $script);
+            $cmd = sprintf(
+                'perl %s %s %s %d %s %s %s %s %s 2>&1',
+                escapeshellarg($tmp),
+                escapeshellarg($ppskPlPath),
+                escapeshellarg($dbHost),
+                $dbPort,
+                escapeshellarg($dbName),
+                escapeshellarg($dbUser),
+                escapeshellarg($dbPass),
+                escapeshellarg($pmkHex),
+                escapeshellarg($macHex)
+            );
+            $out = (string)shell_exec($cmd);
+            @unlink($tmp);
+
+            preg_match('/RC=(\d+)/', $out, $mRc);
+            preg_match('/PW=(.*)/', $out, $mPw);
+            preg_match('/MSG=(.*)/', $out, $mMsg);
+
+            return [
+                'rc' => isset($mRc[1]) ? (int)$mRc[1] : -1,
+                'pw' => trim((string)($mPw[1] ?? '')),
+                'msg' => trim((string)($mMsg[1] ?? '')),
+                'raw' => $out,
+            ];
+        };
+
+        // Case 1: Successful MDU authentication commits mdu_ppsk_auth_events row and returns RLM_MODULE_UPDATED (8)
+        $okMdu = $runPerlAuth((string)$mduPmkRow->pmk, 'aabbccddeeff');
+        $this->assertSame(8, $okMdu['rc'], $okMdu['raw']);
+        $this->assertSame('PerlMduSecret1', $okMdu['pw']);
+        $this->assertTrue($locator->get('MduPpskAuthEvents')->exists(['credential_ref' => $mduCredRef]));
+
+        // Case 2: Mandatory auth tracking persistence failure -> authorize() MUST return RLM_MODULE_REJECT (0) and strip Tunnel-Password
+        $conn->execute('DROP TRIGGER IF EXISTS tr_test_fail_mdu_auth');
+        $conn->execute("CREATE TRIGGER tr_test_fail_mdu_auth BEFORE INSERT ON mdu_ppsk_auth_events FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'simulated_auth_track_failure'");
+        try {
+            $failTrack = $runPerlAuth((string)$mduPmkRow->pmk, 'aabbccddeeff');
+            $this->assertSame(0, $failTrack['rc'], 'Auth tracking failure must propagate RLM_MODULE_REJECT (0): ' . $failTrack['raw']);
+            $this->assertSame('', $failTrack['pw']);
+            $this->assertSame('MDU authentication tracking failed', $failTrack['msg']);
+        } finally {
+            $conn->execute('DROP TRIGGER IF EXISTS tr_test_fail_mdu_auth');
+        }
+
+        // Case 3: Revoked credential -> RLM_MODULE_REJECT (0)
+        $conn->execute("UPDATE mdu_credentials SET status = 'REVOKED' WHERE credential_ref = ?", [$mduCredRef]);
+        $revokedRes = $runPerlAuth((string)$mduPmkRow->pmk, 'aabbccddeeff');
+        $this->assertSame(0, $revokedRes['rc'], $revokedRes['raw']);
+        $this->assertSame('', $revokedRes['pw']);
+
+        // Case 4: Non-MDU authentication continues working without mdu_ppsk_auth_events
+        $nonMduRes = $runPerlAuth((string)$nonMduPmkRow->pmk, '112233445566');
+        $this->assertSame(8, $nonMduRes['rc'], $nonMduRes['raw']);
+        $this->assertSame('PerlNonMduSecret1', $nonMduRes['pw']);
+    }
+
+    private function ensurePayload(string $opId, string $occId, int $gen = 1, ?string $username = null, ?string $ppsk = null): array
+    {
+        return [
+            'operationId' => $opId,
+            'occupancyId' => $occId,
+            'accessGeneration' => $gen,
+            'username' => $username ?? ('mdu_' . $occId . '_g' . $gen . '@rev-prop'),
+            'ppsk' => $ppsk ?? ('Ppsk_' . $occId . '_g' . $gen . '_secret'),
+            'realmId' => $this->realmId,
+            'realmVlanId' => $this->realmVlanId,
+            'vlan' => 2201,
+            'profileId' => $this->profileId,
+            'billingResourceVersion' => 1,
+            'accessValidUntil' => FrozenTime::now('UTC')->addHours(1)->format('Y-m-d\TH:i:s\Z'),
+            'gatewayPolicyEvidence' => [
+                'applied' => true,
+                'policyRef' => 'gw-' . $opId,
+                'appliedAt' => FrozenTime::now('UTC')->format('Y-m-d\TH:i:s\Z'),
+                'isolationVerified' => true,
+            ],
+        ];
+    }
+}
+
+class FakeEnforcementExecutor implements MduSessionEnforcementInterface
+{
+    public bool $reachable = true;
+    public bool $ackNext = true;
+    /** @var array<int,string> */
+    public array $dispatchedUsernames = [];
+
+    public function resolveEndpoint(array $target): array
+    {
+        return [
+            'reachable' => $this->reachable,
+            'deliveryMethod' => 'RADIUS_COA',
+            'endpoint' => ($target['nasipaddress'] ?? '127.0.0.1') . ':3799',
+            'reason' => $this->reachable ? null : 'ap_offline',
+        ];
+    }
+
+    public function dispatchDisconnect(array $target, array $endpoint): array
+    {
+        $this->dispatchedUsernames[] = (string)($target['username'] ?? '');
+
+        return [
+            'dispatched' => true,
+            'ack' => $this->ackNext,
+            'retryable' => !$this->ackNext,
+            'error' => $this->ackNext ? null : 'disconnect_timeout',
+        ];
+    }
+
+    public function verifyEnforcement(array $target): array
+    {
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+        if (empty($target['radacctid'])) {
+            return (new \App\Service\Mdu\RadiusDisconnectExecutor())->verifyEnforcement($target);
+        }
+        $row = $radaccts->find()->where(['radacctid' => $target['radacctid']])->first();
+        if ($row && $row->acctstoptime !== null) {
+            return [
+                'confirmed' => true,
+                'sessionClosed' => true,
+                'isolationVerified' => false,
+                'evidenceInvalidated' => false,
+                'reason' => 'radacct_acctstoptime_recorded',
+            ];
+        }
+
+        return [
+            'confirmed' => false,
+            'sessionClosed' => false,
+            'isolationVerified' => false,
+            'evidenceInvalidated' => false,
+            'reason' => 'session_still_open_in_radacct',
+        ];
+    }
+}

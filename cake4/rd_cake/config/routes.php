@@ -76,6 +76,95 @@ return static function (RouteBuilder $routes) {
         $builder->fallbacks();
     });
 
+    $routes->scope('/api/v1/ppsk', ['prefix' => 'Api/V1'], function (RouteBuilder $builder) {
+        $builder->post('/ensure-active', ['controller' => 'Ppsk', 'action' => 'ensureActive'])
+            ->setMethods(['POST']);
+        $builder->post('/replace', ['controller' => 'Ppsk', 'action' => 'replace'])
+            ->setMethods(['POST']);
+        $builder->post('/revoke', ['controller' => 'Ppsk', 'action' => 'revoke'])
+            ->setMethods(['POST']);
+        $builder->get('/operations/{operationId}', ['controller' => 'Ppsk', 'action' => 'operationStatus'])
+            ->setPass(['operationId'])
+            ->setMethods(['GET']);
+        $builder->post('/revocations/{operationId}/retry', ['controller' => 'Ppsk', 'action' => 'retryRevocation'])
+            ->setPass(['operationId'])
+            ->setMethods(['POST']);
+        $builder->get('/credentials/{credentialRef}/secret', ['controller' => 'Ppsk', 'action' => 'credentialSecret'])
+            ->setPass(['credentialRef'])
+            ->setMethods(['GET']);
+    });
+
+    $routes->scope('/api/v1/mdu', ['prefix' => 'Api/V1'], function (RouteBuilder $builder) {
+        // Clouds
+        $builder->post('/clouds/ensure', ['controller' => 'Clouds', 'action' => 'ensure'])
+            ->setMethods(['POST']);
+        $builder->get('/clouds/by-external/{externalEntityId}', ['controller' => 'Clouds', 'action' => 'byExternal'])
+            ->setPass(['externalEntityId'])
+            ->setMethods(['GET']);
+        $builder->get('/clouds/{cloudId}', ['controller' => 'Clouds', 'action' => 'view'])
+            ->setPass(['cloudId'])
+            ->setMethods(['GET']);
+        $builder->connect('/clouds/{cloudId}', ['controller' => 'Clouds', 'action' => 'edit'])
+            ->setPass(['cloudId'])
+            ->setMethods(['PATCH', 'PUT']);
+        $builder->delete('/clouds/{cloudId}', ['controller' => 'Clouds', 'action' => 'delete'])
+            ->setPass(['cloudId'])
+            ->setMethods(['DELETE']);
+
+        // Realms & Realm prerequisites
+        $builder->post('/realms/ensure', ['controller' => 'Realms', 'action' => 'ensure'])
+            ->setMethods(['POST']);
+        $builder->get('/clouds/{cloudId}/realms', ['controller' => 'Realms', 'action' => 'indexByCloud'])
+            ->setPass(['cloudId'])
+            ->setMethods(['GET']);
+        $builder->get('/realms/{realmId}', ['controller' => 'Realms', 'action' => 'view'])
+            ->setPass(['realmId'])
+            ->setMethods(['GET']);
+        $builder->connect('/realms/{realmId}', ['controller' => 'Realms', 'action' => 'edit'])
+            ->setPass(['realmId'])
+            ->setMethods(['PATCH', 'PUT']);
+        $builder->delete('/realms/{realmId}', ['controller' => 'Realms', 'action' => 'delete'])
+            ->setPass(['realmId'])
+            ->setMethods(['DELETE']);
+        $builder->post('/realms/{realmId}/ssids', ['controller' => 'Realms', 'action' => 'ensureSsid'])
+            ->setPass(['realmId'])
+            ->setMethods(['POST']);
+        $builder->post('/realms/{realmId}/vlans', ['controller' => 'Realms', 'action' => 'ensureVlan'])
+            ->setPass(['realmId'])
+            ->setMethods(['POST']);
+
+        // Property NAS registrations
+        $builder->post('/nas/register', ['controller' => 'Nas', 'action' => 'register'])
+            ->setMethods(['POST']);
+        $builder->post('/nas/sync/retry', ['controller' => 'Nas', 'action' => 'retrySync'])
+            ->setMethods(['POST']);
+        $builder->get('/clouds/{cloudId}/nas', ['controller' => 'Nas', 'action' => 'indexByCloud'])
+            ->setPass(['cloudId'])
+            ->setMethods(['GET']);
+        $builder->get('/nas/{nasId}', ['controller' => 'Nas', 'action' => 'view'])
+            ->setPass(['nasId'])
+            ->setMethods(['GET']);
+        $builder->connect('/nas/{nasId}', ['controller' => 'Nas', 'action' => 'edit'])
+            ->setPass(['nasId'])
+            ->setMethods(['PATCH', 'PUT']);
+        $builder->delete('/nas/{nasId}', ['controller' => 'Nas', 'action' => 'delete'])
+            ->setPass(['nasId'])
+            ->setMethods(['DELETE']);
+
+        // Dynamic Clients
+        $builder->post('/dynamic-clients/register', ['controller' => 'DynamicClients', 'action' => 'register'])
+            ->setMethods(['POST']);
+        $builder->get('/dynamic-clients/by-nas-identifier/{nasIdentifier}', ['controller' => 'DynamicClients', 'action' => 'byNasIdentifier'])
+            ->setPass(['nasIdentifier'])
+            ->setMethods(['GET']);
+        $builder->connect('/dynamic-clients/{dynamicClientId}', ['controller' => 'DynamicClients', 'action' => 'edit'])
+            ->setPass(['dynamicClientId'])
+            ->setMethods(['PATCH', 'PUT']);
+        $builder->delete('/dynamic-clients/{dynamicClientId}', ['controller' => 'DynamicClients', 'action' => 'delete'])
+            ->setPass(['dynamicClientId'])
+            ->setMethods(['DELETE']);
+    });
+
     /*
      * If you need a different set of middleware or none at all,
      * open new scope and define routes there.

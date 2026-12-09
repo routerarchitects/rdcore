@@ -55,6 +55,14 @@ required|core|0|required/8.110_add_mac_address_field.sql|permanent_user_mac
 required|core|0|required/8.111_add_topup_enhancements.sql|topup_enhancements
 required|core|0|required/8.112_add_import_failures.sql|import_failures
 required|core|0|required/8.113_add_columns_to_hardware.sql|hardware_lans
+required|core|0|required/8.114_add_mdu_ppsk_lifecycle.sql|mdu_ppsk_lifecycle
+required|core|0|required/8.115_add_mdu_radius_provisioning.sql|mdu_radius_provisioning
+required|core|0|required/8.116_add_mdu_nas_runtime_syncs.sql|mdu_nas_runtime_syncs
+required|core|0|required/8.117_remove_dynamic_client_default_key.sql|mdu_dynamic_client_default_key
+required|core|0|required/8.118_add_mdu_nas_sync_generation.sql|mdu_nas_sync_generation
+required|core|0|required/8.119_add_mdu_historical_cloud_ownership.sql|mdu_historical_cloud_ownership
+required|core|0|required/8.120_add_mdu_revocation_evidence_revision.sql|mdu_revocation_evidence_revision
+required|core|0|required/8.121_add_mdu_ppsk_auth_events.sql|mdu_ppsk_auth_events
 optional|client_id_columns|0|optional/2.001_add_client_id_columns.sql|client_id_columns
 sharding|sharding|0|sharding/9.001_add_group_id_for_sharding.sql|sharding_columns
 sharding|sharding|0|sharding/9.002_adjust_radacct_triggers.sql|sharding_triggers

@@ -346,6 +346,54 @@ verify_migration() {
               WHERE table_schema='$(sql_escape "$DB_NAME")' AND table_name='hardwares'
                 AND column_name IN ('lan_2','lan_3','lan_4','wan')") == 4 ]]
             ;;
+        mdu_ppsk_lifecycle)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.tables
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name IN ('mdu_service_clients','mdu_occupancy_fences','mdu_credentials','mdu_ppsk_operations','mdu_revocation_operations','mdu_revocation_targets')") == 6 ]]
+            ;;
+        mdu_radius_provisioning)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND ((table_name='clouds' AND column_name='external_entity_id')
+                  OR (table_name='realms' AND column_name='external_reference')
+                  OR (table_name='nas' AND column_name='active')
+                  OR (table_name='dynamic_clients' AND column_name='nasidentifier_unique'))") == 4 ]]
+            ;;
+        mdu_nas_runtime_syncs)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.tables
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='mdu_nas_runtime_syncs'") == 1 ]]
+            ;;
+        mdu_nas_sync_generation)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='mdu_nas_runtime_syncs'
+                AND column_name='sync_generation'") == 1 ]]
+            ;;
+        mdu_historical_cloud_ownership)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND ((table_name='mdu_ppsk_operations' AND column_name='cloud_id')
+                  OR (table_name='mdu_occupancy_fences' AND column_name='cloud_id'))") == 2 ]]
+            ;;
+        mdu_dynamic_client_default_key)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='dynamic_clients'
+                AND column_name='default_key'
+                AND COALESCE(COLUMN_DEFAULT, '__NULL__') IN (CONCAT(CHAR(39), CHAR(39)), '')") == 1 ]]
+            ;;
+        mdu_revocation_evidence_revision)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='mdu_revocation_targets'
+                AND column_name='evidence_revision'") == 1 ]]
+            ;;
+        mdu_ppsk_auth_events)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.tables
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='mdu_ppsk_auth_events'") == 1 ]]
+            ;;
         *) echo "Unknown migration verifier: $1" >&2; return 1 ;;
     esac
 }
