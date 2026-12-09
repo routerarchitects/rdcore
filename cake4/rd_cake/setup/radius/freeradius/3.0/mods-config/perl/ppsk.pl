@@ -732,45 +732,94 @@ sub formulate_reply{
         my $nas_ip = $RAD_REQUEST{'NAS-IP-Address'} // '';
         my $called_station = $RAD_REQUEST{'Called-Station-Id'} // '';
 
-        my $stmt_auth_track = $dbh->prepare(q{
-            INSERT INTO mdu_ppsk_auth_events
-                (credential_ref, occupancy_id, cloud_id, realm_id, username,
-                 callingstationid, nasidentifier, nasipaddress, calledstationid,
-                 authdate, created, modified)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-            ON DUPLICATE KEY UPDATE
-                authdate = VALUES(authdate),
-                calledstationid = VALUES(calledstationid),
-                modified = VALUES(modified)
-        });
-        $stmt_auth_track->execute(
-            $row->{'credential_ref'},
-            $row->{'occupancy_id'},
-            $row->{'mdu_cloud_id'},
-            $row->{'mdu_realm_id'},
-            $row->{'username'},
-            $mac_norm,
-            $nas_ident,
-            $nas_ip,
-            $called_station
-        );
+        my $mdu_reject_reason;
+        eval {
+            $dbh->begin_work();
 
-        # Re-verify credential & fence remain active/authorized after recording auth event
-        # to close the concurrent authentication vs revocation race.
-        my $stmt_recheck = $dbh->prepare(q{
-            SELECT c.status, f.authorization_state
-            FROM mdu_credentials c
-            INNER JOIN mdu_occupancy_fences f ON f.occupancy_id = c.occupancy_id
-            WHERE c.credential_ref = ?
-            LIMIT 1
-        });
-        $stmt_recheck->execute($row->{'credential_ref'});
-        my $state_row = $stmt_recheck->fetchrow_hashref();
-        if(!$state_row || ($state_row->{'status'} // '') ne 'ACTIVE' || ($state_row->{'authorization_state'} // '') ne 'AUTHORIZED'){
+            # Lock in the same order as MduPpskService / MduRevocationService:
+            # occupancy fence -> credential -> permanent_user
+            my $stmt_fence_lock = $dbh->prepare(q{
+                SELECT occupancy_id, authorization_state, active_credential_id, cloud_id, realm_id
+                FROM mdu_occupancy_fences
+                WHERE occupancy_id = ?
+                FOR UPDATE
+            });
+            $stmt_fence_lock->execute($row->{'occupancy_id'});
+            my $fence_row = $stmt_fence_lock->fetchrow_hashref();
+
+            my $stmt_cred_lock = $dbh->prepare(q{
+                SELECT id, credential_ref, occupancy_id, realm_id, permanent_user_id, status
+                FROM mdu_credentials
+                WHERE credential_ref = ?
+                FOR UPDATE
+            });
+            $stmt_cred_lock->execute($row->{'credential_ref'});
+            my $cred_row = $stmt_cred_lock->fetchrow_hashref();
+
+            my $stmt_pu_lock = $dbh->prepare(q{
+                SELECT id, active
+                FROM permanent_users
+                WHERE id = ?
+                FOR UPDATE
+            });
+            $stmt_pu_lock->execute($row->{'id'});
+            my $pu_row = $stmt_pu_lock->fetchrow_hashref();
+
+            if (
+                !$fence_row
+                || !$cred_row
+                || !$pu_row
+                || ($fence_row->{'authorization_state'} // '') ne 'AUTHORIZED'
+                || ($cred_row->{'status'} // '') ne 'ACTIVE'
+                || ($cred_row->{'occupancy_id'} // '') ne ($fence_row->{'occupancy_id'} // '')
+                || !defined $fence_row->{'active_credential_id'}
+                || ($fence_row->{'active_credential_id'} + 0) != ($cred_row->{'id'} + 0)
+                || ($pu_row->{'active'} // 0) != 1
+            ) {
+                $dbh->rollback();
+                $mdu_reject_reason = "MDU credential revoked during authentication";
+            } else {
+                my $stmt_auth_track = $dbh->prepare(q{
+                    INSERT INTO mdu_ppsk_auth_events
+                        (credential_ref, occupancy_id, cloud_id, realm_id, username,
+                         callingstationid, nasidentifier, nasipaddress, calledstationid,
+                         authdate, created, modified)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                    ON DUPLICATE KEY UPDATE
+                        authdate = VALUES(authdate),
+                        calledstationid = VALUES(calledstationid),
+                        modified = VALUES(modified)
+                });
+                $stmt_auth_track->execute(
+                    $cred_row->{'credential_ref'},
+                    $fence_row->{'occupancy_id'},
+                    $fence_row->{'cloud_id'},
+                    $cred_row->{'realm_id'},
+                    $row->{'username'},
+                    $mac_norm,
+                    $nas_ident,
+                    $nas_ip,
+                    $called_station
+                );
+
+                $dbh->commit();
+            }
+        };
+        if ($@) {
+            my $err = $@;
+            eval { $dbh->rollback(); };
+            &radiusd::radlog(RAD_LOG_ERROR, "MDU auth event tracking failed: $err");
+            $mdu_reject_reason = "MDU authentication tracking failed";
+        }
+
+        if (defined $mdu_reject_reason) {
             delete $RAD_REPLY{'Tunnel-Password'};
-            $RAD_REPLY{'Reply-Message'} = "MDU credential revoked during authentication";
-            $return = RLM_MODULE_REJECT;
-            return;
+            delete $RAD_REPLY{'Tunnel-Private-Group-ID'};
+            delete $RAD_REPLY{'Tunnel-Type'};
+            delete $RAD_REPLY{'Tunnel-Medium-Type'};
+            delete $RAD_CHECK{'Simultaneous-Use'};
+            $RAD_REPLY{'Reply-Message'} = $mdu_reject_reason;
+            return RLM_MODULE_REJECT;
         }
     }
 }

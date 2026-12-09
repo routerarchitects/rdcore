@@ -177,7 +177,7 @@ class MduCascadeDeletionHelper
      *
      * @return array{disabledDynamicClientIds:int[],preservedCrossCloudDynamicClientIds:int[],deletedBindingsCount:int}
      */
-    public function handleDynamicClientsForDeletedRealms($conn, array $deletingRealmIds, ?int $deletingCloudId = null): array
+    public function handleDynamicClientsForDeletedRealms(array $deletingRealmIds, ?int $deletingCloudId = null): array
     {
         $deletingRealmIds = array_values(array_unique(array_filter(array_map('intval', $deletingRealmIds), static fn(int $v): bool => $v > 0)));
         if ($deletingRealmIds === []) {
@@ -277,7 +277,7 @@ class MduCascadeDeletionHelper
             'deletedBindingsCount' => 0,
         ];
         if (!$dynamicClientsAlreadyHandled) {
-            $dcImpact = $this->handleDynamicClientsForDeletedRealms($conn, [$realmId], $deletingCloudId);
+            $dcImpact = $this->handleDynamicClientsForDeletedRealms([$realmId], $deletingCloudId);
         }
 
         $deletedPermanentUsers = $this->deleteEntitiesWithCallbacks($locator->get('PermanentUsers'), ['PermanentUsers.realm_id' => $realmId], true);
@@ -358,7 +358,7 @@ class MduCascadeDeletionHelper
         }
 
         // Safely update cross-Cloud Dynamic Clients referencing these Realms before removing bindings
-        $dcImpact = $this->handleDynamicClientsForDeletedRealms($conn, $realmIds, $cloudId);
+        $dcImpact = $this->handleDynamicClientsForDeletedRealms($realmIds, $cloudId);
 
         // Lock and delete all Dynamic Clients owned by this Cloud
         $ownedDcs = $dcTable->find()
@@ -405,11 +405,11 @@ class MduCascadeDeletionHelper
                 continue;
             }
             if ($extraTable === 'ap_profiles') {
-                $this->deleteCloudEntitiesViaOrmOrSql($conn, $locator, 'ApProfiles', 'ap_profiles', $cloudId);
+                $this->deleteCloudEntitiesViaOrm($locator, 'ApProfiles', $cloudId);
                 continue;
             }
             if ($extraTable === 'meshes') {
-                $this->deleteCloudEntitiesViaOrmOrSql($conn, $locator, 'Meshes', 'meshes', $cloudId);
+                $this->deleteCloudEntitiesViaOrm($locator, 'Meshes', $cloudId);
                 continue;
             }
             $conn->execute("DELETE FROM `$extraTable` WHERE cloud_id = :cloud_id", ['cloud_id' => $cloudId]);
@@ -461,7 +461,7 @@ class MduCascadeDeletionHelper
         return $count;
     }
 
-    private function deleteCloudEntitiesViaOrmOrSql($conn, $locator, string $alias, string $rawTable, int $cloudId): void
+    private function deleteCloudEntitiesViaOrm($locator, string $alias, int $cloudId): void
     {
         $table = $locator->get($alias);
         $entities = $table->find()->where([$alias . '.cloud_id' => $cloudId])->all()->toList();

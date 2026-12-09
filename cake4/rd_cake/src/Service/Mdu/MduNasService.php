@@ -55,7 +55,7 @@ class MduNasService
 
         $ipLock = $this->acquireIpLock($conn, $publicIp);
         try {
-            $txResult = $this->runSerializableNasTransaction($conn, function () use (
+            $txResult = MduTransactionRetry::runWithRetry($conn, function () use (
                 $conn,
                 $cloudsTable,
                 $nasTable,
@@ -260,7 +260,7 @@ class MduNasService
 
         $ipLock = $requestedIp !== null ? $this->acquireIpLock($conn, $requestedIp) : null;
         try {
-            $txResult = $this->runSerializableNasTransaction($conn, function () use (
+            $txResult = MduTransactionRetry::runWithRetry($conn, function () use (
                 $conn,
                 $nasTable,
                 $nasId,
@@ -365,7 +365,7 @@ class MduNasService
         $nasTable = $locator->get('Nas');
         $conn = ConnectionManager::get('default');
 
-        $txResult = $this->runSerializableNasTransaction($conn, function () use ($conn, $nasTable, $nasId, $client) {
+        $txResult = MduTransactionRetry::runWithRetry($conn, function () use ($conn, $nasTable, $nasId, $client) {
             $entity = $nasTable->find()
                 ->where(['Nas.id' => $nasId])
                 ->epilog('FOR UPDATE')
@@ -772,28 +772,6 @@ class MduNasService
         }
 
         return ['status' => $okStatus, 'body' => $body];
-    }
-
-    private function runSerializableNasTransaction($conn, callable $fn, int $maxAttempts = 3)
-    {
-        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
-            try {
-                return $conn->transactional($fn);
-            } catch (\PDOException $e) {
-                $sqlState = (string)($e->errorInfo[0] ?? $e->getCode());
-                $driverCode = (int)($e->errorInfo[1] ?? 0);
-                $retryable = $sqlState === '40001'
-                    || $driverCode === 1020
-                    || $driverCode === 1213
-                    || str_contains($e->getMessage(), '1020 Record has changed')
-                    || str_contains($e->getMessage(), '1213 Deadlock');
-                if (!$retryable || $attempt >= $maxAttempts) {
-                    throw $e;
-                }
-            }
-        }
-
-        return $conn->transactional($fn);
     }
 
     private function acquireIpLock($conn, string $ip): string

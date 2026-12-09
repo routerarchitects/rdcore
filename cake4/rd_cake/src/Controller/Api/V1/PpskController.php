@@ -33,7 +33,7 @@ class PpskController extends AppController
 
         $this->serviceAuth = new MduServiceAuth();
         $this->ppskService = new MduPpskService();
-        $this->revocationService = new MduRevocationService(null, null, $this->ppskService);
+        $this->revocationService = new MduRevocationService();
     }
 
     public function ensureActive(): Response

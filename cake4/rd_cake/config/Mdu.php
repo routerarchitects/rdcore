@@ -32,8 +32,9 @@ return [
             'coaTimeoutSeconds' => (int)env('RADIUSDESK_COA_TIMEOUT_SECONDS', 3),
             'coaRetries' => (int)env('RADIUSDESK_COA_RETRIES', 2),
             'defaultCoaPort' => (int)env('RADIUSDESK_COA_DEFAULT_PORT', 3799),
+            // Mandatory FreeRADIUS authentication tracking in mdu_ppsk_auth_events is enforced from initial deployment.
+            'mandatoryAuthTrackingEnabled' => filter_var(env('RADIUSDESK_MDU_MANDATORY_AUTH_TRACKING', 'true'), FILTER_VALIDATE_BOOLEAN),
             // Disconnect-ACK alone is never sufficient proof of isolation without session stop or verified isolation.
-            'requireSessionStopAfterAck' => true,
             // Optional OWPROV topology/disconnect endpoint when conditional discovery/delivery is enabled.
             'owprovBaseUrl' => env('RADIUSDESK_OWPROV_BASE_URL', ''),
             'owprovToken' => env('RADIUSDESK_OWPROV_TOKEN', ''),

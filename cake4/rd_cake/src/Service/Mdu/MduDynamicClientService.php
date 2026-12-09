@@ -41,7 +41,7 @@ class MduDynamicClientService
         $conn = ConnectionManager::get('default');
 
         try {
-            return $this->runSerializableTransaction($conn, function () use (
+            return MduTransactionRetry::runWithRetry($conn, function () use (
                 $cloudsTable,
                 $realmsTable,
                 $dcTable,
@@ -259,7 +259,7 @@ class MduDynamicClientService
         $cloudIdToLock = (int)$dcPreview->cloud_id;
 
         try {
-            return $this->runSerializableTransaction($conn, function () use (
+            return MduTransactionRetry::runWithRetry($conn, function () use (
                 $cloudsTable,
                 $realmsTable,
                 $dcTable,
@@ -951,28 +951,6 @@ class MduDynamicClientService
         }
 
         return true;
-    }
-
-    private function runSerializableTransaction($conn, callable $fn, int $maxAttempts = 3)
-    {
-        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
-            try {
-                return $conn->transactional($fn);
-            } catch (PDOException $e) {
-                $sqlState = (string)($e->errorInfo[0] ?? $e->getCode());
-                $driverCode = (int)($e->errorInfo[1] ?? 0);
-                $retryable = $sqlState === '40001'
-                    || $driverCode === 1020
-                    || $driverCode === 1213
-                    || str_contains($e->getMessage(), '1020 Record has changed')
-                    || str_contains($e->getMessage(), '1213 Deadlock');
-                if (!$retryable || $attempt >= $maxAttempts) {
-                    throw $e;
-                }
-            }
-        }
-
-        return $conn->transactional($fn);
     }
 
     private function error(int $status, string $code, string $message, array $details = []): array

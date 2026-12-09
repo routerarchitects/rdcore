@@ -47,7 +47,7 @@ class MduRealmService
         $conn = ConnectionManager::get('default');
 
         try {
-            return $this->runSerializableTransaction($conn, function () use ($locator, $clouds, $realms, $cloudId, $name, $externalReference, $payload) {
+            return MduTransactionRetry::runWithRetry($conn, function () use ($locator, $clouds, $realms, $cloudId, $name, $externalReference, $payload) {
                 // Level 1 lock: parent Cloud (serialized with deleteCloud)
                 $lockedCloud = $clouds->find()
                     ->where(['Clouds.id' => $cloudId])
@@ -264,7 +264,7 @@ class MduRealmService
         $realms = $locator->get('Realms');
         $conn = ConnectionManager::get('default');
 
-        return $this->runSerializableTransaction($conn, function () use ($conn, $realms, $realmId, $client) {
+        return MduTransactionRetry::runWithRetry($conn, function () use ($conn, $realms, $realmId, $client) {
             $entity = $realms->find()
                 ->where(['Realms.id' => $realmId])
                 ->epilog('FOR UPDATE')
@@ -323,7 +323,7 @@ class MduRealmService
         $ssids = $locator->get('RealmSsids');
         $conn = ConnectionManager::get('default');
 
-        return $this->runSerializableTransaction($conn, function () use ($realms, $ssids, $realmId, $ssidName, $payload, $client) {
+        return MduTransactionRetry::runWithRetry($conn, function () use ($realms, $ssids, $realmId, $ssidName, $payload, $client) {
             $realm = $realms->find()->where(['Realms.id' => $realmId])->epilog('FOR UPDATE')->first();
             if (!$realm) {
                 return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
@@ -371,7 +371,7 @@ class MduRealmService
         $vlans = $locator->get('RealmVlans');
         $conn = ConnectionManager::get('default');
 
-        return $this->runSerializableTransaction($conn, function () use ($realms, $vlans, $realmId, $vlan, $payload, $client) {
+        return MduTransactionRetry::runWithRetry($conn, function () use ($realms, $vlans, $realmId, $vlan, $payload, $client) {
             $realm = $realms->find()->where(['Realms.id' => $realmId])->epilog('FOR UPDATE')->first();
             if (!$realm) {
                 return $this->error(404, 'REALM_NOT_FOUND', 'Realm not found.');
@@ -452,28 +452,6 @@ class MduRealmService
         }
 
         return $out;
-    }
-
-    private function runSerializableTransaction($conn, callable $fn, int $maxAttempts = 3)
-    {
-        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
-            try {
-                return $conn->transactional($fn);
-            } catch (\PDOException $e) {
-                $sqlState = (string)($e->errorInfo[0] ?? $e->getCode());
-                $driverCode = (int)($e->errorInfo[1] ?? 0);
-                $retryable = $sqlState === '40001'
-                    || $driverCode === 1020
-                    || $driverCode === 1213
-                    || str_contains($e->getMessage(), '1020 Record has changed')
-                    || str_contains($e->getMessage(), '1213 Deadlock');
-                if (!$retryable || $attempt >= $maxAttempts) {
-                    throw $e;
-                }
-            }
-        }
-
-        return $conn->transactional($fn);
     }
 
     private function isDuplicateConstraintException(Throwable $e): bool

@@ -20,17 +20,29 @@ use Throwable;
 class MduRevocationService
 {
     private MduSecretCipher $cipher;
-    private MduPpskService $ppskService;
     private MduSessionEnforcementInterface $executor;
+    private MduDatabaseClock $clock;
+    private MduOccupancyFenceManager $fenceManager;
+    private MduCredentialLifecycle $credentialLifecycle;
+    private MduLifecycleStatusFormatter $statusFormatter;
+    private MduLifecycleTransitions $transitions;
 
     public function __construct(
         ?MduSessionEnforcementInterface $executor = null,
         ?MduSecretCipher $cipher = null,
-        ?MduPpskService $ppskService = null
+        ?MduDatabaseClock $clock = null,
+        ?MduOccupancyFenceManager $fenceManager = null,
+        ?MduCredentialLifecycle $credentialLifecycle = null,
+        ?MduLifecycleStatusFormatter $statusFormatter = null,
+        ?MduLifecycleTransitions $transitions = null
     ) {
         $this->cipher = $cipher ?? new MduSecretCipher();
-        $this->ppskService = $ppskService ?? new MduPpskService($this->cipher);
         $this->executor = $executor ?? new RadiusDisconnectExecutor();
+        $this->clock = $clock ?? new MduDatabaseClock();
+        $this->fenceManager = $fenceManager ?? new MduOccupancyFenceManager();
+        $this->credentialLifecycle = $credentialLifecycle ?? new MduCredentialLifecycle();
+        $this->statusFormatter = $statusFormatter ?? new MduLifecycleStatusFormatter();
+        $this->transitions = $transitions ?? new MduLifecycleTransitions();
     }
 
     /**
@@ -96,13 +108,13 @@ class MduRevocationService
 
                 return [
                     'status' => $existing->aggregate_status === 'COMPLETED' ? 200 : 202,
-                    'body' => $this->ppskService->formatRevocationStatusResponse($existing, $fence, false),
+                    'body' => $this->statusFormatter->formatRevocationStatusResponse($existing, $fence, false),
                 ];
             }
 
             // Reject stale-generation terminal revocation against a newer nonterminal occupancy authorization.
             if ($input['scope'] === 'TERMINAL_OCCUPANCY') {
-                $this->ppskService->acquireOccupancyFenceLock($conn, $input['occupancyId']);
+                $this->fenceManager->ensureAndLock($conn, $input['occupancyId']);
                 $lockedFence = $fencesTable->find()
                     ->where(['occupancy_id' => $input['occupancyId']])
                     ->epilog('FOR UPDATE')
@@ -137,7 +149,7 @@ class MduRevocationService
 
                     return [
                         'status' => $existingAfterLock->aggregate_status === 'COMPLETED' ? 200 : 202,
-                        'body' => $this->ppskService->formatRevocationStatusResponse($existingAfterLock, $afterLockFence, false),
+                        'body' => $this->statusFormatter->formatRevocationStatusResponse($existingAfterLock, $afterLockFence, false),
                     ];
                 }
 
@@ -222,7 +234,7 @@ class MduRevocationService
 
                     return [
                         'status' => $raced->aggregate_status === 'COMPLETED' ? 200 : 202,
-                        'body' => $this->ppskService->formatRevocationStatusResponse($raced, $fence, false),
+                        'body' => $this->statusFormatter->formatRevocationStatusResponse($raced, $fence, false),
                     ];
                 }
             }
@@ -242,7 +254,7 @@ class MduRevocationService
 
         return [
             'status' => 202,
-            'body' => $this->ppskService->formatRevocationStatusResponse($reloaded, $fence, false),
+            'body' => $this->statusFormatter->formatRevocationStatusResponse($reloaded, $fence, false),
         ];
     }
 
@@ -308,12 +320,12 @@ class MduRevocationService
 
                 return [
                     'status' => 200,
-                    'body' => $this->ppskService->formatRevocationStatusResponse($revOp, $fence, false),
+                    'body' => $this->statusFormatter->formatRevocationStatusResponse($revOp, $fence, false),
                 ];
             }
 
             if ($revOp->execution_status === 'RUNNING') {
-                $now = $this->ppskService->authoritativeNow($conn);
+                $now = $this->clock->now($conn);
                 if ($revOp->lease_expires_at instanceof FrozenTime && $revOp->lease_expires_at > $now) {
                     $conn->rollback();
 
@@ -344,7 +356,7 @@ class MduRevocationService
 
             return [
                 'status' => 202,
-                'body' => $this->ppskService->formatRevocationStatusResponse($reloaded, $fence, false),
+                'body' => $this->statusFormatter->formatRevocationStatusResponse($reloaded, $fence, false),
             ];
         } catch (Throwable $e) {
             if ($conn->inTransaction()) {
@@ -363,7 +375,7 @@ class MduRevocationService
     {
         /** @var Connection $conn */
         $conn = ConnectionManager::get('default');
-        $now = $this->ppskService->authoritativeNow($conn);
+        $now = $this->clock->now($conn);
         $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
 
         $candidates = $revTable->find()
@@ -448,96 +460,6 @@ class MduRevocationService
     }
 
     /**
-     * Re-open/invalidate coverage when an AP reconnects or topology/isolation evidence changes.
-     */
-    public function invalidateCoverageForNas(
-        string $nasIdentifier,
-        string $nasIp = '',
-        string $reason = 'nas_reconnect_or_topology_change'
-    ): int {
-        $locator = TableRegistry::getTableLocator();
-        $targetsTable = $locator->get('MduRevocationTargets');
-        $revTable = $locator->get('MduRevocationOperations');
-
-        $or = [];
-        if ($nasIdentifier !== '') {
-            $or[] = ['nasidentifier' => $nasIdentifier];
-        }
-        if ($nasIp !== '') {
-            $or[] = ['nasipaddress' => $nasIp];
-        }
-        if ($or === []) {
-            return 0;
-        }
-
-        $affectedOpIds = $targetsTable->find()
-            ->select(['revocation_operation_id'])
-            ->distinct(['revocation_operation_id'])
-            ->where(['OR' => $or])
-            ->all()
-            ->extract('revocation_operation_id')
-            ->toList();
-
-        if ($affectedOpIds === []) {
-            return 0;
-        }
-
-        $reopened = 0;
-        /** @var Connection $conn */
-        $conn = ConnectionManager::get('default');
-        foreach ($affectedOpIds as $opId) {
-            $conn->begin();
-            try {
-                $op = $revTable->find()->where(['operation_id' => $opId])->epilog('FOR UPDATE')->first();
-                if (!$op) {
-                    $conn->rollback();
-                    continue;
-                }
-
-                // Lock matching unconfirmed targets in ascending ID order under parent lock.
-                $matchingTargets = $targetsTable->find()
-                    ->where(['revocation_operation_id' => $opId, 'OR' => $or, 'status !=' => 'CONFIRMED'])
-                    ->order(['id' => 'ASC'])
-                    ->epilog('FOR UPDATE')
-                    ->all()
-                    ->toList();
-
-                foreach ($matchingTargets as $mt) {
-                    $mt->evidence_invalidated = 1;
-                    $mt->evidence_revision = (int)$mt->evidence_revision + 1;
-                    $mt->last_error = $reason;
-                    $targetsTable->saveOrFail($mt);
-                }
-
-                if ($op->execution_status === 'WAITING' || $op->execution_status === 'RETRY_PENDING') {
-                    $op->execution_status = 'PENDING';
-                    $op->next_retry_at = null;
-                    $revTable->saveOrFail($op);
-                    $reopened++;
-                } elseif ($op->phase === 'COMPLETED' && $this->discoverOpenSessionsForRevocationLocked($conn, $op) > 0) {
-                    // Newly discovered or unclosed sessions invalidate previous completion without clearing fence.
-                    $op->phase = 'REVOKING_SESSIONS';
-                    $op->execution_status = 'PENDING';
-                    $op->aggregate_status = 'PENDING';
-                    $op->evidence_valid = 0;
-                    $op->next_retry_at = null;
-                    $op->last_error = $reason;
-                    $revTable->saveOrFail($op);
-                    $reopened++;
-                }
-                $conn->commit();
-            } catch (Throwable $e) {
-                if ($conn->inTransaction()) {
-                    $conn->rollback();
-                }
-                throw $e;
-            }
-        }
-
-        return $reopened;
-    }
-
-    /**
      * Atomically lock the parent revocation operation, validate active worker
      * ownership, claim generation, non-expired lease (strictly > authoritative UTC
      * time), and optional phase constraints, then execute the DB mutation callback.
@@ -562,7 +484,7 @@ class MduRevocationService
                 ->where(['operation_id' => $operationId])
                 ->epilog('FOR UPDATE')
                 ->first();
-            $now = $this->ppskService->authoritativeNow($conn);
+            $now = $this->clock->now($conn);
 
             if (!$this->isClaimValid($lockedOp, $workerId, $claimGen, $now)) {
                 $conn->rollback();
@@ -592,31 +514,32 @@ class MduRevocationService
     }
 
     /**
-     * Bounded worker lease renewal preserving current claim_generation.
-     * Fails closed if the worker has expired or been superseded.
+     * Renew the worker lease on the already-locked operation when remaining duration
+     * falls below the configured threshold, respecting per-pass renewal and duration limits.
      */
-    public function renewWorkerLease(
-        string $operationId,
-        string $workerId,
-        int $claimGen,
-        ?int $leaseSeconds = null
+    private function renewLeaseIfRequiredLocked(
+        $revTable,
+        $lockedOp,
+        FrozenTime $now,
+        int $leaseSeconds,
+        int $minRemainingSeconds,
+        int &$renewalsUsed,
+        int $maxRenewals,
+        int $passStartedAt,
+        int $maxPassSeconds
     ): bool {
-        $effectiveSeconds = max(5, $leaseSeconds ?? (int)Configure::read('Mdu.revocation.leaseSeconds', 60));
-        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $remaining = $lockedOp->lease_expires_at->getTimestamp() - $now->getTimestamp();
+        if ($remaining >= $minRemainingSeconds) {
+            return true;
+        }
+        if ($renewalsUsed >= $maxRenewals || (time() - $passStartedAt) >= $maxPassSeconds) {
+            return false;
+        }
+        $lockedOp->lease_expires_at = $now->addSeconds($leaseSeconds);
+        $revTable->saveOrFail($lockedOp);
+        $renewalsUsed++;
 
-        $res = $this->executeWithValidClaim(
-            $operationId,
-            $workerId,
-            $claimGen,
-            static function ($conn, $lockedOp, FrozenTime $now) use ($revTable, $effectiveSeconds): bool {
-                $lockedOp->lease_expires_at = $now->addSeconds($effectiveSeconds);
-                $revTable->saveOrFail($lockedOp);
-
-                return true;
-            }
-        );
-
-        return $res['claimed'] && ($res['result'] ?? false) === true;
+        return true;
     }
 
     /**
@@ -629,7 +552,7 @@ class MduRevocationService
         $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
         $leaseSeconds = max(5, (int)Configure::read('Mdu.revocation.leaseSeconds', 60));
 
-        $now = $this->ppskService->authoritativeNow($conn);
+        $now = $this->clock->now($conn);
         $leaseUntil = $now->addSeconds($leaseSeconds);
 
         $affected = $conn->execute(
@@ -676,7 +599,7 @@ class MduRevocationService
             // Release back to PENDING in REVOKING_SESSIONS for async session enforcement worker.
             /** @var Connection $conn */
             $conn = ConnectionManager::get('default');
-            $now = $this->ppskService->authoritativeNow($conn);
+            $now = $this->clock->now($conn);
             $conn->execute(
                 "UPDATE mdu_revocation_operations
                  SET execution_status = 'PENDING',
@@ -709,7 +632,7 @@ class MduRevocationService
                 ->epilog('FOR UPDATE')
                 ->first();
 
-            $now = $this->ppskService->authoritativeNow($conn);
+            $now = $this->clock->now($conn);
             if (!$this->isClaimValid($revOp, $workerId, $claimGen, $now)) {
                 $conn->rollback();
 
@@ -725,7 +648,7 @@ class MduRevocationService
             $revOp->phase = 'REVOKING_CREDENTIAL';
             $revTable->saveOrFail($revOp);
 
-            $this->ppskService->acquireOccupancyFenceLock($conn, (string)$revOp->occupancy_id);
+            $this->fenceManager->ensureAndLock($conn, (string)$revOp->occupancy_id);
             $fence = $fencesTable->find()
                 ->where(['occupancy_id' => $revOp->occupancy_id])
                 ->epilog('FOR UPDATE')
@@ -760,7 +683,7 @@ class MduRevocationService
                     ->where(['occupancy_id' => $revOp->occupancy_id, 'status !=' => 'REVOKED'])
                     ->all();
                 foreach ($creds as $cred) {
-                    $this->ppskService->disableCredentialEntity($locator, $cred, $revOp->operation_id, $now, 'terminated');
+                    $this->credentialLifecycle->disableCredential($locator, $cred, $revOp->operation_id, $now, 'terminated');
                     $credDisabled = true;
                 }
                 if (!$credDisabled) {
@@ -793,7 +716,7 @@ class MduRevocationService
 
                 foreach ($targetCreds as $cred) {
                     if ($cred->status !== 'REVOKED') {
-                        $this->ppskService->disableCredentialEntity($locator, $cred, $revOp->operation_id, $now, 'suspended');
+                        $this->credentialLifecycle->disableCredential($locator, $cred, $revOp->operation_id, $now, 'suspended');
                     }
                     $credDisabled = true;
                     if ((int)$fence->active_credential_id === (int)$cred->id) {
@@ -982,7 +905,16 @@ class MduRevocationService
                         $this->appendError($lockedOp, $lastError ?? 'Retryable enforcement failure.', $now);
                         $revTable->saveOrFail($lockedOp);
                     }
-                } elseif ($hadWaiting || $persistedWaiting || $confirmedTargets < $totalTargets || ($totalTargets === 0 && (string)$lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL')) {
+                } elseif (
+                    $hadWaiting
+                    || $persistedWaiting
+                    || $confirmedTargets < $totalTargets
+                    || (
+                        $totalTargets === 0
+                        && (string)$lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL'
+                        && !$this->isCorrectiveCredentialProvenUnusedLocked($conn, $lockedOp)
+                    )
+                ) {
                     $waitSeconds = max(1, (int)Configure::read('Mdu.revocation.waitingReconcileSeconds', 15));
                     $lockedOp->execution_status = 'WAITING';
                     $lockedOp->aggregate_status = 'PENDING';
@@ -1038,323 +970,168 @@ class MduRevocationService
         $reconcileAttempts = 0;
 
         while (true) {
-            // 1. Lock parent+target, validate claim, check active credential, renew lease if needed, capture revision.
-            $prep = $this->executeWithValidClaim(
+            $prep = $this->prepareRevocationTarget(
                 $operationId,
                 $workerId,
                 $claimGen,
-                function ($conn, $lockedOp, FrozenTime $now) use (
-                    $targetsTable,
-                    $revTable,
-                    $targetId,
-                    $leaseSeconds,
-                    $minRemainingSeconds,
-                    $maxRenewals,
-                    $maxPassSeconds,
-                    $passStartedAt,
-                    &$renewalsUsed
-                ): array {
-                    $freshTarget = $targetsTable->find()
-                        ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                        ->epilog('FOR UPDATE')
-                        ->first();
-                    if (!$freshTarget || ($freshTarget->status === 'CONFIRMED' && !(bool)$freshTarget->evidence_invalidated)) {
-                        return ['action' => 'skip'];
-                    }
-                    if ($this->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
-                        $freshTarget->status = 'FAILED';
-                        $freshTarget->last_error = 'Safety abort: username belongs to an active replacement credential.';
-                        $targetsTable->saveOrFail($freshTarget);
-
-                        return ['action' => 'permanent_fail', 'error' => (string)$freshTarget->last_error];
-                    }
-
-                    // Do not blindly disconnect an auth-only MAC target (no Acct-Session-Id) if the MAC
-                    // already authenticated using an active replacement credential for this occupancy.
-                    if ($freshTarget->radacctid === null
-                        && $this->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)
-                    ) {
-                        $freshTarget->status = 'WAITING_OFFLINE';
-                        $freshTarget->last_error = 'mac_reauthenticated_with_replacement_credential_ambiguous_transport';
-                        $targetsTable->saveOrFail($freshTarget);
-
-                        return ['action' => 'waiting_ambiguous', 'error' => (string)$freshTarget->last_error];
-                    }
-
-                    $remaining = $lockedOp->lease_expires_at->getTimestamp() - $now->getTimestamp();
-                    if ($remaining < $minRemainingSeconds) {
-                        if ($renewalsUsed >= $maxRenewals || (time() - $passStartedAt) >= $maxPassSeconds) {
-                            return ['action' => 'budget_exhausted'];
-                        }
-                        $lockedOp->lease_expires_at = $now->addSeconds($leaseSeconds);
-                        $revTable->saveOrFail($lockedOp);
-                        $renewalsUsed++;
-                    }
-
-                    return [
-                        'action' => 'proceed',
-                        'target' => $freshTarget->toArray(),
-                        'expectedRevision' => (int)$freshTarget->evidence_revision,
-                        'expectedAttempts' => (int)$freshTarget->attempt_count,
-                    ];
-                },
-                'REVOKING_SESSIONS'
+                $targetId,
+                $targetsTable,
+                $revTable,
+                $leaseSeconds,
+                $minRemainingSeconds,
+                $maxRenewals,
+                $maxPassSeconds,
+                $passStartedAt,
+                $renewalsUsed
             );
-
-            if (!$prep['claimed']) {
-                return ['status' => 'claim_lost'];
-            }
-            $prepAction = $prep['result']['action'];
-            if ($prepAction === 'skip') {
-                return ['status' => 'ok'];
-            }
-            if ($prepAction === 'permanent_fail') {
-                return ['status' => 'permanent_fail', 'error' => $prep['result']['error']];
-            }
-            if ($prepAction === 'budget_exhausted') {
-                return ['status' => 'budget_exhausted'];
-            }
-            if ($prepAction === 'waiting_ambiguous') {
-                return ['status' => 'waiting', 'error' => $prep['result']['error']];
+            if ($prep['status'] !== 'proceed') {
+                return $prep;
             }
 
-            $targetArr = $prep['result']['target'];
-            $expectedRevision = (int)$prep['result']['expectedRevision'];
+            $targetArr = $prep['target'];
+            $expectedRevision = (int)$prep['expectedRevision'];
 
-            // 2. Verify current session/enforcement state OUTSIDE DB locks.
-            $verify = $this->executor->verifyEnforcement($targetArr);
-            if (!empty($verify['confirmed'])) {
-                $confirmRes = $this->executeWithValidClaim(
-                    $operationId,
-                    $workerId,
-                    $claimGen,
-                    function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable, $targetId, $verify, $expectedRevision): string {
-                        $freshTarget = $targetsTable->find()
-                            ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                            ->epilog('FOR UPDATE')
-                            ->first();
-                        if (!$freshTarget) {
-                            return 'skipped';
-                        }
-                        if ($this->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
-                            $freshTarget->status = 'FAILED';
-                            $freshTarget->last_error = 'Safety abort: username belongs to an active replacement credential.';
-                            $targetsTable->saveOrFail($freshTarget);
-
-                            return 'permanent_fail';
-                        }
-                        if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
-                            return 'evidence_revision_mismatch';
-                        }
-                        $this->markTargetConfirmed($targetsTable, $freshTarget, $verify, $now);
-
-                        return 'confirmed';
-                    },
-                    'REVOKING_SESSIONS'
-                );
-
-                if (!$confirmRes['claimed']) {
-                    return ['status' => 'claim_lost'];
-                }
-                if ($confirmRes['result'] === 'evidence_revision_mismatch') {
-                    if ($reconcileAttempts >= $maxReconcileRetries) {
-                        return ['status' => 'waiting'];
-                    }
-                    $reconcileAttempts++;
-                    continue;
-                }
-                if ($confirmRes['result'] === 'permanent_fail') {
-                    return ['status' => 'permanent_fail', 'error' => 'Safety abort: username belongs to an active replacement credential.'];
-                }
-
-                return ['status' => 'ok'];
-            }
-
-            // 3. If Disconnect-ACK was already recorded and target has not been invalidated, wait for closure.
-            if ($targetArr['status'] === 'DISCONNECT_SENT' && !empty($targetArr['disconnect_ack']) && empty($targetArr['evidence_invalidated'])) {
-                $waitSave = $this->executeWithValidClaim(
-                    $operationId,
-                    $workerId,
-                    $claimGen,
-                    static function ($conn, $lockedOp) use ($targetsTable, $targetId, $verify, $expectedRevision): string {
-                        $freshTarget = $targetsTable->find()
-                            ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                            ->epilog('FOR UPDATE')
-                            ->first();
-                        if (!$freshTarget) {
-                            return 'skipped';
-                        }
-                        if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
-                            return 'evidence_revision_mismatch';
-                        }
-                        if ($freshTarget->status === 'DISCONNECT_SENT' && !(bool)$freshTarget->evidence_invalidated) {
-                            $freshTarget->last_error = (string)$verify['reason'];
-                            $targetsTable->saveOrFail($freshTarget);
-                        }
-
-                        return 'waiting';
-                    },
-                    'REVOKING_SESSIONS'
-                );
-                if (!$waitSave['claimed']) {
-                    return ['status' => 'claim_lost'];
-                }
-                if ($waitSave['result'] === 'evidence_revision_mismatch') {
-                    if ($reconcileAttempts >= $maxReconcileRetries) {
-                        return ['status' => 'waiting'];
-                    }
-                    $reconcileAttempts++;
-                    continue;
-                }
-
-                return ['status' => 'waiting'];
-            }
-
-            // 4. Resolve endpoint reachability OUTSIDE DB locks.
-            $endpoint = $this->executor->resolveEndpoint($targetArr);
-            $deliveryMethod = (string)($endpoint['deliveryMethod'] ?? $targetArr['delivery_method']);
-            $enforcementEndpoint = (string)($endpoint['endpoint'] ?? $targetArr['enforcement_endpoint']);
-
-            if (empty($endpoint['reachable'])) {
-                $offlineReason = (string)($endpoint['reason'] ?? 'ap_offline_or_unreachable');
-                $offlineSave = $this->executeWithValidClaim(
-                    $operationId,
-                    $workerId,
-                    $claimGen,
-                    static function ($conn, $lockedOp) use (
-                        $targetsTable,
-                        $targetId,
-                        $deliveryMethod,
-                        $enforcementEndpoint,
-                        $offlineReason,
-                        $expectedRevision
-                    ): string {
-                        $freshTarget = $targetsTable->find()
-                            ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                            ->epilog('FOR UPDATE')
-                            ->first();
-                        if (!$freshTarget || ($freshTarget->status === 'CONFIRMED' && !(bool)$freshTarget->evidence_invalidated)) {
-                            return 'skipped';
-                        }
-                        if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
-                            return 'evidence_revision_mismatch';
-                        }
-                        $freshTarget->delivery_method = $deliveryMethod;
-                        $freshTarget->enforcement_endpoint = $enforcementEndpoint;
-                        $freshTarget->status = 'WAITING_OFFLINE';
-                        $freshTarget->last_error = $offlineReason;
-                        $targetsTable->saveOrFail($freshTarget);
-
-                        return 'waiting';
-                    },
-                    'REVOKING_SESSIONS'
-                );
-                if (!$offlineSave['claimed']) {
-                    return ['status' => 'claim_lost'];
-                }
-                if ($offlineSave['result'] === 'evidence_revision_mismatch') {
-                    if ($reconcileAttempts >= $maxReconcileRetries) {
-                        return ['status' => 'waiting', 'error' => $offlineReason];
-                    }
-                    $reconcileAttempts++;
-                    continue;
-                }
-
-                return $offlineSave['result'] === 'waiting'
-                    ? ['status' => 'waiting', 'error' => $offlineReason]
-                    : ['status' => 'ok'];
-            }
-
-            // 5. Revalidate ownership, revision, active credential safety, and lease sufficiency right before dispatch.
-            $preDispatch = $this->executeWithValidClaim(
+            $verifyRes = $this->verifyCurrentEnforcement(
                 $operationId,
                 $workerId,
                 $claimGen,
-                function ($conn, $lockedOp, FrozenTime $now) use (
-                    $targetsTable,
-                    $revTable,
+                $targetId,
+                $targetsTable,
+                $targetArr,
+                $expectedRevision
+            );
+            if ($verifyRes['status'] === 'evidence_revision_mismatch') {
+                if ($reconcileAttempts >= $maxReconcileRetries) {
+                    return ['status' => 'waiting'];
+                }
+                $reconcileAttempts++;
+                continue;
+            }
+            if ($verifyRes['status'] !== 'unconfirmed') {
+                return $verifyRes;
+            }
+            $verify = $verifyRes['verify'];
+
+            if ($targetArr['status'] === MduLifecycleStates::TARGET_DISCONNECT_SENT
+                && !empty($targetArr['disconnect_ack'])
+                && empty($targetArr['evidence_invalidated'])
+            ) {
+                $ackWait = $this->handleAcknowledgedTarget(
+                    $operationId,
+                    $workerId,
+                    $claimGen,
                     $targetId,
+                    $targetsTable,
+                    (string)($verify['reason'] ?? ''),
+                    $expectedRevision
+                );
+                if ($ackWait['status'] === 'evidence_revision_mismatch') {
+                    if ($reconcileAttempts >= $maxReconcileRetries) {
+                        return ['status' => 'waiting'];
+                    }
+                    $reconcileAttempts++;
+                    continue;
+                }
+
+                return $ackWait;
+            }
+
+            $endpointRes = $this->resolveTargetEndpoint(
+                $operationId,
+                $workerId,
+                $claimGen,
+                $targetId,
+                $targetsTable,
+                $targetArr,
+                $expectedRevision
+            );
+            if ($endpointRes['status'] === 'evidence_revision_mismatch') {
+                if ($reconcileAttempts >= $maxReconcileRetries) {
+                    return ['status' => 'waiting', 'error' => $endpointRes['error'] ?? 'ap_offline_or_unreachable'];
+                }
+                $reconcileAttempts++;
+                continue;
+            }
+            if ($endpointRes['status'] !== 'reachable') {
+                return $endpointRes;
+            }
+
+            $endpoint = $endpointRes['endpoint'];
+            $deliveryMethod = $endpointRes['deliveryMethod'];
+            $enforcementEndpoint = $endpointRes['enforcementEndpoint'];
+
+            $preDispatch = $this->prepareDisconnectDispatch(
+                $operationId,
+                $workerId,
+                $claimGen,
+                $targetId,
+                $targetsTable,
+                $revTable,
+                $deliveryMethod,
+                $enforcementEndpoint,
+                $expectedRevision,
+                $leaseSeconds,
+                $minRemainingSeconds,
+                $maxRenewals,
+                $maxPassSeconds,
+                $passStartedAt,
+                $renewalsUsed
+            );
+            if ($preDispatch['status'] === 'evidence_revision_mismatch') {
+                if ($reconcileAttempts >= $maxReconcileRetries) {
+                    return ['status' => 'waiting'];
+                }
+                $reconcileAttempts++;
+                continue;
+            }
+            if ($preDispatch['status'] !== 'dispatch') {
+                return $preDispatch;
+            }
+
+            $dispatchTargetArr = $preDispatch['target'];
+            $dispatchExpectedRevision = (int)$preDispatch['expectedRevision'];
+            $expectedAttempts = (int)$preDispatch['expectedAttempts'];
+
+            $dispatch = $this->executor->dispatchDisconnect($dispatchTargetArr, $endpoint);
+
+            if (!empty($dispatch['ack'])) {
+                $ackRes = $this->handleDisconnectAcknowledgement(
+                    $operationId,
+                    $workerId,
+                    $claimGen,
+                    $targetId,
+                    $targetsTable,
                     $deliveryMethod,
                     $enforcementEndpoint,
-                    $expectedRevision,
-                    $leaseSeconds,
-                    $minRemainingSeconds,
-                    $maxRenewals,
-                    $maxPassSeconds,
-                    $passStartedAt,
-                    &$renewalsUsed
-                ): array {
-                    $freshTarget = $targetsTable->find()
-                        ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                        ->epilog('FOR UPDATE')
-                        ->first();
-                    if (!$freshTarget || ($freshTarget->status === 'CONFIRMED' && !(bool)$freshTarget->evidence_invalidated)) {
-                        return ['action' => 'skip'];
+                    $dispatch,
+                    $dispatchExpectedRevision,
+                    $expectedAttempts
+                );
+                if ($ackRes['status'] === 'evidence_revision_mismatch') {
+                    if ($reconcileAttempts >= $maxReconcileRetries) {
+                        return ['status' => 'waiting'];
                     }
-                    if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
-                        return ['action' => 'evidence_revision_mismatch'];
-                    }
-                    if ($this->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
-                        $freshTarget->status = 'FAILED';
-                        $freshTarget->last_error = 'Safety abort: username belongs to an active replacement credential.';
-                        $targetsTable->saveOrFail($freshTarget);
+                    $reconcileAttempts++;
+                    continue;
+                }
 
-                        return ['action' => 'permanent_fail', 'error' => (string)$freshTarget->last_error];
-                    }
+                return $ackRes;
+            }
 
-                    // Do not blindly disconnect an auth-only MAC target (no Acct-Session-Id) if the MAC
-                    // already authenticated using an active replacement credential for this occupancy.
-                    if ($freshTarget->radacctid === null
-                        && $this->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)
-                    ) {
-                        $freshTarget->status = 'WAITING_OFFLINE';
-                        $freshTarget->last_error = 'mac_reauthenticated_with_replacement_credential_ambiguous_transport';
-                        $targetsTable->saveOrFail($freshTarget);
-
-                        return ['action' => 'waiting_ambiguous', 'error' => (string)$freshTarget->last_error];
-                    }
-
-                    $remaining = $lockedOp->lease_expires_at->getTimestamp() - $now->getTimestamp();
-                    if ($remaining < $minRemainingSeconds) {
-                        if ($renewalsUsed >= $maxRenewals || (time() - $passStartedAt) >= $maxPassSeconds) {
-                            return ['action' => 'budget_exhausted'];
-                        }
-                        $lockedOp->lease_expires_at = $now->addSeconds($leaseSeconds);
-                        $revTable->saveOrFail($lockedOp);
-                        $renewalsUsed++;
-                    }
-
-                    $freshTarget->delivery_method = $deliveryMethod;
-                    $freshTarget->enforcement_endpoint = $enforcementEndpoint;
-                    $targetsTable->saveOrFail($freshTarget);
-
-                    return [
-                        'action' => 'dispatch',
-                        'target' => $freshTarget->toArray(),
-                        'expectedRevision' => (int)$freshTarget->evidence_revision,
-                        'expectedAttempts' => (int)$freshTarget->attempt_count,
-                    ];
-                },
-                'REVOKING_SESSIONS'
+            $failRes = $this->handleDisconnectFailure(
+                $operationId,
+                $workerId,
+                $claimGen,
+                $targetId,
+                $targetsTable,
+                $dispatchTargetArr,
+                $dispatch,
+                $deliveryMethod,
+                $enforcementEndpoint,
+                $dispatchExpectedRevision,
+                $expectedAttempts
             );
-
-            if (!$preDispatch['claimed']) {
-                return ['status' => 'claim_lost'];
-            }
-            $preAction = $preDispatch['result']['action'];
-            if ($preAction === 'skip') {
-                return ['status' => 'ok'];
-            }
-            if ($preAction === 'permanent_fail') {
-                return ['status' => 'permanent_fail', 'error' => $preDispatch['result']['error']];
-            }
-            if ($preAction === 'budget_exhausted') {
-                return ['status' => 'budget_exhausted'];
-            }
-            if ($preAction === 'waiting_ambiguous') {
-                return ['status' => 'waiting', 'error' => $preDispatch['result']['error']];
-            }
-            if ($preAction === 'evidence_revision_mismatch') {
+            if ($failRes['status'] === 'evidence_revision_mismatch') {
                 if ($reconcileAttempts >= $maxReconcileRetries) {
                     return ['status' => 'waiting'];
                 }
@@ -1362,202 +1139,692 @@ class MduRevocationService
                 continue;
             }
 
-            $dispatchTargetArr = $preDispatch['result']['target'];
-            $dispatchExpectedRevision = (int)$preDispatch['result']['expectedRevision'];
-            $expectedAttempts = (int)$preDispatch['result']['expectedAttempts'];
+            return $failRes;
+        }
+    }
 
-            // 6. Dispatch external disconnect OUTSIDE DB locks.
-            $dispatch = $this->executor->dispatchDisconnect($dispatchTargetArr, $endpoint);
+    /**
+     * Validate target eligibility and replacement-credential safety under parent + target locks.
+     *
+     * @return array{action:string,error?:string}|null Null when target is eligible to proceed.
+     */
+    private function validateTargetSafetyLocked(Connection $conn, $lockedOp, $targetsTable, $freshTarget): ?array
+    {
+        if ($this->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
+            $freshTarget->status = MduLifecycleStates::TARGET_FAILED;
+            $freshTarget->last_error = 'Safety abort: username belongs to an active replacement credential.';
+            $targetsTable->saveOrFail($freshTarget);
 
-            if (!empty($dispatch['ack'])) {
-                $ackSave = $this->executeWithValidClaim(
-                    $operationId,
-                    $workerId,
-                    $claimGen,
-                    static function ($conn, $lockedOp) use (
-                        $targetsTable,
-                        $targetId,
-                        $deliveryMethod,
-                        $enforcementEndpoint,
-                        $dispatch,
-                        $dispatchExpectedRevision,
-                        $expectedAttempts
-                    ): array {
-                        $freshTarget = $targetsTable->find()
-                            ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                            ->epilog('FOR UPDATE')
-                            ->first();
-                        if (!$freshTarget || ($freshTarget->status === 'CONFIRMED' && !(bool)$freshTarget->evidence_invalidated)) {
-                            return ['status' => 'skipped'];
-                        }
-                        if ((int)$freshTarget->evidence_revision !== $dispatchExpectedRevision) {
-                            return ['status' => 'evidence_revision_mismatch'];
-                        }
-                        if ((int)$freshTarget->attempt_count !== $expectedAttempts) {
-                            return ['status' => 'skipped'];
-                        }
-                        $freshTarget->attempt_count = $expectedAttempts + 1;
-                        $freshTarget->delivery_method = $deliveryMethod;
-                        $freshTarget->enforcement_endpoint = $enforcementEndpoint;
-                        $freshTarget->evidence_invalidated = 0;
-                        $freshTarget->disconnect_ack = 1;
-                        $freshTarget->status = 'DISCONNECT_SENT';
-                        $freshTarget->last_error = null;
-                        $freshTarget->evidence_json = json_encode($dispatch);
-                        $targetsTable->saveOrFail($freshTarget);
+            return ['action' => 'permanent_fail', 'error' => (string)$freshTarget->last_error];
+        }
 
-                        return [
-                            'status' => 'saved',
-                            'target' => $freshTarget->toArray(),
-                            'expectedRevision' => (int)$freshTarget->evidence_revision,
-                        ];
-                    },
-                    'REVOKING_SESSIONS'
-                );
+        // Do not blindly disconnect an auth-only MAC target (no Acct-Session-Id) if the MAC
+        // already authenticated using an active replacement credential for this occupancy.
+        if ($freshTarget->radacctid === null
+            && $this->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)
+        ) {
+            $this->transitions->markTargetWaiting(
+                $targetsTable,
+                $freshTarget,
+                'mac_reauthenticated_with_replacement_credential_ambiguous_transport'
+            );
 
-                if (!$ackSave['claimed']) {
-                    return ['status' => 'claim_lost'];
-                }
-                if ($ackSave['result']['status'] === 'evidence_revision_mismatch') {
-                    if ($reconcileAttempts >= $maxReconcileRetries) {
-                        return ['status' => 'waiting'];
-                    }
-                    $reconcileAttempts++;
-                    continue;
-                }
-                if ($ackSave['result']['status'] !== 'saved') {
-                    return ['status' => 'ok'];
-                }
+            return ['action' => 'waiting_ambiguous', 'error' => (string)$freshTarget->last_error];
+        }
 
-                // Post-ACK verification OUTSIDE DB locks (Disconnect-ACK alone is NOT complete!).
-                $postVerifyTarget = $ackSave['result']['target'];
-                $postExpectedRevision = (int)$ackSave['result']['expectedRevision'];
-                $postVerify = $this->executor->verifyEnforcement($postVerifyTarget);
-                if (!empty($postVerify['confirmed'])) {
-                    $postConfirm = $this->executeWithValidClaim(
-                        $operationId,
-                        $workerId,
-                        $claimGen,
-                        function ($conn, $lockedOp, FrozenTime $now) use (
-                            $targetsTable,
-                            $targetId,
-                            $postVerify,
-                            $postExpectedRevision
-                        ): string {
-                            $freshTarget = $targetsTable->find()
-                                ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                                ->epilog('FOR UPDATE')
-                                ->first();
-                            if (!$freshTarget) {
-                                return 'skipped';
-                            }
-                            if ((int)$freshTarget->evidence_revision !== $postExpectedRevision) {
-                                return 'evidence_revision_mismatch';
-                            }
-                            $this->markTargetConfirmed($targetsTable, $freshTarget, $postVerify, $now);
+        return null;
+    }
 
-                            return 'confirmed';
-                        },
-                        'REVOKING_SESSIONS'
-                    );
-                    if (!$postConfirm['claimed']) {
-                        return ['status' => 'claim_lost'];
-                    }
-                    if ($postConfirm['result'] === 'evidence_revision_mismatch') {
-                        if ($reconcileAttempts >= $maxReconcileRetries) {
-                            return ['status' => 'waiting'];
-                        }
-                        $reconcileAttempts++;
-                        continue;
-                    }
-
-                    return ['status' => 'ok'];
+    private function prepareRevocationTarget(
+        string $operationId,
+        string $workerId,
+        int $claimGen,
+        int $targetId,
+        $targetsTable,
+        $revTable,
+        int $leaseSeconds,
+        int $minRemainingSeconds,
+        int $maxRenewals,
+        int $maxPassSeconds,
+        int $passStartedAt,
+        int &$renewalsUsed
+    ): array {
+        $prep = $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            function ($conn, $lockedOp, FrozenTime $now) use (
+                $targetsTable,
+                $revTable,
+                $targetId,
+                $leaseSeconds,
+                $minRemainingSeconds,
+                $maxRenewals,
+                $maxPassSeconds,
+                $passStartedAt,
+                &$renewalsUsed
+            ): array {
+                $freshTarget = $targetsTable->find()
+                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$freshTarget || ($freshTarget->status === MduLifecycleStates::TARGET_CONFIRMED && !(bool)$freshTarget->evidence_invalidated)) {
+                    return ['action' => 'skip'];
                 }
 
-                return ['status' => 'waiting'];
-            }
+                $safety = $this->validateTargetSafetyLocked($conn, $lockedOp, $targetsTable, $freshTarget);
+                if ($safety !== null) {
+                    return $safety;
+                }
 
-            // Timeout, NAK, or transient error: reconcile OUTSIDE DB locks before deciding retry.
-            $reconcile = $this->executor->verifyEnforcement($dispatchTargetArr);
-            $err = (string)($dispatch['error'] ?? 'disconnect_failed');
+                if (!$this->renewLeaseIfRequiredLocked(
+                    $revTable,
+                    $lockedOp,
+                    $now,
+                    $leaseSeconds,
+                    $minRemainingSeconds,
+                    $renewalsUsed,
+                    $maxRenewals,
+                    $passStartedAt,
+                    $maxPassSeconds
+                )) {
+                    return ['action' => 'budget_exhausted'];
+                }
 
-            $failOrReconcileSave = $this->executeWithValidClaim(
+                return [
+                    'action' => 'proceed',
+                    'target' => $freshTarget->toArray(),
+                    'expectedRevision' => (int)$freshTarget->evidence_revision,
+                ];
+            },
+            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+        );
+
+        if (!$prep['claimed']) {
+            return ['status' => 'claim_lost'];
+        }
+        $action = $prep['result']['action'];
+        if ($action === 'skip') {
+            return ['status' => 'ok'];
+        }
+        if ($action === 'permanent_fail') {
+            return ['status' => 'permanent_fail', 'error' => $prep['result']['error']];
+        }
+        if ($action === 'budget_exhausted') {
+            return ['status' => 'budget_exhausted'];
+        }
+        if ($action === 'waiting_ambiguous') {
+            return ['status' => 'waiting', 'error' => $prep['result']['error']];
+        }
+
+        return [
+            'status' => 'proceed',
+            'target' => $prep['result']['target'],
+            'expectedRevision' => (int)$prep['result']['expectedRevision'],
+        ];
+    }
+
+    private function verifyCurrentEnforcement(
+        string $operationId,
+        string $workerId,
+        int $claimGen,
+        int $targetId,
+        $targetsTable,
+        array $targetArr,
+        int $expectedRevision
+    ): array {
+        $verify = $this->executor->verifyEnforcement($targetArr);
+        if (empty($verify['confirmed'])) {
+            return ['status' => 'unconfirmed', 'verify' => $verify];
+        }
+
+        $confirmRes = $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable, $targetId, $verify, $expectedRevision): string {
+                $freshTarget = $targetsTable->find()
+                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$freshTarget) {
+                    return 'skipped';
+                }
+                if ($this->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
+                    $freshTarget->status = MduLifecycleStates::TARGET_FAILED;
+                    $freshTarget->last_error = 'Safety abort: username belongs to an active replacement credential.';
+                    $targetsTable->saveOrFail($freshTarget);
+
+                    return 'permanent_fail';
+                }
+                if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
+                    return 'evidence_revision_mismatch';
+                }
+                $this->markTargetConfirmed($targetsTable, $freshTarget, $verify, $now);
+
+                return 'confirmed';
+            },
+            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+        );
+
+        if (!$confirmRes['claimed']) {
+            return ['status' => 'claim_lost'];
+        }
+        if ($confirmRes['result'] === 'evidence_revision_mismatch') {
+            return ['status' => 'evidence_revision_mismatch'];
+        }
+        if ($confirmRes['result'] === 'permanent_fail') {
+            return ['status' => 'permanent_fail', 'error' => 'Safety abort: username belongs to an active replacement credential.'];
+        }
+
+        return ['status' => 'ok'];
+    }
+
+    private function handleAcknowledgedTarget(
+        string $operationId,
+        string $workerId,
+        int $claimGen,
+        int $targetId,
+        $targetsTable,
+        string $reason,
+        int $expectedRevision
+    ): array {
+        $waitSave = $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            static function ($conn, $lockedOp) use ($targetsTable, $targetId, $reason, $expectedRevision): string {
+                $freshTarget = $targetsTable->find()
+                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$freshTarget) {
+                    return 'skipped';
+                }
+                if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
+                    return 'evidence_revision_mismatch';
+                }
+                if ($freshTarget->status === MduLifecycleStates::TARGET_DISCONNECT_SENT && !(bool)$freshTarget->evidence_invalidated) {
+                    $freshTarget->last_error = $reason;
+                    $targetsTable->saveOrFail($freshTarget);
+                }
+
+                return 'waiting';
+            },
+            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+        );
+        if (!$waitSave['claimed']) {
+            return ['status' => 'claim_lost'];
+        }
+        if ($waitSave['result'] === 'evidence_revision_mismatch') {
+            return ['status' => 'evidence_revision_mismatch'];
+        }
+
+        return ['status' => 'waiting'];
+    }
+
+    private function resolveTargetEndpoint(
+        string $operationId,
+        string $workerId,
+        int $claimGen,
+        int $targetId,
+        $targetsTable,
+        array $targetArr,
+        int $expectedRevision
+    ): array {
+        $endpoint = $this->executor->resolveEndpoint($targetArr);
+        $deliveryMethod = (string)($endpoint['deliveryMethod'] ?? $targetArr['delivery_method']);
+        $enforcementEndpoint = (string)($endpoint['endpoint'] ?? $targetArr['enforcement_endpoint']);
+
+        if (!empty($endpoint['reachable'])) {
+            return [
+                'status' => 'reachable',
+                'endpoint' => $endpoint,
+                'deliveryMethod' => $deliveryMethod,
+                'enforcementEndpoint' => $enforcementEndpoint,
+            ];
+        }
+
+        $offlineReason = (string)($endpoint['reason'] ?? 'ap_offline_or_unreachable');
+        $offlineSave = $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            static function ($conn, $lockedOp) use (
+                $targetsTable,
+                $targetId,
+                $deliveryMethod,
+                $enforcementEndpoint,
+                $offlineReason,
+                $expectedRevision
+            ): string {
+                $freshTarget = $targetsTable->find()
+                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$freshTarget || ($freshTarget->status === MduLifecycleStates::TARGET_CONFIRMED && !(bool)$freshTarget->evidence_invalidated)) {
+                    return 'skipped';
+                }
+                if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
+                    return 'evidence_revision_mismatch';
+                }
+                $freshTarget->delivery_method = $deliveryMethod;
+                $freshTarget->enforcement_endpoint = $enforcementEndpoint;
+                $freshTarget->status = MduLifecycleStates::TARGET_WAITING_OFFLINE;
+                $freshTarget->last_error = $offlineReason;
+                $targetsTable->saveOrFail($freshTarget);
+
+                return 'waiting';
+            },
+            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+        );
+        if (!$offlineSave['claimed']) {
+            return ['status' => 'claim_lost'];
+        }
+        if ($offlineSave['result'] === 'evidence_revision_mismatch') {
+            return ['status' => 'evidence_revision_mismatch', 'error' => $offlineReason];
+        }
+
+        return $offlineSave['result'] === 'waiting'
+            ? ['status' => 'waiting', 'error' => $offlineReason]
+            : ['status' => 'ok'];
+    }
+
+    private function prepareDisconnectDispatch(
+        string $operationId,
+        string $workerId,
+        int $claimGen,
+        int $targetId,
+        $targetsTable,
+        $revTable,
+        string $deliveryMethod,
+        string $enforcementEndpoint,
+        int $expectedRevision,
+        int $leaseSeconds,
+        int $minRemainingSeconds,
+        int $maxRenewals,
+        int $maxPassSeconds,
+        int $passStartedAt,
+        int &$renewalsUsed
+    ): array {
+        $preDispatch = $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            function ($conn, $lockedOp, FrozenTime $now) use (
+                $targetsTable,
+                $revTable,
+                $targetId,
+                $deliveryMethod,
+                $enforcementEndpoint,
+                $expectedRevision,
+                $leaseSeconds,
+                $minRemainingSeconds,
+                $maxRenewals,
+                $maxPassSeconds,
+                $passStartedAt,
+                &$renewalsUsed
+            ): array {
+                $freshTarget = $targetsTable->find()
+                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$freshTarget || ($freshTarget->status === MduLifecycleStates::TARGET_CONFIRMED && !(bool)$freshTarget->evidence_invalidated)) {
+                    return ['action' => 'skip'];
+                }
+                if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
+                    return ['action' => 'evidence_revision_mismatch'];
+                }
+
+                $safety = $this->validateTargetSafetyLocked($conn, $lockedOp, $targetsTable, $freshTarget);
+                if ($safety !== null) {
+                    return $safety;
+                }
+
+                if (!$this->renewLeaseIfRequiredLocked(
+                    $revTable,
+                    $lockedOp,
+                    $now,
+                    $leaseSeconds,
+                    $minRemainingSeconds,
+                    $renewalsUsed,
+                    $maxRenewals,
+                    $passStartedAt,
+                    $maxPassSeconds
+                )) {
+                    return ['action' => 'budget_exhausted'];
+                }
+
+                $freshTarget->delivery_method = $deliveryMethod;
+                $freshTarget->enforcement_endpoint = $enforcementEndpoint;
+                $targetsTable->saveOrFail($freshTarget);
+
+                return [
+                    'action' => 'dispatch',
+                    'target' => $freshTarget->toArray(),
+                    'expectedRevision' => (int)$freshTarget->evidence_revision,
+                    'expectedAttempts' => (int)$freshTarget->attempt_count,
+                ];
+            },
+            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+        );
+
+        if (!$preDispatch['claimed']) {
+            return ['status' => 'claim_lost'];
+        }
+        $preAction = $preDispatch['result']['action'];
+        if ($preAction === 'skip') {
+            return ['status' => 'ok'];
+        }
+        if ($preAction === 'permanent_fail') {
+            return ['status' => 'permanent_fail', 'error' => $preDispatch['result']['error']];
+        }
+        if ($preAction === 'budget_exhausted') {
+            return ['status' => 'budget_exhausted'];
+        }
+        if ($preAction === 'waiting_ambiguous') {
+            return ['status' => 'waiting', 'error' => $preDispatch['result']['error']];
+        }
+        if ($preAction === 'evidence_revision_mismatch') {
+            return ['status' => 'evidence_revision_mismatch'];
+        }
+
+        return [
+            'status' => 'dispatch',
+            'target' => $preDispatch['result']['target'],
+            'expectedRevision' => (int)$preDispatch['result']['expectedRevision'],
+            'expectedAttempts' => (int)$preDispatch['result']['expectedAttempts'],
+        ];
+    }
+
+    private function handleDisconnectAcknowledgement(
+        string $operationId,
+        string $workerId,
+        int $claimGen,
+        int $targetId,
+        $targetsTable,
+        string $deliveryMethod,
+        string $enforcementEndpoint,
+        array $dispatch,
+        int $dispatchExpectedRevision,
+        int $expectedAttempts
+    ): array {
+        $ackSave = $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            static function ($conn, $lockedOp) use (
+                $targetsTable,
+                $targetId,
+                $deliveryMethod,
+                $enforcementEndpoint,
+                $dispatch,
+                $dispatchExpectedRevision,
+                $expectedAttempts
+            ): array {
+                $freshTarget = $targetsTable->find()
+                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$freshTarget || ($freshTarget->status === MduLifecycleStates::TARGET_CONFIRMED && !(bool)$freshTarget->evidence_invalidated)) {
+                    return ['status' => 'skipped'];
+                }
+                if ((int)$freshTarget->evidence_revision !== $dispatchExpectedRevision) {
+                    return ['status' => 'evidence_revision_mismatch'];
+                }
+                if ((int)$freshTarget->attempt_count !== $expectedAttempts) {
+                    return ['status' => 'skipped'];
+                }
+                $freshTarget->attempt_count = $expectedAttempts + 1;
+                $freshTarget->delivery_method = $deliveryMethod;
+                $freshTarget->enforcement_endpoint = $enforcementEndpoint;
+                $freshTarget->evidence_invalidated = 0;
+                $freshTarget->disconnect_ack = 1;
+                $freshTarget->status = MduLifecycleStates::TARGET_DISCONNECT_SENT;
+                $freshTarget->last_error = null;
+                $freshTarget->evidence_json = json_encode($dispatch);
+                $targetsTable->saveOrFail($freshTarget);
+
+                return [
+                    'status' => 'saved',
+                    'target' => $freshTarget->toArray(),
+                    'expectedRevision' => (int)$freshTarget->evidence_revision,
+                ];
+            },
+            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+        );
+
+        if (!$ackSave['claimed']) {
+            return ['status' => 'claim_lost'];
+        }
+        if ($ackSave['result']['status'] === 'evidence_revision_mismatch') {
+            return ['status' => 'evidence_revision_mismatch'];
+        }
+        if ($ackSave['result']['status'] !== 'saved') {
+            return ['status' => 'ok'];
+        }
+
+        // Post-ACK verification OUTSIDE DB locks (Disconnect-ACK alone is NOT complete!).
+        $postVerifyTarget = $ackSave['result']['target'];
+        $postExpectedRevision = (int)$ackSave['result']['expectedRevision'];
+        $postVerify = $this->executor->verifyEnforcement($postVerifyTarget);
+        if (!empty($postVerify['confirmed'])) {
+            $postConfirm = $this->executeWithValidClaim(
                 $operationId,
                 $workerId,
                 $claimGen,
                 function ($conn, $lockedOp, FrozenTime $now) use (
                     $targetsTable,
                     $targetId,
-                    $reconcile,
-                    $dispatch,
-                    $err,
-                    $deliveryMethod,
-                    $enforcementEndpoint,
-                    $dispatchExpectedRevision,
-                    $expectedAttempts
+                    $postVerify,
+                    $postExpectedRevision
                 ): string {
                     $freshTarget = $targetsTable->find()
                         ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
                         ->epilog('FOR UPDATE')
                         ->first();
-                    if (!$freshTarget || ($freshTarget->status === 'CONFIRMED' && !(bool)$freshTarget->evidence_invalidated)) {
+                    if (!$freshTarget) {
                         return 'skipped';
                     }
-                    if ((int)$freshTarget->evidence_revision !== $dispatchExpectedRevision) {
+                    if ((int)$freshTarget->evidence_revision !== $postExpectedRevision) {
                         return 'evidence_revision_mismatch';
                     }
-                    if ((int)$freshTarget->attempt_count !== $expectedAttempts) {
-                        return 'skipped';
-                    }
+                    $this->markTargetConfirmed($targetsTable, $freshTarget, $postVerify, $now);
 
-                    if (!empty($reconcile['confirmed'])) {
-                        $freshTarget->attempt_count = $expectedAttempts + 1;
-                        $this->markTargetConfirmed($targetsTable, $freshTarget, $reconcile, $now);
-
-                        return 'confirmed';
-                    }
-
-                    $freshTarget->attempt_count = $expectedAttempts + 1;
-                    $freshTarget->delivery_method = $deliveryMethod;
-                    $freshTarget->enforcement_endpoint = $enforcementEndpoint;
-                    $freshTarget->evidence_invalidated = 0;
-                    $freshTarget->last_error = $err;
-                    $freshTarget->evidence_json = json_encode($dispatch);
-
-                    if (empty($dispatch['retryable'])) {
-                        $freshTarget->status = 'FAILED';
-                        $targetsTable->saveOrFail($freshTarget);
-
-                        return 'permanent_fail';
-                    }
-
-                    $freshTarget->status = 'PENDING';
-                    $targetsTable->saveOrFail($freshTarget);
-
-                    return 'retryable_fail';
+                    return 'confirmed';
                 },
-                'REVOKING_SESSIONS'
+                MduLifecycleStates::REVOCATION_PHASE_SESSIONS
             );
-
-            if (!$failOrReconcileSave['claimed']) {
+            if (!$postConfirm['claimed']) {
                 return ['status' => 'claim_lost'];
             }
-            if ($failOrReconcileSave['result'] === 'evidence_revision_mismatch') {
-                if ($reconcileAttempts >= $maxReconcileRetries) {
-                    return ['status' => 'waiting'];
-                }
-                $reconcileAttempts++;
-                continue;
-            }
-            if ($failOrReconcileSave['result'] === 'permanent_fail') {
-                return ['status' => 'permanent_fail', 'error' => $err];
-            }
-            if ($failOrReconcileSave['result'] === 'retryable_fail') {
-                return ['status' => 'retryable_fail', 'error' => $err];
+            if ($postConfirm['result'] === 'evidence_revision_mismatch') {
+                return ['status' => 'evidence_revision_mismatch'];
             }
 
             return ['status' => 'ok'];
         }
+
+        return ['status' => 'waiting'];
+    }
+
+    private function handleDisconnectFailure(
+        string $operationId,
+        string $workerId,
+        int $claimGen,
+        int $targetId,
+        $targetsTable,
+        array $dispatchTargetArr,
+        array $dispatch,
+        string $deliveryMethod,
+        string $enforcementEndpoint,
+        int $dispatchExpectedRevision,
+        int $expectedAttempts
+    ): array {
+        $reconcile = $this->executor->verifyEnforcement($dispatchTargetArr);
+        $err = (string)($dispatch['error'] ?? 'disconnect_failed');
+
+        $failOrReconcileSave = $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            function ($conn, $lockedOp, FrozenTime $now) use (
+                $targetsTable,
+                $targetId,
+                $reconcile,
+                $dispatch,
+                $err,
+                $deliveryMethod,
+                $enforcementEndpoint,
+                $dispatchExpectedRevision,
+                $expectedAttempts
+            ): string {
+                $freshTarget = $targetsTable->find()
+                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$freshTarget || ($freshTarget->status === MduLifecycleStates::TARGET_CONFIRMED && !(bool)$freshTarget->evidence_invalidated)) {
+                    return 'skipped';
+                }
+                if ((int)$freshTarget->evidence_revision !== $dispatchExpectedRevision) {
+                    return 'evidence_revision_mismatch';
+                }
+                if ((int)$freshTarget->attempt_count !== $expectedAttempts) {
+                    return 'skipped';
+                }
+
+                if (!empty($reconcile['confirmed'])) {
+                    $freshTarget->attempt_count = $expectedAttempts + 1;
+                    $this->markTargetConfirmed($targetsTable, $freshTarget, $reconcile, $now);
+
+                    return 'confirmed';
+                }
+
+                $freshTarget->attempt_count = $expectedAttempts + 1;
+                $freshTarget->delivery_method = $deliveryMethod;
+                $freshTarget->enforcement_endpoint = $enforcementEndpoint;
+                $freshTarget->evidence_invalidated = 0;
+                $freshTarget->last_error = $err;
+                $freshTarget->evidence_json = json_encode($dispatch);
+
+                if (empty($dispatch['retryable'])) {
+                    $freshTarget->status = MduLifecycleStates::TARGET_FAILED;
+                    $targetsTable->saveOrFail($freshTarget);
+
+                    return 'permanent_fail';
+                }
+
+                $freshTarget->status = MduLifecycleStates::TARGET_PENDING;
+                $targetsTable->saveOrFail($freshTarget);
+
+                return 'retryable_fail';
+            },
+            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+        );
+
+        if (!$failOrReconcileSave['claimed']) {
+            return ['status' => 'claim_lost'];
+        }
+        if ($failOrReconcileSave['result'] === 'evidence_revision_mismatch') {
+            return ['status' => 'evidence_revision_mismatch'];
+        }
+        if ($failOrReconcileSave['result'] === 'permanent_fail') {
+            return ['status' => 'permanent_fail', 'error' => $err];
+        }
+        if ($failOrReconcileSave['result'] === 'retryable_fail') {
+            return ['status' => 'retryable_fail', 'error' => $err];
+        }
+
+        return ['status' => 'ok'];
+    }
+
+    /**
+     * Determine whether a zero-target CORRECTIVE_CREDENTIAL revocation is reliably
+     * proven to be for a credential that has never authenticated.
+     * Must be called inside executeWithValidClaim() holding the parent operation lock.
+     */
+    private function isCorrectiveCredentialProvenUnusedLocked(Connection $conn, $lockedOp): bool
+    {
+        if (!(bool)Configure::read('Mdu.revocation.mandatoryAuthTrackingEnabled', true)) {
+            return false;
+        }
+        if (!(bool)$lockedOp->credential_disabled) {
+            return false;
+        }
+
+        $targetCredRef = (string)($lockedOp->target_credential_ref ?? '');
+        $targetOpId = (string)($lockedOp->target_operation_id ?? '');
+        if ($targetCredRef === '' && $targetOpId === '') {
+            return false;
+        }
+
+        // Lock occupancy fence -> credential -> permanent_user in canonical order
+        // so any concurrent FreeRADIUS authentication either already committed its
+        // mdu_ppsk_auth_events row or will observe the disabled credential and reject.
+        $fenceRow = $conn->execute(
+            'SELECT occupancy_id, active_credential_id FROM mdu_occupancy_fences WHERE occupancy_id = ? FOR UPDATE',
+            [(string)$lockedOp->occupancy_id]
+        )->fetch('assoc');
+
+        if ($targetCredRef !== '') {
+            $credRow = $conn->execute(
+                'SELECT id, credential_ref, occupancy_id, permanent_user_id, username, status FROM mdu_credentials WHERE credential_ref = ? FOR UPDATE',
+                [$targetCredRef]
+            )->fetch('assoc');
+        } else {
+            $credRow = $conn->execute(
+                'SELECT id, credential_ref, occupancy_id, permanent_user_id, username, status FROM mdu_credentials WHERE created_operation_id = ? FOR UPDATE',
+                [$targetOpId]
+            )->fetch('assoc');
+        }
+
+        if (!$credRow || (string)$credRow['status'] === 'ACTIVE') {
+            return false;
+        }
+        if ($fenceRow && isset($fenceRow['active_credential_id']) && (int)$fenceRow['active_credential_id'] === (int)$credRow['id']) {
+            return false;
+        }
+
+        $puId = $credRow['permanent_user_id'] ?? null;
+        if ($puId !== null) {
+            $puRow = $conn->execute(
+                'SELECT id, active FROM permanent_users WHERE id = ? FOR UPDATE',
+                [(int)$puId]
+            )->fetch('assoc');
+            if ($puRow && (int)$puRow['active'] !== 0) {
+                return false;
+            }
+        }
+
+        $credRef = (string)$credRow['credential_ref'];
+        $username = (string)$credRow['username'];
+
+        $authCountRow = $conn->execute(
+            'SELECT COUNT(*) AS cnt FROM mdu_ppsk_auth_events WHERE credential_ref = ?',
+            [$credRef]
+        )->fetch('assoc');
+        if (!$authCountRow || (int)$authCountRow['cnt'] > 0) {
+            return false;
+        }
+
+        // Check both open and closed radacct rows for contradictory accounting evidence.
+        $acctCountRow = $conn->execute(
+            'SELECT COUNT(*) AS cnt FROM radacct WHERE username = ?',
+            [$username]
+        )->fetch('assoc');
+        if (!$acctCountRow || (int)$acctCountRow['cnt'] > 0) {
+            return false;
+        }
+
+        $targetCountRow = $conn->execute(
+            'SELECT COUNT(*) AS cnt FROM mdu_revocation_targets WHERE revocation_operation_id = ?',
+            [(string)$lockedOp->operation_id]
+        )->fetch('assoc');
+        if (!$targetCountRow || (int)$targetCountRow['cnt'] > 0) {
+            return false;
+        }
+
+        return true;
     }
 
     /**

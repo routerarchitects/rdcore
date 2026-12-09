@@ -22,13 +22,27 @@ use Throwable;
 class MduPpskService
 {
     private MduSecretCipher $cipher;
-    /** @var callable|null */
-    private $clockProvider;
+    private MduDatabaseClock $clock;
+    private MduOccupancyFenceManager $fenceManager;
+    private MduCredentialLifecycle $credentialLifecycle;
+    private MduLifecycleStatusFormatter $statusFormatter;
+    private MduLifecycleTransitions $transitions;
 
-    public function __construct(?MduSecretCipher $cipher = null, ?callable $clockProvider = null)
-    {
+    public function __construct(
+        ?MduSecretCipher $cipher = null,
+        ?callable $clockProvider = null,
+        ?MduDatabaseClock $clock = null,
+        ?MduOccupancyFenceManager $fenceManager = null,
+        ?MduCredentialLifecycle $credentialLifecycle = null,
+        ?MduLifecycleStatusFormatter $statusFormatter = null,
+        ?MduLifecycleTransitions $transitions = null
+    ) {
         $this->cipher = $cipher ?? new MduSecretCipher();
-        $this->clockProvider = $clockProvider;
+        $this->clock = $clock ?? new MduDatabaseClock($clockProvider);
+        $this->fenceManager = $fenceManager ?? new MduOccupancyFenceManager();
+        $this->credentialLifecycle = $credentialLifecycle ?? new MduCredentialLifecycle();
+        $this->statusFormatter = $statusFormatter ?? new MduLifecycleStatusFormatter();
+        $this->transitions = $transitions ?? new MduLifecycleTransitions();
     }
 
     /**
@@ -110,7 +124,7 @@ class MduPpskService
 
             return [
                 'status' => 200,
-                'body' => $this->formatRevocationStatusResponse($revOp, $fence, $includeDiagnostics),
+                'body' => $this->statusFormatter->formatRevocationStatusResponse($revOp, $fence, $includeDiagnostics),
             ];
         }
 
@@ -215,791 +229,135 @@ class MduPpskService
         ];
     }
 
-    /**
-     * Format a durable revocation operation status payload for GET /operations/{operationId} and POST /revoke.
-     */
-    public function formatRevocationStatusResponse($revOp, $fence = null, bool $includeDiagnostics = false): array
-    {
-        $locator = TableRegistry::getTableLocator();
-        if ($fence === null) {
-            $fence = $locator->get('MduOccupancyFences')->find()
-                ->where(['occupancy_id' => $revOp->occupancy_id])
-                ->first();
-        }
-
-        $targets = $revOp->mdu_revocation_targets ?? $locator->get('MduRevocationTargets')->find()
-            ->where(['revocation_operation_id' => $revOp->operation_id])
-            ->all()
-            ->toArray();
-
-        $counts = [
-            'total' => 0,
-            'confirmed' => 0,
-            'waitingOffline' => 0,
-            'disconnectSent' => 0,
-            'pending' => 0,
-            'failed' => 0,
-        ];
-        $diagTargets = [];
-        foreach ($targets as $t) {
-            $counts['total']++;
-            if ($t->status === 'CONFIRMED') {
-                $counts['confirmed']++;
-            } elseif ($t->status === 'WAITING_OFFLINE') {
-                $counts['waitingOffline']++;
-            } elseif ($t->status === 'DISCONNECT_SENT') {
-                $counts['disconnectSent']++;
-            } elseif ($t->status === 'FAILED') {
-                $counts['failed']++;
-            } else {
-                $counts['pending']++;
-            }
-
-            if ($includeDiagnostics) {
-                $diagTargets[] = [
-                    'targetCorrelation' => $t->target_correlation,
-                    'username' => $t->username,
-                    'acctSessionId' => $t->acctsessionid,
-                    'callingStationId' => $t->callingstationid,
-                    'nasIdentifier' => $t->nasidentifier,
-                    'nasIpAddress' => $t->nasipaddress,
-                    'deliveryMethod' => $t->delivery_method,
-                    'enforcementEndpoint' => $t->enforcement_endpoint,
-                    'status' => $t->status,
-                    'disconnectAck' => (bool)$t->disconnect_ack,
-                    'sessionClosedConfirmed' => (bool)$t->session_closed_confirmed,
-                    'isolationVerified' => (bool)$t->isolation_verified,
-                    'evidenceInvalidated' => (bool)$t->evidence_invalidated,
-                    'attemptCount' => (int)$t->attempt_count,
-                    'lastError' => $t->last_error,
-                    'confirmedAt' => $this->formatTime($t->confirmed_at),
-                ];
-            }
-        }
-
-        $body = [
-            'success' => true,
-            'operationId' => $revOp->operation_id,
-            'operationKind' => 'REVOCATION',
-            'revocationScope' => $revOp->revocation_scope,
-            'occupancyId' => $revOp->occupancy_id,
-            'accessGeneration' => (int)$revOp->access_generation,
-            'aggregateStatus' => $revOp->aggregate_status,
-            'fenceConfirmation' => [
-                'fenceConfirmed' => (bool)$revOp->fence_confirmed,
-                'fenceConfirmedAt' => $this->formatTime($revOp->fence_confirmed_at),
-                'credentialDisabled' => (bool)$revOp->credential_disabled,
-                'credentialAbsent' => (bool)$revOp->credential_absent,
-            ],
-            'execution' => [
-                'phase' => $revOp->phase,
-                'executionStatus' => $revOp->execution_status,
-                'evidenceValid' => (bool)$revOp->evidence_valid,
-                'retryCount' => (int)$revOp->retry_count,
-                'maxRetries' => (int)$revOp->max_retries,
-                'nextRetryAt' => $this->formatTime($revOp->next_retry_at),
-                'lastError' => $revOp->last_error,
-                'completedAt' => $this->formatTime($revOp->completed_at),
-            ],
-            'targetsSummary' => $counts,
-            'currentStatus' => $this->readCurrentOccupancyStatus((string)$revOp->occupancy_id, $fence),
-        ];
-
-        if ($includeDiagnostics) {
-            $body['diagnostics'] = [
-                'errorHistory' => $this->decodeJson($revOp->error_history_json) ?? [],
-                'details' => $this->decodeJson($revOp->diagnostics_json) ?? [],
-                'targets' => $diagTargets,
-            ];
-        }
-
-        return $body;
-    }
-
-    /**
-     * Read current credential/fence status separately from historical operation outcome.
-     */
     public function readCurrentOccupancyStatus(string $occupancyId, $fence = null): array
     {
-        $locator = TableRegistry::getTableLocator();
-        if ($fence === null) {
-            $fence = $locator->get('MduOccupancyFences')->find()
-                ->where(['occupancy_id' => $occupancyId])
-                ->first();
-        }
-
-        $cred = $locator->get('MduCredentials')->find()
-            ->where(['MduCredentials.occupancy_id' => $occupancyId])
-            ->order(['MduCredentials.id' => 'DESC'])
-            ->contain(['PermanentUsers'])
-            ->first();
-
-        return [
-            'occupancyId' => $occupancyId,
-            'authorizationState' => $fence ? $fence->authorization_state : 'ABSENT',
-            'accessGeneration' => $fence ? (int)$fence->access_generation : 0,
-            'revokedAt' => $fence ? $this->formatTime($fence->revoked_at) : null,
-            'revocationOperationId' => $fence ? $fence->revocation_operation_id : null,
-            'credentialRef' => $cred ? $cred->credential_ref : null,
-            'credentialStatus' => $cred ? $cred->status : 'ABSENT',
-            'permanentUserActive' => ($cred && $cred->permanent_user) ? ((int)$cred->permanent_user->active === 1) : null,
-            'vlan' => $cred ? (int)$cred->vlan : ($fence && $fence->vlan !== null ? (int)$fence->vlan : null),
-        ];
+        return $this->statusFormatter->readCurrentOccupancyStatus($occupancyId, $fence);
     }
 
     /**
+     * Orchestrate occupancy-scoped PPSK provisioning or replacement within a bounded
+     * retryable transaction, preserving strict lock ordering and deadline enforcement.
+     *
      * @return array{status:int,body:array}
      */
     private function executeCredentialMutation(string $operationType, array $payload, ?array $clientContext): array
     {
-        $parsed = $this->parseMutationPayload($operationType, $payload);
-        if (!$parsed['valid']) {
-            return $this->errorResult(400, $parsed['errorCode'], $parsed['message']);
+        $prep = $this->prepareCredentialMutation($operationType, $payload, $clientContext);
+        if (!$prep['ok']) {
+            return $prep['response'];
         }
-        $input = $parsed['data'];
+
+        $input = $prep['input'];
+        $realm = $prep['realm'];
+        $realmVlan = $prep['realmVlan'];
+        $intentHash = $prep['intentHash'];
 
         /** @var Connection $conn */
         $conn = ConnectionManager::get('default');
         $locator = TableRegistry::getTableLocator();
-        $realmsTable = $locator->get('Realms');
-        $realmVlansTable = $locator->get('RealmVlans');
         $opsTable = $locator->get('MduPpskOperations');
         $fencesTable = $locator->get('MduOccupancyFences');
         $credsTable = $locator->get('MduCredentials');
-        $puTable = $locator->get('PermanentUsers');
-        $revTable = $locator->get('MduRevocationOperations');
-
-        // Resolve realm outside or inside tx; check tenant scope first.
-        $realm = $this->resolveRealm($realmsTable, $input['realmId'], $input['realmName']);
-        if (!$realm) {
-            return $this->errorResult(422, 'REALM_NOT_FOUND', 'Target realm does not exist.');
-        }
-
-        if ($clientContext !== null) {
-            $scopeErr = (new MduServiceAuth())->checkTenantScope(
-                $clientContext,
-                (int)$realm->id,
-                $realm->cloud_id !== null ? (int)$realm->cloud_id : null
-            );
-            if ($scopeErr !== null) {
-                return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
-            }
-        }
-
-        $realmVlan = $this->resolveRealmVlan($realmVlansTable, (int)$realm->id, $input['realmVlanId'], $input['vlan']);
-        if (!$realmVlan) {
-            return $this->errorResult(422, 'VLAN_NOT_FOUND', 'Target apartment VLAN does not exist in realm.');
-        }
-
-        $intentHash = $this->buildIntentHash($operationType, $input, (int)$realm->id, (int)$realmVlan->id, (int)$realmVlan->vlan);
 
         for ($attempt = 1; $attempt <= 3; $attempt++) {
             $conn->begin();
             try {
-                // Level 1 & Level 2 parent locks: serialize credential creation with deleteCloud / deleteRealm
-                if ($realm->cloud_id !== null) {
-                    $lockedCloud = $locator->get('Clouds')->find()
-                        ->where(['Clouds.id' => (int)$realm->cloud_id])
-                        ->epilog('FOR UPDATE')
-                        ->first();
-                    if (!$lockedCloud) {
-                        $conn->rollback();
+                $locked = $this->lockMutationResources($conn, $locator, $input, $realm, $intentHash, $clientContext);
+                if ($locked['action'] === 'respond') {
+                    return $locked['response'];
+                }
+                $realm = $locked['realm'];
+                $realmVlan = $locked['realmVlan'];
+                $fence = $locked['fence'];
 
-                        return $this->errorResult(422, 'REALM_NOT_FOUND', 'Target realm parent cloud no longer exists.');
-                    }
+                $authoritativeNow = $this->authoritativeNow($conn);
+
+                $guardResponse = $this->validateLockedLifecycleGuards(
+                    $conn,
+                    $locator,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $fence,
+                    $intentHash,
+                    $authoritativeNow,
+                    $clientContext
+                );
+                if ($guardResponse !== null) {
+                    return $guardResponse;
                 }
 
-                $lockedRealm = $realmsTable->find()
-                    ->where(['Realms.id' => (int)$realm->id])
-                    ->epilog('FOR UPDATE')
-                    ->first();
-                if (!$lockedRealm) {
-                    $conn->rollback();
-
-                    return $this->errorResult(422, 'REALM_NOT_FOUND', 'Target realm does not exist.');
+                $activeResult = $this->handleExistingActiveCredential(
+                    $conn,
+                    $locator,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $fence,
+                    $intentHash,
+                    $authoritativeNow
+                );
+                if ($activeResult['action'] === 'respond') {
+                    return $activeResult['response'];
                 }
-                $realm = $lockedRealm;
+                $existingActiveCred = $activeResult['existingActiveCred'];
 
-                $lockedVlan = $this->resolveRealmVlan($realmVlansTable, (int)$realm->id, $input['realmVlanId'], $input['vlan']);
-                if (!$lockedVlan) {
-                    $conn->rollback();
-
-                    return $this->errorResult(422, 'VLAN_NOT_FOUND', 'Target apartment VLAN does not exist in realm.');
-                }
-                $realmVlan = $lockedVlan;
-
-                // 1. Check matching replay / conflicting operationId BEFORE mutation-only guards.
-                $existingOp = $this->findOperationForUpdate($opsTable, $input['operationId']);
-            if ($existingOp !== null) {
-                return $this->handleExistingOperation($conn, $existingOp, $intentHash, $clientContext);
-            }
-
-            // 2. Atomically establish and lock occupancy fence row (prevents absent-row create/revoke races).
-            $this->acquireOccupancyFenceLock($conn, $input['occupancyId']);
-            $fence = $fencesTable->find()
-                ->where(['occupancy_id' => $input['occupancyId']])
-                ->epilog('FOR UPDATE')
-                ->first();
-
-            // Re-check operationId after acquiring fence lock in case a concurrent duplicate committed.
-            $existingOpAfterLock = $this->findOperationForUpdate($opsTable, $input['operationId']);
-            if ($existingOpAfterLock !== null) {
-                return $this->handleExistingOperation($conn, $existingOpAfterLock, $intentHash, $clientContext);
-            }
-
-            // 2b. Validate established occupancy ownership against requesting client and requested Cloud/Realm.
-            if ($fence->realm_id !== null || $fence->cloud_id !== null) {
-                if ($clientContext !== null) {
-                    $scopeErr = (new MduServiceAuth())->checkHistoricalTenantScope(
-                        $clientContext,
-                        $fence->realm_id !== null ? (int)$fence->realm_id : null,
-                        $fence->cloud_id !== null ? (int)$fence->cloud_id : null
-                    );
-                    if ($scopeErr !== null) {
-                        $conn->rollback();
-
-                        return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
-                    }
+                $uniquenessResponse = $this->validateCredentialUniqueness(
+                    $conn,
+                    $locator,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $intentHash,
+                    $authoritativeNow
+                );
+                if ($uniquenessResponse !== null) {
+                    return $uniquenessResponse;
                 }
 
-                if ($fence->cloud_id !== null
-                    && ($realm->cloud_id === null || (int)$fence->cloud_id !== (int)$realm->cloud_id)
-                ) {
-                    $conn->rollback();
+                $replacement = $this->prepareCredentialReplacement(
+                    $locator,
+                    $operationType,
+                    $input,
+                    $fence,
+                    $existingActiveCred,
+                    $authoritativeNow
+                );
 
-                    return $this->errorResult(
-                        409,
-                        'OCCUPANCY_CLOUD_CONFLICT',
-                        'Requested cloud does not match the existing occupancy ownership.'
-                    );
+                $persisted = $this->persistNewCredential(
+                    $locator,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $fence,
+                    $intentHash,
+                    $authoritativeNow,
+                    $replacement['replacedCredRef']
+                );
+
+                $finalized = $this->finalizeCredentialMutation(
+                    $conn,
+                    $locator,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $persisted['op'],
+                    $persisted['credEntity'],
+                    $persisted['fence'],
+                    $intentHash,
+                    $replacement['replacedCredRef'],
+                    $replacement['cleanupRevocationOpId']
+                );
+                if ($finalized['action'] === 'respond') {
+                    return $finalized['response'];
                 }
 
-                if ($fence->realm_id !== null && (int)$fence->realm_id !== (int)$realm->id) {
-                    $conn->rollback();
-
-                    return $this->errorResult(
-                        409,
-                        'OCCUPANCY_REALM_CONFLICT',
-                        'Requested realm does not match the existing occupancy ownership.'
-                    );
-                }
-            }
-
-            $authoritativeNow = $this->authoritativeNow($conn);
-
-            // 3. Terminal revocation fence check (never reopen even with higher generation).
-            if ($fence->authorization_state === 'REVOKED') {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    409,
-                    'OCCUPANCY_REVOKED',
-                    'Occupancy authorization has been terminally revoked.'
-                );
-            }
-
-            // 4. Stale accessGeneration check.
-            if ($fence->authorization_state === 'AUTHORIZED' && $input['accessGeneration'] < (int)$fence->access_generation) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    409,
-                    'STALE_GENERATION',
-                    'Incoming accessGeneration is older than the current occupancy fence generation.'
-                );
-            }
-
-            // 5. Superseding effective Billing resourceVersion check (MDU-RAD-03).
-            if ($fence->latest_resource_version !== null && $input['billingResourceVersion'] < (int)$fence->latest_resource_version) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    409,
-                    'SUPERSEDED_AUTHORIZATION',
-                    'Billing resourceVersion has been superseded by a newer effective authorization.'
-                );
-            }
-            if ($input['knownSupersedingResourceVersion'] !== null
-                && $input['billingResourceVersion'] < $input['knownSupersedingResourceVersion']
-            ) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    409,
-                    'SUPERSEDED_AUTHORIZATION',
-                    'Billing resourceVersion is superseded by knownSupersedingResourceVersion.'
-                );
-            }
-
-            // 6. Gateway policy application and isolation verification evidence (MDU-RAD-01, MDU-RAD-03).
-            if (!$input['gatewayApplied'] || !$input['isolationVerified']) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    422,
-                    'GATEWAY_POLICY_UNCONFIRMED',
-                    'Confirmed applied gateway policy and verified isolation evidence are required before PPSK creation.'
-                );
-            }
-
-            // 7. Reliable mutation-boundary deadline enforcement (MDU-RAD-03, AC-RAD-13).
-            if ($input['accessValidUntil'] === null) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'DEFINITIVE_FAILURE',
-                    422,
-                    'INVALID_DEADLINE',
-                    'accessValidUntil timestamp is invalid.'
-                );
-            }
-            if ($authoritativeNow >= $input['accessValidUntil']) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'DEFINITIVE_FAILURE',
-                    422,
-                    'CREATION_DEADLINE_EXPIRED',
-                    'Initial credential creation authorization deadline (accessValidUntil) has expired.'
-                );
-            }
-
-            // 8. Do not create a competing credential while an uncertain operation or unresolved revocation exists.
-            $pendingUnknown = $opsTable->find()
-                ->where([
-                    'occupancy_id' => $input['occupancyId'],
-                    'logical_result' => 'PENDING_UNKNOWN',
-                    'operation_id !=' => $input['operationId'],
-                ])
-                ->first();
-            if ($pendingUnknown) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    409,
-                    'PENDING_OPERATION_IN_FLIGHT',
-                    'Cannot start a new credential operation while an uncertain operation exists for this occupancy.'
-                );
-            }
-
-            $unresolvedRevocation = $revTable->find()
-                ->where([
-                    'occupancy_id' => $input['occupancyId'],
-                    'aggregate_status !=' => 'COMPLETED',
-                ])
-                ->first();
-            if ($unresolvedRevocation) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    409,
-                    'REVOCATION_UNRESOLVED',
-                    'Unresolved revocation/corrective enforcement must complete before provisioning.'
-                );
-            }
-
-            // 9. Handle existing active credential on this occupancy.
-            $existingActiveCred = $credsTable->find()
-                ->where(['occupancy_id' => $input['occupancyId'], 'status' => 'ACTIVE'])
-                ->epilog('FOR UPDATE')
-                ->first();
-
-            if ($operationType === 'ENSURE_ACTIVE' && $existingActiveCred) {
-                $suppliedPpskHmac = $this->cipher->hmac($input['ppsk']);
-                $origOp = $opsTable->find()
-                    ->where(['operation_id' => $existingActiveCred->created_operation_id])
-                    ->first();
-                $compatibleBinding = (int)$existingActiveCred->realm_id === (int)$realm->id
-                    && (int)$existingActiveCred->realm_vlan_id === (int)$realmVlan->id
-                    && (string)$existingActiveCred->username === $input['username']
-                    && hash_equals((string)$existingActiveCred->ppsk_hmac, $suppliedPpskHmac)
-                    && $origOp !== null
-                    && $origOp->logical_result === 'SUCCEEDED';
-
-                if ($compatibleBinding) {
-                    $op = $this->persistOperationRecord($opsTable, [
-                        'operation_id' => $input['operationId'],
-                        'operation_type' => $operationType,
-                        'occupancy_id' => $input['occupancyId'],
-                        'access_generation' => $input['accessGeneration'],
-                        'cloud_id' => $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
-                        'realm_id' => (int)$realm->id,
-                        'realm_vlan_id' => (int)$realmVlan->id,
-                        'vlan' => (int)$realmVlan->vlan,
-                        'billing_resource_version' => $input['billingResourceVersion'],
-                        'access_valid_until' => $input['accessValidUntil'],
-                        'gateway_policy_ref' => $input['gatewayPolicyRef'],
-                        'gateway_applied_at' => $input['gatewayAppliedAt'],
-                        'gateway_evidence_hash' => $input['gatewayEvidenceHash'],
-                        'request_intent_hash' => $intentHash,
-                        'logical_result' => 'SUCCEEDED',
-                        'http_status' => 200,
-                        'credential_id' => (int)$existingActiveCred->id,
-                        'credential_ref' => $existingActiveCred->credential_ref,
-                        'committed_at' => $authoritativeNow,
-                        'evidence_json' => json_encode([
-                            'existingCredentialReturned' => true,
-                            'originalCreationOperationId' => $existingActiveCred->created_operation_id,
-                            'username' => $existingActiveCred->username,
-                            'authoritativeCommitTime' => $this->formatTime($authoritativeNow),
-                            'gatewayPolicyRef' => $input['gatewayPolicyRef'],
-                            'gatewayAppliedAt' => $this->formatTime($input['gatewayAppliedAt']),
-                            'isolationVerified' => true,
-                        ]),
-                    ]);
-
-                    $fence->access_generation = max((int)$fence->access_generation, $input['accessGeneration']);
-                    $fence->latest_resource_version = max(
-                        (int)($fence->latest_resource_version ?? 0),
-                        $input['billingResourceVersion']
-                    );
-                    $fencesTable->saveOrFail($fence);
-
-                    $conn->commit();
-                    $body = $this->formatPpskOperationResponse($op, $fence, $existingActiveCred);
-                    $body['existingCredential'] = true;
-
-                    return ['status' => 200, 'body' => $body];
-                }
-
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    409,
-                    'CREDENTIAL_ALREADY_EXISTS_CONFLICT',
-                    'An active credential with a different binding or credential identity already exists for this occupancy.'
-                );
-            }
-
-            // 10. Validate username and PPSK uniqueness/non-reuse before creating a new credential.
-            $existingCredUsername = $credsTable->find()
-                ->where(['username' => $input['username']])
-                ->epilog('FOR UPDATE')
-                ->first();
-            $existingPuUsername = $puTable->find()
-                ->where(['PermanentUsers.username' => $input['username']])
-                ->epilog('FOR UPDATE')
-                ->first();
-            if ($existingCredUsername || $existingPuUsername) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    409,
-                    'USERNAME_CONFLICT',
-                    'Supplied username is already in use or was previously bound to another credential; supply a unique username per credential.'
-                );
-            }
-
-            $ppskConflict = $puTable->find()
-                ->where([
-                    'PermanentUsers.realm_id' => (int)$realm->id,
-                    'PermanentUsers.ppsk' => $input['ppsk'],
-                ])
-                ->epilog('FOR UPDATE')
-                ->first();
-            if ($ppskConflict) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    409,
-                    'PPSK_CONFLICT',
-                    'Supplied PPSK collides with an existing credential in this realm.'
-                );
-            }
-
-            if ($this->collidesWithRealmDefaultKey($locator, (int)$realm->id, $input['ppsk'])) {
-                return $this->recordFailureAndCommit(
-                    $conn,
-                    $opsTable,
-                    $operationType,
-                    $input,
-                    $realm,
-                    $realmVlan,
-                    $intentHash,
-                    $authoritativeNow,
-                    'REJECTED',
-                    422,
-                    'INVALID_PPSK',
-                    'Supplied PPSK cannot match a dynamic client default fallback key.'
-                );
-            }
-
-            // 11. For authorized REPLACE, disable the prior active credential, clear its PMKs,
-            // and ALWAYS persist scoped corrective revocation cleanup (even without active radacct).
-            $oldReplacedCred = null;
-            $cleanupRevocationOpId = null;
-            if ($operationType === 'REPLACE' && $existingActiveCred) {
-                $oldReplacedCred = $existingActiveCred;
-                $this->disableCredentialEntity($locator, $existingActiveCred, $input['operationId'], $authoritativeNow, 'terminated');
-                $fence->active_credential_id = null;
-                $fencesTable->saveOrFail($fence);
-
-                $cleanupOpId = 'replace-cleanup:' . $input['operationId'];
-                $cleanupIntentHash = $this->cipher->canonicalHash([
-                    'occupancyId' => $input['occupancyId'],
-                    'accessGeneration' => $input['accessGeneration'],
-                    'scope' => 'CORRECTIVE_CREDENTIAL',
-                    'targetCredentialRef' => $oldReplacedCred->credential_ref,
-                    'targetOperationId' => null,
-                ]);
-                $revOpEntity = $revTable->newEntity([
-                    'operation_id' => $cleanupOpId,
-                    'occupancy_id' => $input['occupancyId'],
-                    'access_generation' => $input['accessGeneration'],
-                    'revocation_scope' => 'CORRECTIVE_CREDENTIAL',
-                    'target_credential_ref' => $oldReplacedCred->credential_ref,
-                    'target_operation_id' => null,
-                    'request_intent_hash' => $cleanupIntentHash,
-                    'phase' => 'REVOKING_SESSIONS',
-                    'execution_status' => 'PENDING',
-                    'aggregate_status' => 'PENDING',
-                    'fence_confirmed' => 1,
-                    'fence_confirmed_at' => $authoritativeNow,
-                    'credential_disabled' => 1,
-                    'credential_absent' => 0,
-                    'sessions_discovered_count' => 0,
-                    'sessions_confirmed_count' => 0,
-                    'evidence_valid' => 1,
-                    'retry_count' => 0,
-                    'max_retries' => (int)Configure::read('Mdu.revocation.maxRetries', 5),
-                    'claim_generation' => 0,
-                    'diagnostics_json' => json_encode(['reason' => 'Disconnect sessions for replaced credential']),
-                ]);
-                $revTable->saveOrFail($revOpEntity);
-                $cleanupRevocationOpId = $cleanupOpId;
-            }
-
-            // 12. Provision PermanentUser + MduCredential + Fence + Operation Outcome atomically using supplied username & PPSK.
-            $profile = $this->resolveProfile($locator, $realm, $input['profileId'], $input['profileName']);
-            $ppskPlain = $input['ppsk'];
-            $username = $input['username'];
-            $credRef = 'cred_' . Text::uuid();
-            $randomPassword = $this->cipher->generatePassword();
-
-            $puEntity = $puTable->newEntity([
-                'username' => $username,
-                'password' => $randomPassword,
-                'token' => '',
-                'name' => 'MDU',
-                'surname' => substr($input['occupancyId'], 0, 50),
-                'address' => '',
-                'phone' => '',
-                'email' => '',
-                'auth_type' => 'sql',
-                'active' => 1,
-                'admin_state' => 'active',
-                'realm_id' => (int)$realm->id,
-                'realm' => (string)$realm->name,
-                'profile_id' => $profile ? (int)$profile->id : null,
-                'profile' => $profile ? (string)$profile->name : '',
-                'realm_vlan_id' => (int)$realmVlan->id,
-                'cloud_id' => $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
-                'ppsk' => $ppskPlain,
-                'session_limit' => $input['sessionLimit'],
-                'track_auth' => 0,
-                'track_acct' => 1,
-            ]);
-            $puTable->saveOrFail($puEntity);
-
-            $encrypted = $this->cipher->encrypt($ppskPlain, $credRef . '|' . $input['occupancyId']);
-            $credEntity = $credsTable->newEntity([
-                'credential_ref' => $credRef,
-                'occupancy_id' => $input['occupancyId'],
-                'active_occupancy_guard' => $input['occupancyId'],
-                'access_generation' => $input['accessGeneration'],
-                'realm_id' => (int)$realm->id,
-                'realm_vlan_id' => (int)$realmVlan->id,
-                'vlan' => (int)$realmVlan->vlan,
-                'permanent_user_id' => (int)$puEntity->id,
-                'username' => $username,
-                'status' => 'ACTIVE',
-                'ppsk_ciphertext' => $encrypted['ciphertext'],
-                'ppsk_iv' => $encrypted['iv'],
-                'ppsk_tag' => $encrypted['tag'],
-                'ppsk_hmac' => $encrypted['hmac'],
-                'created_operation_id' => $input['operationId'],
-            ]);
-            $credsTable->saveOrFail($credEntity);
-
-            $fence->authorization_state = 'AUTHORIZED';
-            $fence->access_generation = $input['accessGeneration'];
-            $fence->cloud_id = $realm->cloud_id !== null ? (int)$realm->cloud_id : null;
-            $fence->realm_id = (int)$realm->id;
-            $fence->realm_vlan_id = (int)$realmVlan->id;
-            $fence->vlan = (int)$realmVlan->vlan;
-            $fence->active_credential_id = (int)$credEntity->id;
-            $fence->latest_resource_version = max(
-                (int)($fence->latest_resource_version ?? 0),
-                $input['billingResourceVersion']
-            );
-            $fencesTable->saveOrFail($fence);
-
-            $op = $this->persistOperationRecord($opsTable, [
-                'operation_id' => $input['operationId'],
-                'operation_type' => $operationType,
-                'occupancy_id' => $input['occupancyId'],
-                'access_generation' => $input['accessGeneration'],
-                'cloud_id' => $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
-                'realm_id' => (int)$realm->id,
-                'realm_vlan_id' => (int)$realmVlan->id,
-                'vlan' => (int)$realmVlan->vlan,
-                'billing_resource_version' => $input['billingResourceVersion'],
-                'access_valid_until' => $input['accessValidUntil'],
-                'gateway_policy_ref' => $input['gatewayPolicyRef'],
-                'gateway_applied_at' => $input['gatewayAppliedAt'],
-                'gateway_evidence_hash' => $input['gatewayEvidenceHash'],
-                'request_intent_hash' => $intentHash,
-                'logical_result' => 'SUCCEEDED',
-                'http_status' => 201,
-                'credential_id' => (int)$credEntity->id,
-                'credential_ref' => $credRef,
-                'committed_at' => $authoritativeNow,
-                'evidence_json' => json_encode([
-                    'username' => $username,
-                    'authoritativeCommitTime' => $this->formatTime($authoritativeNow),
-                    'gatewayPolicyRef' => $input['gatewayPolicyRef'],
-                    'gatewayAppliedAt' => $this->formatTime($input['gatewayAppliedAt']),
-                    'isolationVerified' => true,
-                    'replacedCredentialRef' => $oldReplacedCred ? $oldReplacedCred->credential_ref : null,
-                ]),
-            ]);
-
-                // Final pre-commit authoritative deadline & safety-margin validation while holding fence lock.
-                $finalNow = $this->authoritativeNow($conn);
-                $marginSeconds = max(0.0, (float)Configure::read('Mdu.ppsk.commitSafetyMarginSeconds', 1.0));
-                $marginUs = (int)round($marginSeconds * 1000000);
-                $finalDeadlineCutoff = $marginUs > 0 ? $finalNow->modify(sprintf('+%d microseconds', $marginUs)) : $finalNow;
-                if ($finalNow >= $input['accessValidUntil'] || $finalDeadlineCutoff >= $input['accessValidUntil']) {
-                    $conn->rollback();
-
-                    return $this->recordDeadlineFailureSeparateTx(
-                        $conn,
-                        $opsTable,
-                        $fencesTable,
-                        $operationType,
-                        $input,
-                        $realm,
-                        $realmVlan,
-                        $intentHash,
-                        $finalNow,
-                        $finalNow >= $input['accessValidUntil']
-                            ? 'Credential creation authorization deadline (accessValidUntil) expired before commit.'
-                            : 'Insufficient authorization time remaining before accessValidUntil commit safety margin.'
-                    );
-                }
-
-                // Record authoritative commit-boundary timestamp immediately before commit.
-                $op->committed_at = $finalNow;
-                $op->evidence_json = json_encode([
-                    'username' => $username,
-                    'authoritativeCommitTime' => $this->formatTime($finalNow),
-                    'gatewayPolicyRef' => $input['gatewayPolicyRef'],
-                    'gatewayAppliedAt' => $this->formatTime($input['gatewayAppliedAt']),
-                    'isolationVerified' => true,
-                    'replacedCredentialRef' => $oldReplacedCred ? $oldReplacedCred->credential_ref : null,
-                    'priorCredentialCleanupOperationId' => $cleanupRevocationOpId,
-                ]);
-                $opsTable->saveOrFail($op);
-
-                $conn->commit();
-
-                $postCommitVerifier = Configure::read('Mdu.ppsk.postCommitVerifier');
-                if (is_callable($postCommitVerifier) && !$postCommitVerifier($input['operationId'], $input, $conn)) {
-                    return $this->reconcileUncertainCommit(
-                        $conn,
-                        $locator,
-                        $opsTable,
-                        $fencesTable,
-                        $credsTable,
-                        $input['operationId'],
-                        $input['occupancyId'],
-                        (int)$credEntity->id,
-                        $finalNow
-                    );
-                }
-                break;
+                return $finalized['response'];
             } catch (Throwable $e) {
                 if ($conn->inTransaction()) {
                     $conn->rollback();
@@ -1037,82 +395,711 @@ class MduPpskService
             }
         }
 
+        throw new \LogicException('Unreachable PPSK mutation retry state.');
+    }
+
+    /**
+     * Parse payload, resolve initial Realm/VLAN, verify tenant scope, and compute intent hash.
+     */
+    private function prepareCredentialMutation(string $operationType, array $payload, ?array $clientContext): array
+    {
+        $parsed = $this->parseMutationPayload($operationType, $payload);
+        if (!$parsed['valid']) {
+            return ['ok' => false, 'response' => $this->errorResult(400, $parsed['errorCode'], $parsed['message'])];
+        }
+        $input = $parsed['data'];
+
+        $locator = TableRegistry::getTableLocator();
+        $realm = $this->resolveRealm($locator->get('Realms'), $input['realmId'], $input['realmName']);
+        if (!$realm) {
+            return ['ok' => false, 'response' => $this->errorResult(422, 'REALM_NOT_FOUND', 'Target realm does not exist.')];
+        }
+
+        if ($clientContext !== null) {
+            $scopeErr = (new MduServiceAuth())->checkTenantScope(
+                $clientContext,
+                (int)$realm->id,
+                $realm->cloud_id !== null ? (int)$realm->cloud_id : null
+            );
+            if ($scopeErr !== null) {
+                return ['ok' => false, 'response' => $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message'])];
+            }
+        }
+
+        $realmVlan = $this->resolveRealmVlan($locator->get('RealmVlans'), (int)$realm->id, $input['realmVlanId'], $input['vlan']);
+        if (!$realmVlan) {
+            return ['ok' => false, 'response' => $this->errorResult(422, 'VLAN_NOT_FOUND', 'Target apartment VLAN does not exist in realm.')];
+        }
+
+        $intentHash = $this->buildIntentHash($operationType, $input, (int)$realm->id, (int)$realmVlan->id, (int)$realmVlan->vlan);
+
+        return [
+            'ok' => true,
+            'input' => $input,
+            'realm' => $realm,
+            'realmVlan' => $realmVlan,
+            'intentHash' => $intentHash,
+        ];
+    }
+
+    /**
+     * Acquire Cloud -> Realm -> Operation -> Occupancy Fence locks in canonical order
+     * and handle idempotent operation replays before or after fence acquisition.
+     */
+    private function lockMutationResources(
+        Connection $conn,
+        $locator,
+        array $input,
+        $realm,
+        string $intentHash,
+        ?array $clientContext
+    ): array {
+        $realmsTable = $locator->get('Realms');
+        $realmVlansTable = $locator->get('RealmVlans');
+        $opsTable = $locator->get('MduPpskOperations');
+        $fencesTable = $locator->get('MduOccupancyFences');
+
+        if ($realm->cloud_id !== null) {
+            $lockedCloud = $locator->get('Clouds')->find()
+                ->where(['Clouds.id' => (int)$realm->cloud_id])
+                ->epilog('FOR UPDATE')
+                ->first();
+            if (!$lockedCloud) {
+                $conn->rollback();
+
+                return ['action' => 'respond', 'response' => $this->errorResult(422, 'REALM_NOT_FOUND', 'Target realm parent cloud no longer exists.')];
+            }
+        }
+
+        $lockedRealm = $realmsTable->find()
+            ->where(['Realms.id' => (int)$realm->id])
+            ->epilog('FOR UPDATE')
+            ->first();
+        if (!$lockedRealm) {
+            $conn->rollback();
+
+            return ['action' => 'respond', 'response' => $this->errorResult(422, 'REALM_NOT_FOUND', 'Target realm does not exist.')];
+        }
+
+        $lockedVlan = $this->resolveRealmVlan($realmVlansTable, (int)$lockedRealm->id, $input['realmVlanId'], $input['vlan']);
+        if (!$lockedVlan) {
+            $conn->rollback();
+
+            return ['action' => 'respond', 'response' => $this->errorResult(422, 'VLAN_NOT_FOUND', 'Target apartment VLAN does not exist in realm.')];
+        }
+
+        $existingOp = $this->findOperationForUpdate($opsTable, $input['operationId']);
+        if ($existingOp !== null) {
+            return ['action' => 'respond', 'response' => $this->handleExistingOperation($conn, $existingOp, $intentHash, $clientContext)];
+        }
+
+        $this->acquireOccupancyFenceLock($conn, $input['occupancyId']);
+        $fence = $fencesTable->find()
+            ->where(['occupancy_id' => $input['occupancyId']])
+            ->epilog('FOR UPDATE')
+            ->first();
+
+        $existingOpAfterLock = $this->findOperationForUpdate($opsTable, $input['operationId']);
+        if ($existingOpAfterLock !== null) {
+            return ['action' => 'respond', 'response' => $this->handleExistingOperation($conn, $existingOpAfterLock, $intentHash, $clientContext)];
+        }
+
+        return [
+            'action' => 'continue',
+            'realm' => $lockedRealm,
+            'realmVlan' => $lockedVlan,
+            'fence' => $fence,
+        ];
+    }
+
+    /**
+     * Validate occupancy ownership, terminal revocation, generation/version fencing,
+     * gateway policy evidence, creation deadline, and unresolved operations under lock.
+     */
+    private function validateLockedLifecycleGuards(
+        Connection $conn,
+        $locator,
+        string $operationType,
+        array $input,
+        $realm,
+        $realmVlan,
+        $fence,
+        string $intentHash,
+        FrozenTime $authoritativeNow,
+        ?array $clientContext
+    ): ?array {
+        $opsTable = $locator->get('MduPpskOperations');
+        $revTable = $locator->get('MduRevocationOperations');
+
+        if ($fence->realm_id !== null || $fence->cloud_id !== null) {
+            if ($clientContext !== null) {
+                $scopeErr = (new MduServiceAuth())->checkHistoricalTenantScope(
+                    $clientContext,
+                    $fence->realm_id !== null ? (int)$fence->realm_id : null,
+                    $fence->cloud_id !== null ? (int)$fence->cloud_id : null
+                );
+                if ($scopeErr !== null) {
+                    $conn->rollback();
+
+                    return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                }
+            }
+
+            if ($fence->cloud_id !== null
+                && ($realm->cloud_id === null || (int)$fence->cloud_id !== (int)$realm->cloud_id)
+            ) {
+                $conn->rollback();
+
+                return $this->errorResult(
+                    409,
+                    'OCCUPANCY_CLOUD_CONFLICT',
+                    'Requested cloud does not match the existing occupancy ownership.'
+                );
+            }
+
+            if ($fence->realm_id !== null && (int)$fence->realm_id !== (int)$realm->id) {
+                $conn->rollback();
+
+                return $this->errorResult(
+                    409,
+                    'OCCUPANCY_REALM_CONFLICT',
+                    'Requested realm does not match the existing occupancy ownership.'
+                );
+            }
+        }
+
+        if ($fence->authorization_state === MduLifecycleStates::OCCUPANCY_REVOKED) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 409, 'OCCUPANCY_REVOKED',
+                'Occupancy authorization has been terminally revoked.'
+            );
+        }
+
+        if ($fence->authorization_state === MduLifecycleStates::OCCUPANCY_AUTHORIZED
+            && $input['accessGeneration'] < (int)$fence->access_generation
+        ) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 409, 'STALE_GENERATION',
+                'Incoming accessGeneration is older than the current occupancy fence generation.'
+            );
+        }
+
+        if ($fence->latest_resource_version !== null && $input['billingResourceVersion'] < (int)$fence->latest_resource_version) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 409, 'SUPERSEDED_AUTHORIZATION',
+                'Billing resourceVersion has been superseded by a newer effective authorization.'
+            );
+        }
+        if ($input['knownSupersedingResourceVersion'] !== null
+            && $input['billingResourceVersion'] < $input['knownSupersedingResourceVersion']
+        ) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 409, 'SUPERSEDED_AUTHORIZATION',
+                'Billing resourceVersion is superseded by knownSupersedingResourceVersion.'
+            );
+        }
+
+        if (!$input['gatewayApplied'] || !$input['isolationVerified']) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 422, 'GATEWAY_POLICY_UNCONFIRMED',
+                'Confirmed applied gateway policy and verified isolation evidence are required before PPSK creation.'
+            );
+        }
+
+        if ($input['accessValidUntil'] === null) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_DEFINITIVE_FAILURE, 422, 'INVALID_DEADLINE',
+                'accessValidUntil timestamp is invalid.'
+            );
+        }
+        if ($authoritativeNow >= $input['accessValidUntil']) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_DEFINITIVE_FAILURE, 422, 'CREATION_DEADLINE_EXPIRED',
+                'Initial credential creation authorization deadline (accessValidUntil) has expired.'
+            );
+        }
+
+        $pendingUnknown = $opsTable->find()
+            ->where([
+                'occupancy_id' => $input['occupancyId'],
+                'logical_result' => MduLifecycleStates::PPSK_RESULT_PENDING_UNKNOWN,
+                'operation_id !=' => $input['operationId'],
+            ])
+            ->first();
+        if ($pendingUnknown) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 409, 'PENDING_OPERATION_IN_FLIGHT',
+                'Cannot start a new credential operation while an uncertain operation exists for this occupancy.'
+            );
+        }
+
+        $unresolvedRevocation = $revTable->find()
+            ->where([
+                'occupancy_id' => $input['occupancyId'],
+                'aggregate_status !=' => MduLifecycleStates::REVOCATION_AGG_COMPLETED,
+            ])
+            ->first();
+        if ($unresolvedRevocation) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 409, 'REVOCATION_UNRESOLVED',
+                'Unresolved revocation/corrective enforcement must complete before provisioning.'
+            );
+        }
+
+        return null;
+    }
+
+    /**
+     * Lock and evaluate any existing active credential for ENSURE_ACTIVE compatibility or REPLACE.
+     */
+    private function handleExistingActiveCredential(
+        Connection $conn,
+        $locator,
+        string $operationType,
+        array $input,
+        $realm,
+        $realmVlan,
+        $fence,
+        string $intentHash,
+        FrozenTime $authoritativeNow
+    ): array {
+        $opsTable = $locator->get('MduPpskOperations');
+        $fencesTable = $locator->get('MduOccupancyFences');
+        $credsTable = $locator->get('MduCredentials');
+
+        $existingActiveCred = $credsTable->find()
+            ->where(['occupancy_id' => $input['occupancyId'], 'status' => MduLifecycleStates::CREDENTIAL_ACTIVE])
+            ->epilog('FOR UPDATE')
+            ->first();
+
+        if ($operationType === 'ENSURE_ACTIVE' && $existingActiveCred) {
+            $suppliedPpskHmac = $this->cipher->hmac($input['ppsk']);
+            $origOp = $opsTable->find()
+                ->where(['operation_id' => $existingActiveCred->created_operation_id])
+                ->first();
+            $compatibleBinding = (int)$existingActiveCred->realm_id === (int)$realm->id
+                && (int)$existingActiveCred->realm_vlan_id === (int)$realmVlan->id
+                && (string)$existingActiveCred->username === $input['username']
+                && hash_equals((string)$existingActiveCred->ppsk_hmac, $suppliedPpskHmac)
+                && $origOp !== null
+                && $origOp->logical_result === MduLifecycleStates::PPSK_RESULT_SUCCEEDED;
+
+            if ($compatibleBinding) {
+                $op = $this->persistOperationRecord($opsTable, [
+                    'operation_id' => $input['operationId'],
+                    'operation_type' => $operationType,
+                    'occupancy_id' => $input['occupancyId'],
+                    'access_generation' => $input['accessGeneration'],
+                    'cloud_id' => $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
+                    'realm_id' => (int)$realm->id,
+                    'realm_vlan_id' => (int)$realmVlan->id,
+                    'vlan' => (int)$realmVlan->vlan,
+                    'billing_resource_version' => $input['billingResourceVersion'],
+                    'access_valid_until' => $input['accessValidUntil'],
+                    'gateway_policy_ref' => $input['gatewayPolicyRef'],
+                    'gateway_applied_at' => $input['gatewayAppliedAt'],
+                    'gateway_evidence_hash' => $input['gatewayEvidenceHash'],
+                    'request_intent_hash' => $intentHash,
+                    'logical_result' => MduLifecycleStates::PPSK_RESULT_SUCCEEDED,
+                    'http_status' => 200,
+                    'credential_id' => (int)$existingActiveCred->id,
+                    'credential_ref' => $existingActiveCred->credential_ref,
+                    'committed_at' => $authoritativeNow,
+                    'evidence_json' => json_encode([
+                        'existingCredentialReturned' => true,
+                        'originalCreationOperationId' => $existingActiveCred->created_operation_id,
+                        'username' => $existingActiveCred->username,
+                        'authoritativeCommitTime' => $this->formatTime($authoritativeNow),
+                        'gatewayPolicyRef' => $input['gatewayPolicyRef'],
+                        'gatewayAppliedAt' => $this->formatTime($input['gatewayAppliedAt']),
+                        'isolationVerified' => true,
+                    ]),
+                ]);
+
+                $this->transitions->updateAuthorizedOccupancy(
+                    $fence,
+                    $input['accessGeneration'],
+                    $input['billingResourceVersion']
+                );
+                $fencesTable->saveOrFail($fence);
+
+                $conn->commit();
+                $body = $this->formatPpskOperationResponse($op, $fence, $existingActiveCred);
+                $body['existingCredential'] = true;
+
+                return ['action' => 'respond', 'response' => ['status' => 200, 'body' => $body]];
+            }
+
+            return [
+                'action' => 'respond',
+                'response' => $this->recordFailureAndCommit(
+                    $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                    MduLifecycleStates::PPSK_RESULT_REJECTED, 409, 'CREDENTIAL_ALREADY_EXISTS_CONFLICT',
+                    'An active credential with a different binding or credential identity already exists for this occupancy.'
+                ),
+            ];
+        }
+
+        return ['action' => 'continue', 'existingActiveCred' => $existingActiveCred];
+    }
+
+    /**
+     * Validate username non-reuse, realm PPSK uniqueness, and absence of default-key collisions.
+     */
+    private function validateCredentialUniqueness(
+        Connection $conn,
+        $locator,
+        string $operationType,
+        array $input,
+        $realm,
+        $realmVlan,
+        string $intentHash,
+        FrozenTime $authoritativeNow
+    ): ?array {
+        $opsTable = $locator->get('MduPpskOperations');
+        $credsTable = $locator->get('MduCredentials');
+        $puTable = $locator->get('PermanentUsers');
+
+        $existingCredUsername = $credsTable->find()
+            ->where(['username' => $input['username']])
+            ->epilog('FOR UPDATE')
+            ->first();
+        $existingPuUsername = $puTable->find()
+            ->where(['PermanentUsers.username' => $input['username']])
+            ->epilog('FOR UPDATE')
+            ->first();
+        if ($existingCredUsername || $existingPuUsername) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 409, 'USERNAME_CONFLICT',
+                'Supplied username is already in use or was previously bound to another credential; supply a unique username per credential.'
+            );
+        }
+
+        $ppskConflict = $puTable->find()
+            ->where([
+                'PermanentUsers.realm_id' => (int)$realm->id,
+                'PermanentUsers.ppsk' => $input['ppsk'],
+            ])
+            ->epilog('FOR UPDATE')
+            ->first();
+        if ($ppskConflict) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 409, 'PPSK_CONFLICT',
+                'Supplied PPSK collides with an existing credential in this realm.'
+            );
+        }
+
+        if ($this->collidesWithRealmDefaultKey($locator, (int)$realm->id, $input['ppsk'])) {
+            return $this->recordFailureAndCommit(
+                $conn, $opsTable, $operationType, $input, $realm, $realmVlan, $intentHash, $authoritativeNow,
+                MduLifecycleStates::PPSK_RESULT_REJECTED, 422, 'INVALID_PPSK',
+                'Supplied PPSK cannot match a dynamic client default fallback key.'
+            );
+        }
+
+        return null;
+    }
+
+    /**
+     * Disable the prior active credential on REPLACE and create its scoped corrective revocation.
+     *
+     * @return array{replacedCredRef:?string,cleanupRevocationOpId:?string}
+     */
+    private function prepareCredentialReplacement(
+        $locator,
+        string $operationType,
+        array $input,
+        $fence,
+        $existingActiveCred,
+        FrozenTime $authoritativeNow
+    ): array {
+        if ($operationType !== 'REPLACE' || !$existingActiveCred) {
+            return ['replacedCredRef' => null, 'cleanupRevocationOpId' => null];
+        }
+
+        $fencesTable = $locator->get('MduOccupancyFences');
+        $revTable = $locator->get('MduRevocationOperations');
+
+        $this->disableCredentialEntity($locator, $existingActiveCred, $input['operationId'], $authoritativeNow, 'terminated');
+        $fence->active_credential_id = null;
+        $fencesTable->saveOrFail($fence);
+
+        $cleanupOpId = 'replace-cleanup:' . $input['operationId'];
+        $cleanupIntentHash = $this->cipher->canonicalHash([
+            'occupancyId' => $input['occupancyId'],
+            'accessGeneration' => $input['accessGeneration'],
+            'scope' => MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE,
+            'targetCredentialRef' => $existingActiveCred->credential_ref,
+            'targetOperationId' => null,
+        ]);
+        $revOpEntity = $revTable->newEntity([
+            'operation_id' => $cleanupOpId,
+            'occupancy_id' => $input['occupancyId'],
+            'access_generation' => $input['accessGeneration'],
+            'revocation_scope' => MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE,
+            'target_credential_ref' => $existingActiveCred->credential_ref,
+            'target_operation_id' => null,
+            'request_intent_hash' => $cleanupIntentHash,
+            'phase' => MduLifecycleStates::REVOCATION_PHASE_SESSIONS,
+            'execution_status' => MduLifecycleStates::REVOCATION_EXEC_PENDING,
+            'aggregate_status' => MduLifecycleStates::REVOCATION_AGG_PENDING,
+            'fence_confirmed' => 1,
+            'fence_confirmed_at' => $authoritativeNow,
+            'credential_disabled' => 1,
+            'credential_absent' => 0,
+            'sessions_discovered_count' => 0,
+            'sessions_confirmed_count' => 0,
+            'evidence_valid' => 1,
+            'retry_count' => 0,
+            'max_retries' => (int)Configure::read('Mdu.revocation.maxRetries', 5),
+            'claim_generation' => 0,
+            'diagnostics_json' => json_encode(['reason' => 'Disconnect sessions for replaced credential']),
+        ]);
+        $revTable->saveOrFail($revOpEntity);
+
+        return [
+            'replacedCredRef' => (string)$existingActiveCred->credential_ref,
+            'cleanupRevocationOpId' => $cleanupOpId,
+        ];
+    }
+
+    /**
+     * Persist PermanentUser, encrypted MduCredential, updated OccupancyFence, and PPSK operation record.
+     */
+    private function persistNewCredential(
+        $locator,
+        string $operationType,
+        array $input,
+        $realm,
+        $realmVlan,
+        $fence,
+        string $intentHash,
+        FrozenTime $authoritativeNow,
+        ?string $replacedCredRef
+    ): array {
+        $puTable = $locator->get('PermanentUsers');
+        $credsTable = $locator->get('MduCredentials');
+        $fencesTable = $locator->get('MduOccupancyFences');
+        $opsTable = $locator->get('MduPpskOperations');
+
+        $profile = $this->resolveProfile($locator, $realm, $input['profileId'], $input['profileName']);
+        $ppskPlain = $input['ppsk'];
+        $username = $input['username'];
+        $credRef = 'cred_' . Text::uuid();
+        $randomPassword = $this->cipher->generatePassword();
+
+        $puEntity = $puTable->newEntity([
+            'username' => $username,
+            'password' => $randomPassword,
+            'token' => '',
+            'name' => 'MDU',
+            'surname' => substr($input['occupancyId'], 0, 50),
+            'address' => '',
+            'phone' => '',
+            'email' => '',
+            'auth_type' => 'sql',
+            'active' => 1,
+            'admin_state' => 'active',
+            'realm_id' => (int)$realm->id,
+            'realm' => (string)$realm->name,
+            'profile_id' => $profile ? (int)$profile->id : null,
+            'profile' => $profile ? (string)$profile->name : '',
+            'realm_vlan_id' => (int)$realmVlan->id,
+            'cloud_id' => $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
+            'ppsk' => $ppskPlain,
+            'session_limit' => $input['sessionLimit'],
+            'track_auth' => 0,
+            'track_acct' => 1,
+        ]);
+        $puTable->saveOrFail($puEntity);
+
+        $encrypted = $this->cipher->encrypt($ppskPlain, $credRef . '|' . $input['occupancyId']);
+        $credEntity = $credsTable->newEntity([
+            'credential_ref' => $credRef,
+            'occupancy_id' => $input['occupancyId'],
+            'active_occupancy_guard' => $input['occupancyId'],
+            'access_generation' => $input['accessGeneration'],
+            'realm_id' => (int)$realm->id,
+            'realm_vlan_id' => (int)$realmVlan->id,
+            'vlan' => (int)$realmVlan->vlan,
+            'permanent_user_id' => (int)$puEntity->id,
+            'username' => $username,
+            'status' => MduLifecycleStates::CREDENTIAL_ACTIVE,
+            'ppsk_ciphertext' => $encrypted['ciphertext'],
+            'ppsk_iv' => $encrypted['iv'],
+            'ppsk_tag' => $encrypted['tag'],
+            'ppsk_hmac' => $encrypted['hmac'],
+            'created_operation_id' => $input['operationId'],
+        ]);
+        $credsTable->saveOrFail($credEntity);
+
+        $this->transitions->authorizeOccupancy(
+            $fence,
+            $input['accessGeneration'],
+            (int)$realm->id,
+            $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
+            (int)$realmVlan->id,
+            (int)$realmVlan->vlan,
+            $input['billingResourceVersion'],
+            (int)$credEntity->id
+        );
+        $fencesTable->saveOrFail($fence);
+
+        $op = $this->persistOperationRecord($opsTable, [
+            'operation_id' => $input['operationId'],
+            'operation_type' => $operationType,
+            'occupancy_id' => $input['occupancyId'],
+            'access_generation' => $input['accessGeneration'],
+            'cloud_id' => $realm->cloud_id !== null ? (int)$realm->cloud_id : null,
+            'realm_id' => (int)$realm->id,
+            'realm_vlan_id' => (int)$realmVlan->id,
+            'vlan' => (int)$realmVlan->vlan,
+            'billing_resource_version' => $input['billingResourceVersion'],
+            'access_valid_until' => $input['accessValidUntil'],
+            'gateway_policy_ref' => $input['gatewayPolicyRef'],
+            'gateway_applied_at' => $input['gatewayAppliedAt'],
+            'gateway_evidence_hash' => $input['gatewayEvidenceHash'],
+            'request_intent_hash' => $intentHash,
+            'logical_result' => MduLifecycleStates::PPSK_RESULT_SUCCEEDED,
+            'http_status' => 201,
+            'credential_id' => (int)$credEntity->id,
+            'credential_ref' => $credRef,
+            'committed_at' => $authoritativeNow,
+            'evidence_json' => json_encode([
+                'username' => $username,
+                'authoritativeCommitTime' => $this->formatTime($authoritativeNow),
+                'gatewayPolicyRef' => $input['gatewayPolicyRef'],
+                'gatewayAppliedAt' => $this->formatTime($input['gatewayAppliedAt']),
+                'isolationVerified' => true,
+                'replacedCredentialRef' => $replacedCredRef,
+            ]),
+        ]);
+
+        return [
+            'op' => $op,
+            'credEntity' => $credEntity,
+            'fence' => $fence,
+        ];
+    }
+
+    /**
+     * Revalidate the creation deadline and commit safety margin immediately before COMMIT,
+     * stamp the final authoritative commit-boundary timestamp, commit, and run post-commit verification.
+     */
+    private function finalizeCredentialMutation(
+        Connection $conn,
+        $locator,
+        string $operationType,
+        array $input,
+        $realm,
+        $realmVlan,
+        $op,
+        $credEntity,
+        $fence,
+        string $intentHash,
+        ?string $replacedCredRef,
+        ?string $cleanupRevocationOpId
+    ): array {
+        $opsTable = $locator->get('MduPpskOperations');
+        $fencesTable = $locator->get('MduOccupancyFences');
+        $credsTable = $locator->get('MduCredentials');
+
+        $finalNow = $this->authoritativeNow($conn);
+        $marginSeconds = max(0.0, (float)Configure::read('Mdu.ppsk.commitSafetyMarginSeconds', 1.0));
+        $marginUs = (int)round($marginSeconds * 1000000);
+        $finalDeadlineCutoff = $marginUs > 0 ? $finalNow->modify(sprintf('+%d microseconds', $marginUs)) : $finalNow;
+        if ($finalNow >= $input['accessValidUntil'] || $finalDeadlineCutoff >= $input['accessValidUntil']) {
+            $conn->rollback();
+
+            return [
+                'action' => 'respond',
+                'response' => $this->recordDeadlineFailureSeparateTx(
+                    $conn,
+                    $opsTable,
+                    $fencesTable,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $intentHash,
+                    $finalNow,
+                    $finalNow >= $input['accessValidUntil']
+                        ? 'Credential creation authorization deadline (accessValidUntil) expired before commit.'
+                        : 'Insufficient authorization time remaining before accessValidUntil commit safety margin.'
+                ),
+            ];
+        }
+
+        $op->committed_at = $finalNow;
+        $op->evidence_json = json_encode([
+            'username' => $credEntity->username,
+            'authoritativeCommitTime' => $this->formatTime($finalNow),
+            'gatewayPolicyRef' => $input['gatewayPolicyRef'],
+            'gatewayAppliedAt' => $this->formatTime($input['gatewayAppliedAt']),
+            'isolationVerified' => true,
+            'replacedCredentialRef' => $replacedCredRef,
+            'priorCredentialCleanupOperationId' => $cleanupRevocationOpId,
+        ]);
+        $opsTable->saveOrFail($op);
+
+        $conn->commit();
+
+        $postCommitVerifier = Configure::read('Mdu.ppsk.postCommitVerifier');
+        if (is_callable($postCommitVerifier) && !$postCommitVerifier($input['operationId'], $input, $conn)) {
+            return [
+                'action' => 'respond',
+                'response' => $this->reconcileUncertainCommit(
+                    $conn,
+                    $locator,
+                    $opsTable,
+                    $fencesTable,
+                    $credsTable,
+                    $input['operationId'],
+                    $input['occupancyId'],
+                    (int)$credEntity->id,
+                    $finalNow
+                ),
+            ];
+        }
+
         $body = $this->formatPpskOperationResponse($op, $fence, $credEntity);
         if ($cleanupRevocationOpId !== null) {
             $body['priorCredentialCleanupOperationId'] = $cleanupRevocationOpId;
         }
 
-        return ['status' => 201, 'body' => $body];
+        return [
+            'action' => 'respond',
+            'response' => ['status' => 201, 'body' => $body],
+        ];
     }
 
     /**
      * Disable a credential and its underlying PermanentUser + PMKs cleanly inside an active transaction.
      */
-    public function disableCredentialEntity($locator, $cred, string $revocationOpId, FrozenTime $now, string $adminState = 'terminated'): void
+    private function disableCredentialEntity($locator, $cred, string $revocationOpId, FrozenTime $now, string $adminState = 'terminated'): void
     {
-        $puTable = $locator->get('PermanentUsers');
-        $credsTable = $locator->get('MduCredentials');
-
-        $pu = $puTable->find()->where(['PermanentUsers.id' => $cred->permanent_user_id])->first();
-        if ($pu) {
-            $pu->active = 0;
-            $pu->admin_state = $adminState;
-            // Clearing ppsk triggers PpskBehavior to remove realm_pmks entries for this credential.
-            $pu->ppsk = '';
-            $puTable->saveOrFail($pu);
-        }
-
-        $cred->status = 'REVOKED';
-        $cred->active_occupancy_guard = null;
-        $cred->ppsk_ciphertext = '';
-        $cred->ppsk_iv = '';
-        $cred->ppsk_tag = '';
-        $cred->revocation_operation_id = $revocationOpId;
-        $cred->revoked_at = $now;
-        $credsTable->saveOrFail($cred);
+        $this->credentialLifecycle->disableCredential($locator, $cred, $revocationOpId, $now, $adminState);
     }
 
-    public function acquireOccupancyFenceLock(Connection $conn, string $occupancyId): void
+    private function acquireOccupancyFenceLock(Connection $conn, string $occupancyId): void
     {
-        $stmt = $conn->prepare(
-            "INSERT INTO mdu_occupancy_fences (occupancy_id, access_generation, authorization_state, created, modified)
-             VALUES (?, 0, 'ABSENT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-             ON DUPLICATE KEY UPDATE id = id"
-        );
-        $stmt->execute([$occupancyId]);
+        $this->fenceManager->ensureAndLock($conn, $occupancyId);
     }
 
-    public function authoritativeNow(Connection $conn): FrozenTime
+    private function authoritativeNow(Connection $conn): FrozenTime
     {
-        $provider = $this->clockProvider ?? Configure::read('Mdu.ppsk.clockProvider');
-        if ($provider !== null && is_callable($provider)) {
-            try {
-                $provided = $provider($conn);
-            } catch (Throwable $e) {
-                throw new \RuntimeException('AUTHORITATIVE_TIME_UNAVAILABLE', 0, $e);
-            }
-            if ($provided instanceof FrozenTime) {
-                return $provided->setTimezone('UTC');
-            }
-            if (is_string($provided) && trim($provided) !== '') {
-                return new FrozenTime($provided, new DateTimeZone('UTC'));
-            }
-
-            throw new \RuntimeException('AUTHORITATIVE_TIME_UNAVAILABLE');
-        }
-
-        try {
-            $row = $conn->execute('SELECT UTC_TIMESTAMP(6) AS now_utc')->fetch('assoc');
-        } catch (Throwable $e) {
-            throw new \RuntimeException('AUTHORITATIVE_TIME_UNAVAILABLE', 0, $e);
-        }
-
-        $ts = $row['now_utc'] ?? null;
-        if ($ts === null || trim((string)$ts) === '') {
-            throw new \RuntimeException('AUTHORITATIVE_TIME_UNAVAILABLE');
-        }
-
-        return new FrozenTime((string)$ts, new DateTimeZone('UTC'));
+        return $this->clock->now($conn);
     }
 
     /**
@@ -1241,51 +1228,7 @@ class MduPpskService
 
     private function formatPpskOperationResponse($op, $fence = null, $cred = null): array
     {
-        $locator = TableRegistry::getTableLocator();
-        if ($fence === null) {
-            $fence = $locator->get('MduOccupancyFences')->find()
-                ->where(['occupancy_id' => $op->occupancy_id])
-                ->first();
-        }
-        if ($cred === null && $op->credential_id !== null) {
-            $cred = $locator->get('MduCredentials')->find()
-                ->where(['MduCredentials.id' => $op->credential_id])
-                ->contain(['PermanentUsers'])
-                ->first();
-        }
-
-        $evidenceDecoded = $this->decodeJson($op->evidence_json) ?? [];
-        $out = [
-            'success' => $op->logical_result === 'SUCCEEDED',
-            'operationId' => $op->operation_id,
-            'operationKind' => 'CREDENTIAL_PROVISIONING',
-            'operationType' => $op->operation_type,
-            'logicalResult' => $op->logical_result,
-            'authoritativeAbsence' => in_array($op->logical_result, ['DEFINITIVE_FAILURE', 'REJECTED'], true) && $op->credential_id === null,
-            'credentialRef' => $op->credential_ref,
-            'username' => $cred ? $cred->username : ($evidenceDecoded['username'] ?? null),
-            'committedAt' => $this->formatTime($op->committed_at),
-            'errorCode' => $op->error_code,
-            'errorMessage' => $op->error_message,
-            'authorizationBinding' => [
-                'occupancyId' => $op->occupancy_id,
-                'accessGeneration' => (int)$op->access_generation,
-                'realmId' => (int)$op->realm_id,
-                'realmVlanId' => $op->realm_vlan_id !== null ? (int)$op->realm_vlan_id : null,
-                'vlan' => (int)$op->vlan,
-                'billingResourceVersion' => (int)$op->billing_resource_version,
-                'accessValidUntil' => $this->formatTime($op->access_valid_until),
-                'gatewayPolicyRef' => $op->gateway_policy_ref,
-                'gatewayAppliedAt' => $this->formatTime($op->gateway_applied_at),
-            ],
-            'evidence' => $evidenceDecoded,
-            'currentStatus' => $this->readCurrentOccupancyStatus((string)$op->occupancy_id, $fence),
-        ];
-        if (!empty($evidenceDecoded['priorCredentialCleanupOperationId'])) {
-            $out['priorCredentialCleanupOperationId'] = $evidenceDecoded['priorCredentialCleanupOperationId'];
-        }
-
-        return $out;
+        return $this->statusFormatter->formatPpskOperationResponse($op, $fence, $cred);
     }
 
     private function recordFailureAndCommit(
@@ -1603,21 +1546,7 @@ class MduPpskService
 
     private function isTransientSerializationException(Throwable $e): bool
     {
-        for ($cur = $e; $cur !== null; $cur = $cur->getPrevious()) {
-            if ($cur instanceof \PDOException) {
-                $sqlState = (string)($cur->errorInfo[0] ?? $cur->getCode());
-                $driverCode = (int)($cur->errorInfo[1] ?? 0);
-                if ($sqlState === '40001' || $driverCode === 1020 || $driverCode === 1213) {
-                    return true;
-                }
-            }
-            $msg = $cur->getMessage();
-            if (str_contains($msg, '1020 Record has changed') || str_contains($msg, '1213 Deadlock')) {
-                return true;
-            }
-        }
-
-        return false;
+        return MduTransactionRetry::isRetryableTransactionException($e);
     }
 
     private function parseUtcTime($value): ?FrozenTime
