@@ -1342,7 +1342,10 @@ class MduProvisioningControllerTest extends TestCase
         $workerScript = $tmpDir . '/worker.php';
         $evictLog = $tmpDir . '/evicts.log';
 
-        file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\nrequire " . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n" . <<<'PHP'
+        $workerBootstrap = file_exists(ROOT . '/tests/bootstrap_mdu.php')
+            ? "require " . var_export(ROOT . '/tests/bootstrap_mdu.php', true) . ";\n"
+            : "require " . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n";
+        file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\n" . $workerBootstrap . <<<'PHP'
 use App\Service\Mdu\MduNasService;
 use App\Service\Mdu\RadiusRuntimeSyncInterface;
 use Cake\Core\Configure;
@@ -1956,7 +1959,10 @@ PHP
         $tmpDir = sys_get_temp_dir() . '/mdu_dc_conc_' . uniqid('', true);
         mkdir($tmpDir, 0777, true);
         $workerScript = $tmpDir . '/dc_worker.php';
-        file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\nrequire " . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n" . <<<'PHP'
+        $workerBootstrap = file_exists(ROOT . '/tests/bootstrap_mdu.php')
+            ? "require " . var_export(ROOT . '/tests/bootstrap_mdu.php', true) . ";\n"
+            : "require " . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n";
+        file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\n" . $workerBootstrap . <<<'PHP'
 use App\Service\Mdu\MduDynamicClientService;
 $payload = json_decode($argv[1], true);
 $client = json_decode($argv[2], true);
@@ -2328,10 +2334,12 @@ PHP
             public function evictClient(string $ipAddress): array
             {
                 // Independent connection must already observe deleted Cloud & NAS (locks released)
+                $dbCfg = ConnectionManager::getConfig('test') ?? ConnectionManager::getConfig('default');
                 $freshPdo = new \PDO(
-                    sprintf('mysql:host=%s;dbname=%s;charset=utf8mb4', getenv('DB_HOST') ?: '127.0.0.1', getenv('DB_NAME') ?: 'rd'),
-                    getenv('DB_USER') ?: 'rd',
-                    getenv('DB_PASS') ?: 'rd'
+                    sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', $dbCfg['host'], (int)($dbCfg['port'] ?? 3306), $dbCfg['database']),
+                    $dbCfg['username'],
+                    $dbCfg['password'],
+                    [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
                 );
                 $cloudCnt = (int)$freshPdo->query('SELECT COUNT(*) FROM clouds WHERE id = ' . $this->cid)->fetchColumn();
                 $nasCnt = (int)$freshPdo->query("SELECT COUNT(*) FROM nas WHERE nasname = '198.51.100.241'")->fetchColumn();
@@ -2626,18 +2634,22 @@ PHP
         $puTable = TableRegistry::getTableLocator()->get('PermanentUsers');
         $credsTable = TableRegistry::getTableLocator()->get('MduCredentials');
         $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+        $dbCfg = ConnectionManager::getConfig('test') ?? ConnectionManager::getConfig('default');
         $pdo = new \PDO(
-            sprintf('mysql:host=%s;dbname=%s;charset=utf8mb4', getenv('DB_HOST') ?: '127.0.0.1', getenv('DB_NAME') ?: 'rd'),
-            getenv('DB_USER') ?: 'rd',
-            getenv('DB_PASS') ?: 'rd'
+            sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4', $dbCfg['host'], (int)($dbCfg['port'] ?? 3306), $dbCfg['database']),
+            $dbCfg['username'],
+            $dbCfg['password'],
+            [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
         );
-        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
 
         // Real concurrent parent-deletion vs dependent-creation tests using independent DB connections (proc_open + PDO lock barriers)
         $tmpDir = sys_get_temp_dir() . '/mdu_del_conc_' . uniqid('', true);
         mkdir($tmpDir, 0777, true);
         $workerScript = $tmpDir . '/del_worker.php';
-        file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\nrequire " . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n" . <<<'PHP'
+        $workerBootstrap = file_exists(ROOT . '/tests/bootstrap_mdu.php')
+            ? "require " . var_export(ROOT . '/tests/bootstrap_mdu.php', true) . ";\n"
+            : "require " . var_export(ROOT . '/vendor/autoload.php', true) . ";\nrequire " . var_export(ROOT . '/config/bootstrap.php', true) . ";\n";
+        file_put_contents($workerScript, "<?php\ndeclare(strict_types=1);\n" . $workerBootstrap . <<<'PHP'
 use App\Service\Mdu\MduCloudService;
 use App\Service\Mdu\MduDynamicClientService;
 use App\Service\Mdu\MduNasService;
