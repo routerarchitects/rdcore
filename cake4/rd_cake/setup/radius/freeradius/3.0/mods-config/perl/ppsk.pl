@@ -819,7 +819,8 @@ sub formulate_reply{
             delete $RAD_REPLY{'Tunnel-Medium-Type'};
             delete $RAD_CHECK{'Simultaneous-Use'};
             $RAD_REPLY{'Reply-Message'} = $mdu_reject_reason;
-            return RLM_MODULE_REJECT;
+            $return = RLM_MODULE_REJECT;
+            return;
         }
     }
 }

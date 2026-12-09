@@ -1417,6 +1417,194 @@ class MduRevocationServiceTest extends TestCase
         $transitions->authorizeOccupancy($revokedFence, 3, 1, 1, null, 100, 1, 1);
     }
 
+    public function testPpskPerlAuthTrackingAndRejectionPropagation(): void
+    {
+        $hasPerlDbi = trim((string)shell_exec('perl -MDBI -e 1 >/dev/null 2>&1; echo $?')) === '0';
+        if (!$hasPerlDbi) {
+            $this->markTestSkipped('Perl DBI is not installed in this runtime.');
+        }
+
+        $ppskSvc = new MduPpskService();
+        $locator = TableRegistry::getTableLocator();
+        $conn = ConnectionManager::get('default');
+        $cfg = $conn->config();
+
+        // Seed RealmSsid, DynamicClient, Non-MDU PermanentUser, and MDU PermanentUser
+        $ssidsTable = $locator->get('RealmSsids');
+        $ssid = $ssidsTable->saveOrFail($ssidsTable->newEntity([
+            'realm_id' => $this->realmId,
+            'name' => 'MDU-Test-SSID',
+        ]));
+
+        $dcTable = $locator->get('DynamicClients');
+        $realmRow = $locator->get('Realms')->get($this->realmId);
+        $cloudId = $realmRow->cloud_id !== null ? (int)$realmRow->cloud_id : null;
+        $dc = $dcTable->saveOrFail($dcTable->newEntity([
+            'name' => 'dc-perl-test',
+            'nasidentifier' => 'ap-perl-1',
+            'calledstationid' => '',
+            'type' => 'private_psk',
+            'active' => 1,
+            'available_to_siblings' => 1,
+            'cloud_id' => $cloudId,
+            'data_limit_active' => 0,
+            'daily_data_limit_active' => 0,
+            'default_vlan' => 0,
+            'default_key' => '',
+        ]));
+        $dcrTable = $locator->get('DynamicClientRealms');
+        $dcrTable->saveOrFail($dcrTable->newEntity([
+            'dynamic_client_id' => (int)$dc->id,
+            'realm_id' => $this->realmId,
+        ]));
+
+        // 1. MDU credential
+        $mduRes = $ppskSvc->ensureActive($this->ensurePayload('op-perl-1', 'occ-perl-1', 1, 'perl_mdu@mdu', 'PerlMduSecret1'));
+        $this->assertSame(201, $mduRes['status']);
+        $mduCredRef = (string)$mduRes['body']['credentialRef'];
+        $mduPmkRow = $locator->get('RealmPmks')->find()->where(['ppsk' => 'PerlMduSecret1'])->firstOrFail();
+
+        // 2. Non-MDU credential
+        $puTable = $locator->get('PermanentUsers');
+        $puTable->saveOrFail($puTable->newEntity([
+            'username' => 'perl_nonmdu@mdu',
+            'password' => 'Pass1234',
+            'token' => '',
+            'name' => 'NonMdu',
+            'surname' => 'User',
+            'address' => '',
+            'phone' => '',
+            'email' => '',
+            'auth_type' => 'sql',
+            'active' => 1,
+            'admin_state' => 'active',
+            'realm_id' => $this->realmId,
+            'realm' => 'MDU Revocation Realm',
+            'realm_vlan_id' => $this->realmVlanId,
+            'cloud_id' => $cloudId,
+            'ppsk' => 'PerlNonMduSecret1',
+            'track_auth' => 0,
+            'track_acct' => 1,
+        ]));
+        $nonMduPmkRow = $locator->get('RealmPmks')->find()->where(['ppsk' => 'PerlNonMduSecret1'])->firstOrFail();
+
+        $ppskPlPath = ROOT . '/setup/radius/freeradius/3.0/mods-config/perl/ppsk.pl';
+        $runPerlAuth = function (string $pmkHex, string $macHex) use ($ppskPlPath, $cfg): array {
+            $dbHost = (string)($cfg['host'] ?? env('MDU_TEST_DB_HOST', '127.0.0.1'));
+            $dbPort = (int)($cfg['port'] ?? env('MDU_TEST_DB_PORT', 3306));
+            $dbName = (string)($cfg['database'] ?? env('MDU_TEST_DB_NAME', 'rd_test'));
+            $dbUser = (string)($cfg['username'] ?? env('MDU_TEST_DB_USER', 'rd'));
+            $dbPass = (string)($cfg['password'] ?? env('MDU_TEST_DB_PASS', 'rd'));
+
+            // Compute valid EAPOL MIC for zeroed Key-Frame using PMK
+            $script = <<<'PERL'
+use strict;
+use warnings;
+use Digest::HMAC_SHA1 qw(hmac_sha1);
+package radiusd;
+sub radlog { }
+package main;
+our (%RAD_REQUEST, %RAD_CHECK, %RAD_REPLY, %conf, $return);
+do $ARGV[0];
+die "Failed to load ppsk.pl: $@ $!" if $@ || $!;
+$conf{db_host} = $ARGV[1];
+$conf{db_port} = $ARGV[2];
+$conf{db_name} = $ARGV[3];
+$conf{db_user} = $ARGV[4];
+$conf{db_passwd} = $ARGV[5];
+
+my $pmk_hex = $ARGV[6];
+my $mac_hex = $ARGV[7];
+my $pmk = pack('H*', $pmk_hex);
+my $anonce = "\x01" x 32;
+my $snonce = "\x02" x 32;
+my $ap_mac = pack('H*', '001122334455');
+my $sta_mac = pack('H*', $mac_hex);
+my $ptk = PRF_512($pmk, "Pairwise key expansion", ($sta_mac lt $ap_mac ? $sta_mac : $ap_mac) . ($sta_mac lt $ap_mac ? $ap_mac : $sta_mac) . ($anonce lt $snonce ? $anonce : $snonce) . ($anonce lt $snonce ? $snonce : $anonce));
+my $kck = substr($ptk, 0, 16);
+# 17B header + 32B SNonce (at EAPOL2 offset 31..62) + 32B zero = 81B, then 16B MIC, then 2B KDL
+my $hdr_and_pad = ("\x00" x 17) . $snonce . ("\x00" x 32);
+my $mic = substr(hmac_sha1($hdr_and_pad . ("\x00" x 16) . ("\x00" x 2), $kck), 0, 16);
+my $kf = $hdr_and_pad . $mic . ("\x00" x 2);
+
+%RAD_REQUEST = (
+    'User-Name' => $mac_hex,
+    'Calling-Station-Id' => $mac_hex,
+    'Called-Station-Id' => '00-11-22-33-44-55:MDU-Test-SSID',
+    'NAS-Identifier' => 'ap-perl-1',
+    'NAS-IP-Address' => '10.80.0.1',
+    'WLAN-AKM-Suite' => 1027074,
+    'FreeRADIUS-802.1X-Anonce' => '0x' . unpack('H*', $anonce),
+    'FreeRADIUS-802.1X-EAPoL-Key-Msg' => '0x' . unpack('H*', $kf),
+);
+%RAD_CHECK = ();
+%RAD_REPLY = ();
+
+my $rc = authorize();
+print "RC=$rc\n";
+print "PW=" . ($RAD_REPLY{'Tunnel-Password'} // '') . "\n";
+print "MSG=" . ($RAD_REPLY{'Reply-Message'} // '') . "\n";
+PERL;
+
+            $tmp = tempnam(sys_get_temp_dir(), 'ppsk_test_');
+            file_put_contents($tmp, $script);
+            $cmd = sprintf(
+                'perl %s %s %s %d %s %s %s %s %s 2>&1',
+                escapeshellarg($tmp),
+                escapeshellarg($ppskPlPath),
+                escapeshellarg($dbHost),
+                $dbPort,
+                escapeshellarg($dbName),
+                escapeshellarg($dbUser),
+                escapeshellarg($dbPass),
+                escapeshellarg($pmkHex),
+                escapeshellarg($macHex)
+            );
+            $out = (string)shell_exec($cmd);
+            @unlink($tmp);
+
+            preg_match('/RC=(\d+)/', $out, $mRc);
+            preg_match('/PW=(.*)/', $out, $mPw);
+            preg_match('/MSG=(.*)/', $out, $mMsg);
+
+            return [
+                'rc' => isset($mRc[1]) ? (int)$mRc[1] : -1,
+                'pw' => trim((string)($mPw[1] ?? '')),
+                'msg' => trim((string)($mMsg[1] ?? '')),
+                'raw' => $out,
+            ];
+        };
+
+        // Case 1: Successful MDU authentication commits mdu_ppsk_auth_events row and returns RLM_MODULE_UPDATED (8)
+        $okMdu = $runPerlAuth((string)$mduPmkRow->pmk, 'aabbccddeeff');
+        $this->assertSame(8, $okMdu['rc'], $okMdu['raw']);
+        $this->assertSame('PerlMduSecret1', $okMdu['pw']);
+        $this->assertTrue($locator->get('MduPpskAuthEvents')->exists(['credential_ref' => $mduCredRef]));
+
+        // Case 2: Mandatory auth tracking persistence failure -> authorize() MUST return RLM_MODULE_REJECT (0) and strip Tunnel-Password
+        $conn->execute('DROP TRIGGER IF EXISTS tr_test_fail_mdu_auth');
+        $conn->execute("CREATE TRIGGER tr_test_fail_mdu_auth BEFORE INSERT ON mdu_ppsk_auth_events FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'simulated_auth_track_failure'");
+        try {
+            $failTrack = $runPerlAuth((string)$mduPmkRow->pmk, 'aabbccddeeff');
+            $this->assertSame(0, $failTrack['rc'], 'Auth tracking failure must propagate RLM_MODULE_REJECT (0): ' . $failTrack['raw']);
+            $this->assertSame('', $failTrack['pw']);
+            $this->assertSame('MDU authentication tracking failed', $failTrack['msg']);
+        } finally {
+            $conn->execute('DROP TRIGGER IF EXISTS tr_test_fail_mdu_auth');
+        }
+
+        // Case 3: Revoked credential -> RLM_MODULE_REJECT (0)
+        $conn->execute("UPDATE mdu_credentials SET status = 'REVOKED' WHERE credential_ref = ?", [$mduCredRef]);
+        $revokedRes = $runPerlAuth((string)$mduPmkRow->pmk, 'aabbccddeeff');
+        $this->assertSame(0, $revokedRes['rc'], $revokedRes['raw']);
+        $this->assertSame('', $revokedRes['pw']);
+
+        // Case 4: Non-MDU authentication continues working without mdu_ppsk_auth_events
+        $nonMduRes = $runPerlAuth((string)$nonMduPmkRow->pmk, '112233445566');
+        $this->assertSame(8, $nonMduRes['rc'], $nonMduRes['raw']);
+        $this->assertSame('PerlNonMduSecret1', $nonMduRes['pw']);
+    }
+
     private function ensurePayload(string $opId, string $occId, int $gen = 1, ?string $username = null, ?string $ppsk = null): array
     {
         return [
