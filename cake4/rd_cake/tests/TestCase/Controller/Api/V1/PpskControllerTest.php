@@ -1163,6 +1163,70 @@ PHP
         }
     }
 
+    public function testCorrectiveRevocationVerifiedAbsenceEndToEndOverHttpApi(): void
+    {
+        $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+        $credsTable = TableRegistry::getTableLocator()->get('MduCredentials');
+
+        $occId = 'occ-http-f28';
+        $fencesTable->saveOrFail($fencesTable->newEntity([
+            'occupancy_id' => $occId,
+            'authorization_state' => 'ABSENT',
+            'access_generation' => 0,
+            'cloud_id' => $this->cloudId,
+            'realm_id' => $this->realmId,
+        ]));
+
+        // 1. Corrective revocation targeting OP-HTTP-F28-001 that timed out before creating a PPSK.
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/revoke', json_encode([
+            'operationId' => 'REV-HTTP-F28-001',
+            'occupancyId' => $occId,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-HTTP-F28-001',
+            'reason' => 'timeout_before_creation',
+        ]));
+        $this->assertResponseCode(202);
+
+        // 2. While unresolved, fresh provisioning is blocked with REVOCATION_UNRESOLVED.
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode(
+            $this->validEnsurePayload('OP-HTTP-F28-002-EARLY', $occId, 1)
+        ));
+        $this->assertResponseCode(409);
+        $earlyBody = json_decode((string)$this->_response->getBody(), true);
+        $this->assertSame('REVOCATION_UNRESOLVED', $earlyBody['errorCode']);
+
+        // 3. Worker completes zero-target corrective revocation via verified absence.
+        (new \App\Service\Mdu\MduRevocationService())->processPendingOperations('worker-http-f28', 10);
+
+        $this->setAuthHeaders($this->fullToken);
+        $this->get('/api/v1/ppsk/operations/REV-HTTP-F28-001');
+        $this->assertResponseCode(200);
+        $statusBody = json_decode((string)$this->_response->getBody(), true);
+        $this->assertSame('COMPLETED', $statusBody['aggregateStatus']);
+
+        // 4. Delayed original OP-HTTP-F28-001 is rejected with 409 CORRECTIVELY_REVOKED.
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode(
+            $this->validEnsurePayload('OP-HTTP-F28-001', $occId, 1)
+        ));
+        $this->assertResponseCode(409);
+        $delayedBody = json_decode((string)$this->_response->getBody(), true);
+        $this->assertSame('CORRECTIVELY_REVOKED', $delayedBody['errorCode']);
+        $this->assertFalse($credsTable->exists(['occupancy_id' => $occId]));
+
+        // 5. Fresh authorized OP-HTTP-F28-002 succeeds.
+        $this->setAuthHeaders($this->fullToken);
+        $this->post('/api/v1/ppsk/ensure-active', json_encode(
+            $this->validEnsurePayload('OP-HTTP-F28-002', $occId, 1)
+        ));
+        $this->assertResponseCode(201);
+        $freshBody = json_decode((string)$this->_response->getBody(), true);
+        $this->assertSame('SUCCEEDED', $freshBody['logicalResult']);
+    }
+
     private function validEnsurePayload(
         string $operationId,
         string $occupancyId,

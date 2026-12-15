@@ -672,6 +672,21 @@ class MduPpskService
             ];
         }
 
+        $correctiveFence = $this->findCorrectiveFenceForOperation(
+            $revTable,
+            $input['occupancyId'],
+            $input['operationId']
+        );
+        if ($correctiveFence !== null) {
+            return [
+                'outcome' => 'RECORD_FAILURE_AND_COMMIT',
+                'logicalResult' => MduLifecycleStates::PPSK_RESULT_REJECTED,
+                'httpStatus' => 409,
+                'errorCode' => 'CORRECTIVELY_REVOKED',
+                'errorMessage' => 'Operation was fenced by corrective revocation ' . $correctiveFence->operation_id . '.',
+            ];
+        }
+
         if (!$input['gatewayApplied'] || !$input['isolationVerified']) {
             return [
                 'outcome' => 'RECORD_FAILURE_AND_COMMIT',
@@ -707,6 +722,7 @@ class MduPpskService
                 'logical_result' => MduLifecycleStates::PPSK_RESULT_PENDING_UNKNOWN,
                 'operation_id !=' => $input['operationId'],
             ])
+            ->epilog('LOCK IN SHARE MODE')
             ->first();
         if ($pendingUnknown) {
             return [
@@ -723,6 +739,7 @@ class MduPpskService
                 'occupancy_id' => $input['occupancyId'],
                 'aggregate_status !=' => MduLifecycleStates::REVOCATION_AGG_COMPLETED,
             ])
+            ->epilog('LOCK IN SHARE MODE')
             ->first();
         if ($unresolvedRevocation) {
             return [
@@ -1154,6 +1171,29 @@ class MduPpskService
                 return $this->handleExistingOperation($conn, $existing, $intentHash);
             }
 
+            $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+            $correctiveFence = $this->findCorrectiveFenceForOperation(
+                $revTable,
+                $input['occupancyId'],
+                $input['operationId']
+            );
+            if ($correctiveFence !== null) {
+                return $this->recordFailureAndCommit(
+                    $conn,
+                    $opsTable,
+                    $operationType,
+                    $input,
+                    $realm,
+                    $realmVlan,
+                    $intentHash,
+                    $evaluatedAt,
+                    MduLifecycleStates::PPSK_RESULT_REJECTED,
+                    409,
+                    'CORRECTIVELY_REVOKED',
+                    'Operation was fenced by corrective revocation ' . $correctiveFence->operation_id . '.'
+                );
+            }
+
             return $this->recordFailureAndCommit(
                 $conn,
                 $opsTable,
@@ -1214,8 +1254,13 @@ class MduPpskService
                     ? $credsTable->find()->where(['id' => $op->credential_id])->epilog('FOR UPDATE')->first()
                     : null);
 
+            $revTable = $locator->get('MduRevocationOperations');
+            $correctiveFence = $this->findCorrectiveFenceForOperation($revTable, $occupancyId, $operationId);
+
             if ($targetCred && (string)$targetCred->status === 'ACTIVE') {
-                $cleanupOpId = 'uncertain-cleanup:' . $operationId;
+                $cleanupOpId = $correctiveFence !== null
+                    ? (string)$correctiveFence->operation_id
+                    : ('uncertain-cleanup:' . $operationId);
                 $this->disableCredentialEntity($locator, $targetCred, $cleanupOpId, $effNow, 'terminated');
                 if ($fence && (int)$fence->active_credential_id === (int)$targetCred->id) {
                     $fence->active_credential_id = null;
@@ -1224,6 +1269,22 @@ class MduPpskService
                     }
                     $fencesTable->saveOrFail($fence);
                 }
+            }
+
+            if ($correctiveFence !== null) {
+                $op->logical_result = MduLifecycleStates::PPSK_RESULT_DEFINITIVE_FAILURE;
+                $op->http_status = 409;
+                $op->committed_at = null;
+                $op->error_code = 'CORRECTIVELY_REVOKED';
+                $op->error_message = 'Operation fenced by corrective revocation ' . $correctiveFence->operation_id . '.';
+                $opsTable->saveOrFail($op);
+                $conn->commit();
+
+                return $this->errorResult(
+                    409,
+                    'CORRECTIVELY_REVOKED',
+                    'Operation was fenced by corrective revocation ' . $correctiveFence->operation_id . '.'
+                );
             }
 
             $op->logical_result = 'DEFINITIVE_FAILURE';
@@ -1490,6 +1551,22 @@ class MduPpskService
         return null;
     }
 
+    private function findCorrectiveFenceForOperation(
+        $revTable,
+        string $occupancyId,
+        string $operationId
+    ) {
+        return $revTable->find()
+            ->where([
+                'occupancy_id' => $occupancyId,
+                'revocation_scope' => MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE,
+                'target_operation_id' => $operationId,
+                'aggregate_status !=' => MduLifecycleStates::REVOCATION_AGG_FAILED,
+            ])
+            ->epilog('LOCK IN SHARE MODE')
+            ->first();
+    }
+
     private function findOperationForUpdate($opsTable, string $operationId)
     {
         return $opsTable->find()
@@ -1524,6 +1601,26 @@ class MduPpskService
                 409,
                 'OPERATION_INTENT_MISMATCH',
                 'operationId was already used with a different immutable authorization/request intent.'
+            );
+        }
+
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $correctiveFence = $this->findCorrectiveFenceForOperation(
+            $revTable,
+            (string)$existingOp->occupancy_id,
+            (string)$existingOp->operation_id
+        );
+        if ($correctiveFence !== null || (string)$existingOp->error_code === 'CORRECTIVELY_REVOKED') {
+            if ($conn !== null && $conn->inTransaction()) {
+                $conn->rollback();
+            }
+
+            $revOpId = $correctiveFence ? (string)$correctiveFence->operation_id : 'unknown';
+
+            return $this->errorResult(
+                409,
+                'CORRECTIVELY_REVOKED',
+                'Operation was fenced by corrective revocation ' . $revOpId . '.'
             );
         }
 

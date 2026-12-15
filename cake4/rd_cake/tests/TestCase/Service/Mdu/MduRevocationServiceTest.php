@@ -37,6 +37,8 @@ class MduRevocationServiceTest extends TestCase
         $conn->execute('DELETE FROM realm_vlans');
         $conn->execute('DELETE FROM radcheck');
         $conn->execute('DELETE FROM radreply');
+        $conn->execute('DELETE FROM dynamic_client_realms');
+        $conn->execute('DELETE FROM dynamic_clients');
         $conn->execute('DELETE FROM permanent_users');
         $conn->execute('DELETE FROM profiles');
         $conn->execute('DELETE FROM realms');
@@ -1893,6 +1895,238 @@ PERL;
                 'isolationVerified' => true,
             ],
         ];
+    }
+
+    public function testCorrectiveRevocationVerifiedAbsenceCompletesWithoutApDispatchAndBlocksDelayedProvisioning(): void
+    {
+        $executor = new FakeEnforcementExecutor();
+        $revService = new MduRevocationService($executor);
+        $ppskService = new MduPpskService();
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $opsTable = TableRegistry::getTableLocator()->get('MduPpskOperations');
+        $credsTable = TableRegistry::getTableLocator()->get('MduCredentials');
+        $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+
+        // 1. Original provisioning OP-001 times out before creating any operation or credential row.
+        $occId = 'occ-f28-absent';
+        $this->assertFalse($opsTable->exists(['operation_id' => 'OP-F28-001']));
+        $this->assertFalse($credsTable->exists(['occupancy_id' => $occId]));
+
+        // 2. Corrective revocation REV-001 targets missing OP-001.
+        $revRes = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-001',
+            'occupancyId' => $occId,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-001',
+            'reason' => 'provisioning_timeout_before_commit',
+        ]);
+        $this->assertSame(202, $revRes['status']);
+
+        $revRow = $revTable->get($revTable->find()->where(['operation_id' => 'REV-F28-001'])->firstOrFail()->id);
+        $this->assertTrue((bool)$revRow->fence_confirmed);
+        $this->assertTrue((bool)$revRow->credential_absent);
+        $this->assertFalse((bool)$revRow->credential_disabled);
+        $this->assertSame('REVOKING_SESSIONS', (string)$revRow->phase);
+
+        $fence = $fencesTable->find()->where(['occupancy_id' => $occId])->firstOrFail();
+        $this->assertSame('ABSENT', (string)$fence->authorization_state);
+
+        // 3. While REV-001 is unresolved, fresh OP-002 is rejected with REVOCATION_UNRESOLVED.
+        $blockedFresh = $ppskService->ensureActive($this->ensurePayload('OP-F28-002-EARLY', $occId, 1));
+        $this->assertSame(409, $blockedFresh['status']);
+        $this->assertSame('REVOCATION_UNRESOLVED', $blockedFresh['body']['errorCode']);
+
+        // 4. Worker processes zero-target corrective revocation -> completes via verified absence without AP dispatch.
+        $revService->processPendingOperations('worker-f28-1', 10);
+        $completed = $revTable->find()->where(['operation_id' => 'REV-F28-001'])->firstOrFail();
+        $this->assertSame('COMPLETED', (string)$completed->phase);
+        $this->assertSame('COMPLETED', (string)$completed->aggregate_status);
+        $this->assertSame('SUCCEEDED', (string)$completed->execution_status);
+        $this->assertSame([], $executor->dispatchedUsernames);
+
+        // 5. Delayed OP-001 arrives after completion -> rejected with 409 CORRECTIVELY_REVOKED, no credential created.
+        $delayed = $ppskService->ensureActive($this->ensurePayload('OP-F28-001', $occId, 1));
+        $this->assertSame(409, $delayed['status']);
+        $this->assertSame('CORRECTIVELY_REVOKED', $delayed['body']['errorCode']);
+        $this->assertFalse($credsTable->exists(['occupancy_id' => $occId]));
+
+        // Replay of delayed OP-001 remains rejected.
+        $replayDelayed = $ppskService->ensureActive($this->ensurePayload('OP-F28-001', $occId, 1));
+        $this->assertSame(409, $replayDelayed['status']);
+        $this->assertSame('CORRECTIVELY_REVOKED', $replayDelayed['body']['errorCode']);
+
+        // 6. Fresh authorized OP-002 succeeds after correction completes.
+        $fresh = $ppskService->ensureActive($this->ensurePayload('OP-F28-002', $occId, 1));
+        $this->assertSame(201, $fresh['status']);
+        $this->assertSame('SUCCEEDED', $fresh['body']['logicalResult']);
+        $this->assertTrue($credsTable->exists(['occupancy_id' => $occId, 'created_operation_id' => 'OP-F28-002', 'status' => 'ACTIVE']));
+    }
+
+    public function testCorrectiveRevocationConcurrentOrdersAndUncertainOrContradictoryEvidence(): void
+    {
+        $executor = new FakeEnforcementExecutor();
+        $revService = new MduRevocationService($executor);
+        $ppskService = new MduPpskService();
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $opsTable = TableRegistry::getTableLocator()->get('MduPpskOperations');
+        $credsTable = TableRegistry::getTableLocator()->get('MduCredentials');
+
+        // Order A: Provisioning commits first, then corrective revocation runs, then replay of original op is rejected.
+        $occA = 'occ-f28-order-a';
+        $provA = $ppskService->ensureActive($this->ensurePayload('OP-F28-A1', $occA, 1));
+        $this->assertSame(201, $provA['status']);
+
+        $revA = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-A1',
+            'occupancyId' => $occA,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-A1',
+            'reason' => 'late_timeout_after_commit',
+        ]);
+        $this->assertSame(202, $revA['status']);
+        $revService->processPendingOperations('worker-f28-2', 10);
+
+        $revARow = $revTable->find()->where(['operation_id' => 'REV-F28-A1'])->firstOrFail();
+        $this->assertSame('COMPLETED', (string)$revARow->aggregate_status);
+        $this->assertTrue((bool)$revARow->credential_disabled);
+
+        $credA = $credsTable->find()->where(['created_operation_id' => 'OP-F28-A1'])->firstOrFail();
+        $this->assertSame('REVOKED', (string)$credA->status);
+
+        // Replay of OP-F28-A1 must be rejected with 409 CORRECTIVELY_REVOKED and must not expose usable credential.
+        $replayA = $ppskService->ensureActive($this->ensurePayload('OP-F28-A1', $occA, 1));
+        $this->assertSame(409, $replayA['status']);
+        $this->assertSame('CORRECTIVELY_REVOKED', $replayA['body']['errorCode']);
+        $this->assertArrayNotHasKey('credential', $replayA['body']);
+
+        // Order B: Corrective revocation initiates first (deferred fence install), then OP arrives, then fence/worker run.
+        $occB = 'occ-f28-order-b';
+        $revB = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-B1',
+            'occupancyId' => $occB,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-B1',
+            'reason' => 'timeout_before_commit',
+        ], null, true);
+        $this->assertSame(202, $revB['status']);
+
+        $lateB = $ppskService->ensureActive($this->ensurePayload('OP-F28-B1', $occB, 1));
+        $this->assertSame(409, $lateB['status']);
+        $this->assertSame('CORRECTIVELY_REVOKED', $lateB['body']['errorCode']);
+
+        $revService->processPendingOperations('worker-f28-3', 10);
+        $revBRow = $revTable->find()->where(['operation_id' => 'REV-F28-B1'])->firstOrFail();
+        $this->assertSame('COMPLETED', (string)$revBRow->aggregate_status);
+
+        // Uncertain provisioning (PENDING_UNKNOWN) prevents premature absence completion.
+        $occU = 'occ-f28-uncertain';
+        $revU = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-U1',
+            'occupancyId' => $occU,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-U1',
+            'reason' => 'timeout',
+        ]);
+        $this->assertSame(202, $revU['status']);
+
+        $now = FrozenTime::now('UTC');
+        $opsTable->saveOrFail($opsTable->newEntity([
+            'operation_id' => 'OP-F28-U-INFLIGHT',
+            'operation_type' => 'ENSURE_ACTIVE',
+            'occupancy_id' => $occU,
+            'access_generation' => 1,
+            'realm_id' => $this->realmId,
+            'realm_vlan_id' => $this->realmVlanId,
+            'vlan' => 2201,
+            'billing_resource_version' => 1,
+            'access_valid_until' => $now->addHours(1),
+            'gateway_policy_ref' => 'gw-uncertain',
+            'gateway_applied_at' => $now,
+            'gateway_evidence_hash' => hash('sha256', 'gw-uncertain'),
+            'request_intent_hash' => hash('sha256', 'OP-F28-U-INFLIGHT'),
+            'logical_result' => 'PENDING_UNKNOWN',
+            'http_status' => 202,
+        ]));
+
+        $revService->processPendingOperations('worker-f28-4', 10);
+        $revURow = $revTable->find()->where(['operation_id' => 'REV-F28-U1'])->firstOrFail();
+        $this->assertSame('WAITING', (string)$revURow->execution_status);
+        $this->assertSame('PENDING', (string)$revURow->aggregate_status);
+
+        // Guard test: credential_absent=true alone without proof must throw LogicException.
+        $transitions = new MduLifecycleTransitions();
+        $fakeOp = $revTable->newEntity([
+            'operation_id' => 'REV-F28-GUARD',
+            'occupancy_id' => 'occ-guard',
+            'access_generation' => 1,
+            'revocation_scope' => MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE,
+            'phase' => MduLifecycleStates::REVOCATION_PHASE_SESSIONS,
+            'fence_confirmed' => 1,
+            'credential_disabled' => 0,
+            'credential_absent' => 1,
+        ]);
+        $this->expectException(\LogicException::class);
+        $transitions->completeRevocation($revTable, $fakeOp, $now, [], false, false);
+    }
+
+    public function testCorrectiveRevocationCrossOccupancyAndCrossTenantFencingRejected(): void
+    {
+        $executor = new FakeEnforcementExecutor();
+        $revService = new MduRevocationService($executor);
+        $ppskService = new MduPpskService();
+
+        // Provision OP-A on occ-A.
+        $provA = $ppskService->ensureActive($this->ensurePayload('OP-F28-SCOPE-A', 'occ-f28-scope-a', 1));
+        $this->assertSame(201, $provA['status']);
+
+        // Attempting to fence OP-F28-SCOPE-A under occ-f28-scope-b must be rejected with CROSS_OCCUPANCY_TARGET.
+        $crossOcc = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-CROSS-OCC',
+            'occupancyId' => 'occ-f28-scope-b',
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-SCOPE-A',
+            'reason' => 'cross_occupancy_attempt',
+        ]);
+        $this->assertSame(409, $crossOcc['status']);
+        $this->assertSame('CROSS_OCCUPANCY_TARGET', $crossOcc['body']['errorCode']);
+
+        // Cross-tenant client cannot revoke occ-f28-scope-a.
+        $otherTenant = [
+            'clientId' => 'other-tenant',
+            'realmId' => $this->realmId + 999,
+            'cloudId' => null,
+            'scopes' => ['mdu:revocation:write'],
+        ];
+        $crossTenant = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-CROSS-TENANT',
+            'occupancyId' => 'occ-f28-scope-a',
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-SCOPE-A',
+            'reason' => 'cross_tenant_attempt',
+        ], $otherTenant);
+        $this->assertSame(403, $crossTenant['status']);
+        $this->assertSame('FORBIDDEN_REALM_SCOPE', $crossTenant['body']['errorCode']);
+
+        // Corrective fence on occ-f28-scope-b for OP-F28-SHARED does not block occ-f28-scope-c using OP-F28-SHARED.
+        $revB = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-SCOPE-B',
+            'occupancyId' => 'occ-f28-scope-b',
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-SHARED',
+            'reason' => 'timeout',
+        ]);
+        $this->assertSame(202, $revB['status']);
+        $revService->processPendingOperations('worker-f28-5', 10);
+
+        $provC = $ppskService->ensureActive($this->ensurePayload('OP-F28-SHARED', 'occ-f28-scope-c', 1));
+        $this->assertSame(201, $provC['status']);
     }
 }
 

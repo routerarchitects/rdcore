@@ -171,16 +171,64 @@ class MduRevocationService
                         'Revocation accessGeneration is older than the current authorized occupancy generation.'
                     );
                 }
-            } elseif ($clientContext !== null) {
+            } else {
+                $this->fenceManager->ensureAndLock($conn, $input['occupancyId']);
                 $lockedFence = $fencesTable->find()
                     ->where(['occupancy_id' => $input['occupancyId']])
                     ->epilog('FOR UPDATE')
                     ->first();
+
+                $existingAfterLock = $revTable->find()
+                    ->where(['operation_id' => $input['operationId']])
+                    ->contain(['MduRevocationTargets'])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if ($existingAfterLock) {
+                    $afterLockFence = ((string)$existingAfterLock->occupancy_id === (string)$lockedFence->occupancy_id)
+                        ? $lockedFence
+                        : $fencesTable->find()->where(['occupancy_id' => $existingAfterLock->occupancy_id])->first();
+                    $scopeErr = $this->authorizeHistoricalFence($clientContext, $afterLockFence);
+                    if ($scopeErr !== null) {
+                        $conn->rollback();
+
+                        return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                    }
+                    if (!hash_equals((string)$existingAfterLock->request_intent_hash, $intentHash)) {
+                        $conn->rollback();
+
+                        return $this->errorResult(
+                            409,
+                            'OPERATION_INTENT_MISMATCH',
+                            'operationId was already used with a different revocation scope or target.'
+                        );
+                    }
+                    $conn->commit();
+
+                    return [
+                        'status' => $existingAfterLock->aggregate_status === 'COMPLETED' ? 200 : 202,
+                        'body' => $this->statusFormatter->formatRevocationStatusResponse($existingAfterLock, $afterLockFence, false),
+                    ];
+                }
+
                 $scopeErr = $this->authorizeHistoricalFence($clientContext, $lockedFence);
                 if ($scopeErr !== null) {
                     $conn->rollback();
 
                     return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                }
+
+                $targetOwnershipErr = $this->validateCorrectiveTargetOwnership(
+                    $locator,
+                    $input['occupancyId'],
+                    $input['targetOperationId'],
+                    $input['targetCredentialRef'],
+                    $lockedFence,
+                    $clientContext
+                );
+                if ($targetOwnershipErr !== null) {
+                    $conn->rollback();
+
+                    return $targetOwnershipErr;
                 }
             }
 
@@ -625,8 +673,23 @@ class MduRevocationService
         $credsTable = $locator->get('MduCredentials');
         $opsTable = $locator->get('MduPpskOperations');
 
+        $revLookup = $revTable->find()
+            ->select(['occupancy_id'])
+            ->where(['operation_id' => $operationId])
+            ->first();
+        if (!$revLookup) {
+            return false;
+        }
+
         $conn->begin();
         try {
+            // Canonical lock order: Occupancy Fence -> Revocation Operation -> Target Op / Credential.
+            $this->fenceManager->ensureAndLock($conn, (string)$revLookup->occupancy_id);
+            $fence = $fencesTable->find()
+                ->where(['occupancy_id' => $revLookup->occupancy_id])
+                ->epilog('FOR UPDATE')
+                ->first();
+
             $revOp = $revTable->find()
                 ->where(['operation_id' => $operationId])
                 ->epilog('FOR UPDATE')
@@ -647,12 +710,6 @@ class MduRevocationService
 
             $revOp->phase = 'REVOKING_CREDENTIAL';
             $revTable->saveOrFail($revOp);
-
-            $this->fenceManager->ensureAndLock($conn, (string)$revOp->occupancy_id);
-            $fence = $fencesTable->find()
-                ->where(['occupancy_id' => $revOp->occupancy_id])
-                ->epilog('FOR UPDATE')
-                ->first();
 
             $credDisabled = false;
             $credAbsent = false;
@@ -694,15 +751,100 @@ class MduRevocationService
                 }
             } else {
                 // CORRECTIVE_CREDENTIAL: fence/revoke only invalid credential/operation while occupancy remains non-terminal.
+                $targetOp = null;
+                if (!empty($revOp->target_operation_id)) {
+                    $targetOp = $opsTable->find()
+                        ->where(['operation_id' => $revOp->target_operation_id])
+                        ->epilog('FOR UPDATE')
+                        ->first();
+                    if ($targetOp !== null) {
+                        if ((string)$targetOp->occupancy_id !== (string)$revOp->occupancy_id) {
+                            $this->transitions->transitionRevocationToFailed(
+                                $revTable,
+                                $revOp,
+                                'CROSS_OCCUPANCY_TARGET: target operation belongs to a different occupancy.',
+                                $now,
+                                $appendError
+                            );
+                            $conn->commit();
+
+                            return false;
+                        }
+                        if ($fence->realm_id !== null && (int)$targetOp->realm_id !== (int)$fence->realm_id) {
+                            $this->transitions->transitionRevocationToFailed(
+                                $revTable,
+                                $revOp,
+                                'CROSS_TENANT_TARGET: target operation realm does not match occupancy fence.',
+                                $now,
+                                $appendError
+                            );
+                            $conn->commit();
+
+                            return false;
+                        }
+                        if ($fence->cloud_id !== null
+                            && $targetOp->cloud_id !== null
+                            && (int)$targetOp->cloud_id !== (int)$fence->cloud_id
+                        ) {
+                            $this->transitions->transitionRevocationToFailed(
+                                $revTable,
+                                $revOp,
+                                'CROSS_TENANT_TARGET: target operation cloud does not match occupancy fence.',
+                                $now,
+                                $appendError
+                            );
+                            $conn->commit();
+
+                            return false;
+                        }
+                    }
+                }
+
                 $targetCreds = [];
                 if (!empty($revOp->target_credential_ref)) {
                     $c = $credsTable->find()
-                        ->where([
-                            'occupancy_id' => $revOp->occupancy_id,
-                            'credential_ref' => $revOp->target_credential_ref,
-                        ])
+                        ->where(['credential_ref' => $revOp->target_credential_ref])
+                        ->epilog('FOR UPDATE')
                         ->first();
-                    if ($c) {
+                    if ($c !== null) {
+                        if ((string)$c->occupancy_id !== (string)$revOp->occupancy_id) {
+                            $this->transitions->transitionRevocationToFailed(
+                                $revTable,
+                                $revOp,
+                                'CROSS_OCCUPANCY_TARGET: target credential belongs to a different occupancy.',
+                                $now,
+                                $appendError
+                            );
+                            $conn->commit();
+
+                            return false;
+                        }
+                        if ($fence->realm_id !== null && (int)$c->realm_id !== (int)$fence->realm_id) {
+                            $this->transitions->transitionRevocationToFailed(
+                                $revTable,
+                                $revOp,
+                                'CROSS_TENANT_TARGET: target credential realm does not match occupancy fence.',
+                                $now,
+                                $appendError
+                            );
+                            $conn->commit();
+
+                            return false;
+                        }
+                        if (!empty($revOp->target_operation_id)
+                            && (string)$c->created_operation_id !== (string)$revOp->target_operation_id
+                        ) {
+                            $this->transitions->transitionRevocationToFailed(
+                                $revTable,
+                                $revOp,
+                                'TARGET_MISMATCH: targetCredentialRef does not belong to targetOperationId.',
+                                $now,
+                                $appendError
+                            );
+                            $conn->commit();
+
+                            return false;
+                        }
                         $targetCreds[] = $c;
                     }
                 } elseif (!empty($revOp->target_operation_id)) {
@@ -711,8 +853,18 @@ class MduRevocationService
                             'occupancy_id' => $revOp->occupancy_id,
                             'created_operation_id' => $revOp->target_operation_id,
                         ])
+                        ->epilog('FOR UPDATE')
                         ->all()
                         ->toList();
+                    if ($targetCreds === [] && $targetOp !== null && $targetOp->credential_id !== null) {
+                        $linkedCred = $credsTable->find()
+                            ->where(['id' => (int)$targetOp->credential_id])
+                            ->epilog('FOR UPDATE')
+                            ->first();
+                        if ($linkedCred !== null && (string)$linkedCred->occupancy_id === (string)$revOp->occupancy_id) {
+                            $targetCreds[] = $linkedCred;
+                        }
+                    }
                 }
 
                 foreach ($targetCreds as $cred) {
@@ -730,18 +882,13 @@ class MduRevocationService
                 }
 
                 // Fence any PENDING_UNKNOWN target operation so it can never later resolve as usable.
-                if (!empty($revOp->target_operation_id)) {
-                    $opsTable->updateAll(
-                        [
-                            'logical_result' => 'DEFINITIVE_FAILURE',
-                            'error_code' => 'CORRECTIVELY_REVOKED',
-                            'error_message' => 'Operation fenced by corrective revocation ' . $revOp->operation_id,
-                        ],
-                        [
-                            'operation_id' => $revOp->target_operation_id,
-                            'logical_result' => 'PENDING_UNKNOWN',
-                        ]
-                    );
+                // Note: the mdu_revocation_operations record itself serves as the durable fence for
+                // (occupancy_id, target_operation_id) even when no mdu_ppsk_operations row exists.
+                if ($targetOp !== null && (string)$targetOp->logical_result === MduLifecycleStates::PPSK_RESULT_PENDING_UNKNOWN) {
+                    $targetOp->logical_result = MduLifecycleStates::PPSK_RESULT_DEFINITIVE_FAILURE;
+                    $targetOp->error_code = 'CORRECTIVELY_REVOKED';
+                    $targetOp->error_message = 'Operation fenced by corrective revocation ' . $revOp->operation_id;
+                    $opsTable->saveOrFail($targetOp);
                 }
             }
 
@@ -929,11 +1076,15 @@ class MduRevocationService
                     $unusedProven = $zeroTargetCorrective
                         ? $this->isCorrectiveCredentialProvenUnusedLocked($conn, $lockedOp)
                         : false;
+                    $absenceProven = $zeroTargetCorrective && !$unusedProven
+                        ? $this->isCorrectiveCredentialProvenAbsentLocked($conn, $lockedOp)
+                        : false;
+                    $zeroTargetCompletionVerified = $unusedProven || $absenceProven;
 
                     if ($hadWaiting
                         || $persistedWaiting
                         || $confirmedTargets < $totalTargets
-                        || ($zeroTargetCorrective && !$unusedProven)
+                        || ($zeroTargetCorrective && !$zeroTargetCompletionVerified)
                     ) {
                         $waitSeconds = max(1, (int)Configure::read('Mdu.revocation.waitingReconcileSeconds', 15));
                         $effectiveError = $lastError;
@@ -954,7 +1105,8 @@ class MduRevocationService
                             $lockedOp,
                             $now,
                             $allTargets,
-                            $unusedProven
+                            $unusedProven,
+                            $absenceProven
                         );
                     }
                 }
@@ -1857,6 +2009,219 @@ class MduRevocationService
         }
 
         return true;
+    }
+
+    /**
+     * Determine whether a zero-target CORRECTIVE_CREDENTIAL revocation is reliably
+     * proven to target a provisioning operation that never created a credential,
+     * with its original intent durably fenced and no unresolved or contradictory evidence.
+     * Must be called inside executeWithValidClaim() holding the parent operation lock.
+     */
+    private function isCorrectiveCredentialProvenAbsentLocked(Connection $conn, $lockedOp): bool
+    {
+        if ((string)$lockedOp->revocation_scope !== MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE) {
+            return false;
+        }
+        if (!(bool)$lockedOp->fence_confirmed || !(bool)$lockedOp->credential_absent || (bool)$lockedOp->credential_disabled) {
+            return false;
+        }
+
+        $targetOpId = trim((string)($lockedOp->target_operation_id ?? ''));
+        $targetCredRef = trim((string)($lockedOp->target_credential_ref ?? ''));
+        if ($targetOpId === '') {
+            return false;
+        }
+
+        $occupancyId = (string)$lockedOp->occupancy_id;
+
+        $fenceRow = $conn->execute(
+            'SELECT occupancy_id, realm_id, cloud_id, active_credential_id FROM mdu_occupancy_fences WHERE occupancy_id = ? FOR UPDATE',
+            [$occupancyId]
+        )->fetch('assoc');
+        if (!$fenceRow) {
+            return false;
+        }
+
+        $targetOpRow = $conn->execute(
+            'SELECT id, operation_id, occupancy_id, realm_id, cloud_id, logical_result, credential_id, credential_ref FROM mdu_ppsk_operations WHERE operation_id = ? FOR UPDATE',
+            [$targetOpId]
+        )->fetch('assoc');
+        if ($targetOpRow) {
+            if ((string)$targetOpRow['occupancy_id'] !== $occupancyId) {
+                return false;
+            }
+            if ($fenceRow['realm_id'] !== null && (int)$targetOpRow['realm_id'] !== (int)$fenceRow['realm_id']) {
+                return false;
+            }
+            if ($fenceRow['cloud_id'] !== null
+                && $targetOpRow['cloud_id'] !== null
+                && (int)$targetOpRow['cloud_id'] !== (int)$fenceRow['cloud_id']
+            ) {
+                return false;
+            }
+            $result = (string)$targetOpRow['logical_result'];
+            if ($result === MduLifecycleStates::PPSK_RESULT_PENDING_UNKNOWN
+                || $result === MduLifecycleStates::PPSK_RESULT_SUCCEEDED
+            ) {
+                return false;
+            }
+            if ($targetOpRow['credential_id'] !== null
+                || ($targetOpRow['credential_ref'] !== null && (string)$targetOpRow['credential_ref'] !== '')
+            ) {
+                return false;
+            }
+        }
+
+        $pendingUnknownRow = $conn->execute(
+            "SELECT COUNT(*) AS cnt FROM mdu_ppsk_operations WHERE occupancy_id = ? AND logical_result = 'PENDING_UNKNOWN' FOR UPDATE",
+            [$occupancyId]
+        )->fetch('assoc');
+        if (!$pendingUnknownRow || (int)$pendingUnknownRow['cnt'] > 0) {
+            return false;
+        }
+
+        $credByOpRow = $conn->execute(
+            'SELECT COUNT(*) AS cnt FROM mdu_credentials WHERE created_operation_id = ? FOR UPDATE',
+            [$targetOpId]
+        )->fetch('assoc');
+        if (!$credByOpRow || (int)$credByOpRow['cnt'] > 0) {
+            return false;
+        }
+
+        if ($targetCredRef !== '') {
+            $credByRefRow = $conn->execute(
+                'SELECT COUNT(*) AS cnt FROM mdu_credentials WHERE credential_ref = ? FOR UPDATE',
+                [$targetCredRef]
+            )->fetch('assoc');
+            if (!$credByRefRow || (int)$credByRefRow['cnt'] > 0) {
+                return false;
+            }
+
+            $authCountRow = $conn->execute(
+                'SELECT COUNT(*) AS cnt FROM mdu_ppsk_auth_events WHERE credential_ref = ?',
+                [$targetCredRef]
+            )->fetch('assoc');
+            if (!$authCountRow || (int)$authCountRow['cnt'] > 0) {
+                return false;
+            }
+        }
+
+        $targetCountRow = $conn->execute(
+            'SELECT COUNT(*) AS cnt FROM mdu_revocation_targets WHERE revocation_operation_id = ?',
+            [(string)$lockedOp->operation_id]
+        )->fetch('assoc');
+        if (!$targetCountRow || (int)$targetCountRow['cnt'] > 0) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Validate that any existing corrective target operation/credential belongs to the
+     * requested occupancy and authorized tenant scope.
+     */
+    private function validateCorrectiveTargetOwnership(
+        $locator,
+        string $occupancyId,
+        ?string $targetOperationId,
+        ?string $targetCredentialRef,
+        $lockedFence,
+        ?array $clientContext
+    ): ?array {
+        $opsTable = $locator->get('MduPpskOperations');
+        $credsTable = $locator->get('MduCredentials');
+        $realmsTable = $locator->get('Realms');
+
+        if ($targetOperationId !== null && $targetOperationId !== '') {
+            $targetOp = $opsTable->find()
+                ->where(['operation_id' => $targetOperationId])
+                ->epilog('FOR UPDATE')
+                ->first();
+            if ($targetOp !== null) {
+                if ($clientContext !== null) {
+                    $scopeErr = (new MduServiceAuth())->checkHistoricalTenantScope(
+                        $clientContext,
+                        (int)$targetOp->realm_id,
+                        $targetOp->cloud_id !== null ? (int)$targetOp->cloud_id : null
+                    );
+                    if ($scopeErr !== null) {
+                        return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                    }
+                }
+                if ((string)$targetOp->occupancy_id !== $occupancyId) {
+                    return $this->errorResult(
+                        409,
+                        'CROSS_OCCUPANCY_TARGET',
+                        'targetOperationId belongs to a different occupancy.'
+                    );
+                }
+                if ($lockedFence && $lockedFence->realm_id !== null && (int)$targetOp->realm_id !== (int)$lockedFence->realm_id) {
+                    return $this->errorResult(
+                        409,
+                        'CROSS_TENANT_TARGET',
+                        'targetOperationId realm does not match occupancy ownership.'
+                    );
+                }
+                if ($lockedFence
+                    && $lockedFence->cloud_id !== null
+                    && $targetOp->cloud_id !== null
+                    && (int)$targetOp->cloud_id !== (int)$lockedFence->cloud_id
+                ) {
+                    return $this->errorResult(
+                        409,
+                        'CROSS_TENANT_TARGET',
+                        'targetOperationId cloud does not match occupancy ownership.'
+                    );
+                }
+            }
+        }
+
+        if ($targetCredentialRef !== null && $targetCredentialRef !== '') {
+            $targetCred = $credsTable->find()
+                ->where(['credential_ref' => $targetCredentialRef])
+                ->epilog('FOR UPDATE')
+                ->first();
+            if ($targetCred !== null) {
+                if ($clientContext !== null) {
+                    $credRealm = $realmsTable->find()->select(['id', 'cloud_id'])->where(['id' => (int)$targetCred->realm_id])->first();
+                    $scopeErr = (new MduServiceAuth())->checkHistoricalTenantScope(
+                        $clientContext,
+                        (int)$targetCred->realm_id,
+                        $credRealm && $credRealm->cloud_id !== null ? (int)$credRealm->cloud_id : null
+                    );
+                    if ($scopeErr !== null) {
+                        return $this->errorResult($scopeErr['status'], $scopeErr['errorCode'], $scopeErr['message']);
+                    }
+                }
+                if ((string)$targetCred->occupancy_id !== $occupancyId) {
+                    return $this->errorResult(
+                        409,
+                        'CROSS_OCCUPANCY_TARGET',
+                        'targetCredentialRef belongs to a different occupancy.'
+                    );
+                }
+                if ($lockedFence && $lockedFence->realm_id !== null && (int)$targetCred->realm_id !== (int)$lockedFence->realm_id) {
+                    return $this->errorResult(
+                        409,
+                        'CROSS_TENANT_TARGET',
+                        'targetCredentialRef realm does not match occupancy ownership.'
+                    );
+                }
+                if ($targetOperationId !== null
+                    && $targetOperationId !== ''
+                    && (string)$targetCred->created_operation_id !== $targetOperationId
+                ) {
+                    return $this->errorResult(
+                        409,
+                        'TARGET_MISMATCH',
+                        'targetCredentialRef does not belong to targetOperationId.'
+                    );
+                }
+            }
+        }
+
+        return null;
     }
 
     /**

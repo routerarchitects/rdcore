@@ -161,7 +161,8 @@ final class MduLifecycleTransitions
         $revOp,
         FrozenTime $now,
         array $lockedTargets = [],
-        bool $zeroTargetUnusedVerified = false
+        bool $zeroTargetUnusedVerified = false,
+        bool $zeroTargetAbsenceVerified = false
     ): void {
         if ($revOp->phase !== MduLifecycleStates::REVOCATION_PHASE_SESSIONS) {
             throw new LogicException('Cannot complete revocation outside REVOKING_SESSIONS phase.');
@@ -179,9 +180,9 @@ final class MduLifecycleTransitions
         }
         if ($lockedTargets === []
             && (string)$revOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE
-            && !$zeroTargetUnusedVerified
+            && !($zeroTargetUnusedVerified || $zeroTargetAbsenceVerified)
         ) {
-            throw new LogicException('Cannot complete zero-target corrective revocation without verified unused-credential proof.');
+            throw new LogicException('Cannot complete zero-target corrective revocation without verified unused-credential or absence proof.');
         }
 
         $revOp->phase = MduLifecycleStates::REVOCATION_PHASE_COMPLETED;
