@@ -1182,6 +1182,20 @@ class MduRevocationService
 
             $targetArr = $prep['target'];
             $expectedRevision = (int)$prep['expectedRevision'];
+            $correlatedClosedSession = null;
+
+            if ($prep['status'] === 'verify_only'
+                && $targetArr['radacctid'] === null
+                && (string)($targetArr['acctuniqueid'] ?? '') === ''
+                && (string)($targetArr['acctsessionid'] ?? '') === ''
+            ) {
+                $correlatedClosedSession = $this->resolveVerifiedClosedSessionForVerifyOnly($targetArr);
+                if ($correlatedClosedSession !== null) {
+                    $targetArr['radacctid'] = $correlatedClosedSession['radacctid'];
+                    $targetArr['acctuniqueid'] = $correlatedClosedSession['acctuniqueid'];
+                    $targetArr['acctsessionid'] = $correlatedClosedSession['acctsessionid'];
+                }
+            }
 
             $verifyRes = $this->verifyCurrentEnforcement(
                 $operationId,
@@ -1190,7 +1204,8 @@ class MduRevocationService
                 $targetId,
                 $targetsTable,
                 $targetArr,
-                $expectedRevision
+                $expectedRevision,
+                $correlatedClosedSession
             );
             if ($verifyRes['status'] === 'evidence_revision_mismatch') {
                 if ($reconcileAttempts >= $maxReconcileRetries) {
@@ -1497,7 +1512,8 @@ class MduRevocationService
         int $targetId,
         $targetsTable,
         array $targetArr,
-        int $expectedRevision
+        int $expectedRevision,
+        ?array $correlatedClosedSession = null
     ): array {
         $verify = $this->executor->verifyEnforcement($targetArr);
         if (empty($verify['confirmed'])) {
@@ -1508,7 +1524,7 @@ class MduRevocationService
             $operationId,
             $workerId,
             $claimGen,
-            function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable, $targetId, $verify, $expectedRevision): string {
+            function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable, $targetId, $verify, $expectedRevision, $correlatedClosedSession): string {
                 $freshTarget = $targetsTable->find()
                     ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
                     ->epilog('FOR UPDATE')
@@ -1528,7 +1544,20 @@ class MduRevocationService
                 if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
                     return 'evidence_revision_mismatch';
                 }
-                $this->transitions->markTargetConfirmed($targetsTable, $freshTarget, $verify, $now);
+                if ($correlatedClosedSession !== null && $freshTarget->radacctid === null) {
+                    $freshTarget->radacctid = $correlatedClosedSession['radacctid'];
+                    $freshTarget->acctuniqueid = $correlatedClosedSession['acctuniqueid'];
+                    $freshTarget->acctsessionid = $correlatedClosedSession['acctsessionid'];
+                }
+                $enrichedVerify = $verify;
+                if (!empty($freshTarget->evidence_json)) {
+                    $prevEvidence = json_decode((string)$freshTarget->evidence_json, true);
+                    if (is_array($prevEvidence) && isset($prevEvidence['authEventId'])) {
+                        $enrichedVerify['authEventId'] = $prevEvidence['authEventId'];
+                        $enrichedVerify['authDate'] = $prevEvidence['authDate'] ?? null;
+                    }
+                }
+                $this->transitions->markTargetConfirmed($targetsTable, $freshTarget, $enrichedVerify, $now);
 
                 return 'confirmed';
             },
@@ -2611,6 +2640,84 @@ class MduRevocationService
         }
 
         return $insertedOrEnriched;
+    }
+
+    /**
+     * Read-only accounting correlation for an auth-derived verify_only target.
+     * Matches exact revoked username, MAC, and NAS identity, rejects sessions
+     * that ended before authDate, and requires a single unambiguous closed session.
+     *
+     * @return array{radacctid:int,acctuniqueid:string,acctsessionid:string}|null
+     */
+    private function resolveVerifiedClosedSessionForVerifyOnly(array $targetArr): ?array
+    {
+        $username = (string)($targetArr['username'] ?? '');
+        $normMac = $this->normalizeMacAddress((string)($targetArr['callingstationid'] ?? ''));
+        $nasIdent = (string)($targetArr['nasidentifier'] ?? '');
+        $nasIp = (string)($targetArr['nasipaddress'] ?? '');
+        if ($username === '' || $normMac === '' || ($nasIdent === '' && $nasIp === '')) {
+            return null;
+        }
+
+        $evidence = !empty($targetArr['evidence_json']) ? json_decode((string)$targetArr['evidence_json'], true) : null;
+        $authDateStr = is_array($evidence) && !empty($evidence['authDate']) ? (string)$evidence['authDate'] : '';
+        if ($authDateStr === '') {
+            return null;
+        }
+        try {
+            $authTime = new FrozenTime($authDateStr, new DateTimeZone('UTC'));
+        } catch (Throwable $e) {
+            return null;
+        }
+
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+        $rows = $radaccts->find()
+            ->where(['Radaccts.username' => $username])
+            ->all();
+
+        $candidates = [];
+        foreach ($rows as $row) {
+            if ($this->normalizeMacAddress((string)$row->callingstationid) !== $normMac) {
+                continue;
+            }
+            if ($nasIdent !== '' && (string)$row->nasidentifier !== $nasIdent) {
+                continue;
+            }
+            if ($nasIp !== '' && (string)$row->nasipaddress !== $nasIp) {
+                continue;
+            }
+            if ($row->acctstoptime === null) {
+                // Any open session for this (username, MAC, AP) makes closed-session proof invalid/ambiguous.
+                return null;
+            }
+            $stopTime = $row->acctstoptime instanceof FrozenTime
+                ? $row->acctstoptime
+                : new FrozenTime((string)$row->acctstoptime, new DateTimeZone('UTC'));
+            if ($stopTime < $authTime) {
+                continue;
+            }
+            if ($row->acctstarttime !== null) {
+                $startTime = $row->acctstarttime instanceof FrozenTime
+                    ? $row->acctstarttime
+                    : new FrozenTime((string)$row->acctstarttime, new DateTimeZone('UTC'));
+                if ($startTime < $authTime->subSeconds(5)) {
+                    continue;
+                }
+            }
+            $candidates[] = $row;
+        }
+
+        if (count($candidates) !== 1) {
+            return null;
+        }
+
+        $match = $candidates[0];
+
+        return [
+            'radacctid' => (int)$match->radacctid,
+            'acctuniqueid' => (string)$match->acctuniqueid,
+            'acctsessionid' => (string)$match->acctsessionid,
+        ];
     }
 
     private function isTargetMacUsingNewerReplacementCredential(Connection $conn, $lockedOp, $target): bool

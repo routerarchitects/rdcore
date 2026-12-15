@@ -2604,8 +2604,9 @@ PERL;
             \Cake\Core\Configure::delete('Mdu.revocation.apClientVerifier');
         }
 
-        // 3. Same MAC using replacement PPSK with delayed open accounting -> stays WAITING while open,
-        //    then completes when exact session acctstoptime is recorded.
+        // 3. Same MAC using replacement PPSK: Pass 1 has no accounting -> WAITING.
+        //    Then BOTH Accounting-Start and Accounting-Stop arrive between worker executions ->
+        //    Pass 2 correlates the closed session via complete worker and completes without dispatch!
         $occ2 = 'occ-f30-2';
         $c2 = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-2', $occ2, 1, 'f30_2_g1@rev-prop', 'F30Secret21'));
         $recordAuth((string)$c2['body']['credentialRef'], $occ2, $this->realmId, 'f30_2_g1@rev-prop', 'AA-CC-DD-00-00-02', 'ap-f30-2', '10.60.0.3');
@@ -2617,34 +2618,85 @@ PERL;
         $resWait2 = (new MduRevocationService($realExec))->processOperation($cleanup2, 'w-f30-3');
         $this->assertSame('WAITING', $resWait2['executionStatus']);
 
-        // Delayed open radacct arrives -> enriched with radacctid, still open -> WAITING (or dispatched with Acct-Session-Id)
-        $openOld = $radaccts->saveOrFail($radaccts->newEntity([
+        // Between worker executions, Accounting-Start and Accounting-Stop both arrive (after authDate).
+        $closedBetweenPasses = $radaccts->saveOrFail($radaccts->newEntity([
             'acctsessionid' => 'f30-old-sess-2',
             'acctuniqueid' => 'f30-old-uniq-2',
             'username' => 'f30_2_g1@rev-prop',
             'nasipaddress' => '10.60.0.3',
             'nasidentifier' => 'ap-f30-2',
             'callingstationid' => 'AA-CC-DD-00-00-02',
-            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(3),
-            'acctstoptime' => null,
+            'acctstarttime' => FrozenTime::now('UTC'),
+            'acctstoptime' => FrozenTime::now('UTC')->addSeconds(1),
         ]));
-        $openOld->acctstoptime = FrozenTime::now('UTC');
-        $radaccts->saveOrFail($openOld);
 
-        // Verify exact-session radacct check confirms when radacctid + username + nasidentifier match.
-        $exactVerify = $realExec->verifyEnforcement([
-            'radacctid' => (int)$openOld->radacctid,
-            'username' => 'f30_2_g1@rev-prop',
-            'nasidentifier' => 'ap-f30-2',
-        ]);
-        $this->assertTrue($exactVerify['confirmed']);
-        // Mismatched AP or username must NOT confirm.
-        $wrongApVerify = $realExec->verifyEnforcement([
-            'radacctid' => (int)$openOld->radacctid,
-            'username' => 'f30_2_g1@rev-prop',
-            'nasidentifier' => 'ap-other',
-        ]);
-        $this->assertFalse($wrongApVerify['confirmed']);
+        // Pass 2: complete worker correlates closed session and completes without dispatch.
+        $conn->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = ?", [$cleanup2]);
+        $resDone2 = (new MduRevocationService($realExec))->processOperation($cleanup2, 'w-f30-4');
+        $this->assertSame('COMPLETED', $resDone2['aggregateStatus']);
+        $t2 = $targetsTable->find()->where(['revocation_operation_id' => $cleanup2])->firstOrFail();
+        $this->assertSame(MduLifecycleStates::TARGET_CONFIRMED, (string)$t2->status);
+        $this->assertSame((int)$closedBetweenPasses->radacctid, (int)$t2->radacctid);
+        $this->assertSame(0, (int)$t2->attempt_count);
+
+        // 3b. Correctly correlated old session ALREADY closed before first worker execution -> completes on first pass.
+        $occPre = 'occ-f30-preclosed';
+        $cPre = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-PRE', $occPre, 1, 'f30_pre_g1@rev-prop', 'F30PreSecret1'));
+        $this->assertSame(201, $cPre['status']);
+        $recordAuth((string)$cPre['body']['credentialRef'], $occPre, $this->realmId, 'f30_pre_g1@rev-prop', 'AA-CC-DD-00-00-04', 'ap-f30-4', '10.60.0.5');
+        $preClosedRow = $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'f30-pre-sess',
+            'acctuniqueid' => 'f30-pre-uniq',
+            'username' => 'f30_pre_g1@rev-prop',
+            'nasipaddress' => '10.60.0.5',
+            'nasidentifier' => 'ap-f30-4',
+            'callingstationid' => 'AA-CC-DD-00-00-04',
+            'acctstarttime' => FrozenTime::now('UTC'),
+            'acctstoptime' => FrozenTime::now('UTC')->addSeconds(1),
+        ]));
+        $repPre = $ppskSvc->replace($this->ensurePayload('OP-F30-PRE-REP', $occPre, 2, 'f30_pre_g2@rev-prop', 'F30PreSecret2'));
+        $this->assertSame(201, $repPre['status']);
+        $cleanupPre = $repPre['body']['priorCredentialCleanupOperationId'];
+        $recordAuth((string)$repPre['body']['credentialRef'], $occPre, $this->realmId, 'f30_pre_g2@rev-prop', 'AA-CC-DD-00-00-04', 'ap-f30-4', '10.60.0.5');
+
+        $resPre = (new MduRevocationService($realExec))->processOperation($cleanupPre, 'w-f30-pre');
+        $this->assertSame('COMPLETED', $resPre['aggregateStatus']);
+        $tPre = $targetsTable->find()->where(['revocation_operation_id' => $cleanupPre])->firstOrFail();
+        $this->assertSame((int)$preClosedRow->radacctid, (int)$tPre->radacctid);
+
+        // 3c. Ambiguous (2 closed sessions after authDate) or still-open session -> remains WAITING.
+        $occAmb = 'occ-f30-amb';
+        $cAmb = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-AMB', $occAmb, 1, 'f30_amb_g1@rev-prop', 'F30AmbSecret1'));
+        $this->assertSame(201, $cAmb['status']);
+        $recordAuth((string)$cAmb['body']['credentialRef'], $occAmb, $this->realmId, 'f30_amb_g1@rev-prop', 'AA-CC-DD-00-00-05', 'ap-f30-5', '10.60.0.6');
+        $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'f30-amb-1',
+            'acctuniqueid' => 'f30-amb-u1',
+            'username' => 'f30_amb_g1@rev-prop',
+            'nasipaddress' => '10.60.0.6',
+            'nasidentifier' => 'ap-f30-5',
+            'callingstationid' => 'AA-CC-DD-00-00-05',
+            'acctstarttime' => FrozenTime::now('UTC'),
+            'acctstoptime' => FrozenTime::now('UTC')->addSeconds(1),
+        ]));
+        $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'f30-amb-2',
+            'acctuniqueid' => 'f30-amb-u2',
+            'username' => 'f30_amb_g1@rev-prop',
+            'nasipaddress' => '10.60.0.6',
+            'nasidentifier' => 'ap-f30-5',
+            'callingstationid' => 'AA-CC-DD-00-00-05',
+            'acctstarttime' => FrozenTime::now('UTC')->addSeconds(2),
+            'acctstoptime' => FrozenTime::now('UTC')->addSeconds(3),
+        ]));
+        $repAmb = $ppskSvc->replace($this->ensurePayload('OP-F30-AMB-REP', $occAmb, 2, 'f30_amb_g2@rev-prop', 'F30AmbSecret2'));
+        $this->assertSame(201, $repAmb['status']);
+        $cleanupAmb = $repAmb['body']['priorCredentialCleanupOperationId'];
+        $recordAuth((string)$repAmb['body']['credentialRef'], $occAmb, $this->realmId, 'f30_amb_g2@rev-prop', 'AA-CC-DD-00-00-05', 'ap-f30-5', '10.60.0.6');
+
+        $resAmb = (new MduRevocationService($realExec))->processOperation($cleanupAmb, 'w-f30-amb');
+        $this->assertSame('WAITING', $resAmb['executionStatus']);
+        $this->assertSame('PENDING', $resAmb['aggregateStatus']);
 
         // 4. Concurrent replacement authentication during worker reconciliation (after prepareRevocationTarget,
         //    before prepareDisconnectDispatch) -> prepareDisconnectDispatch must block unsafe dispatch!
