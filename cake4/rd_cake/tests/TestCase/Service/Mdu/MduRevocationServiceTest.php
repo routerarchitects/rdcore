@@ -2128,6 +2128,229 @@ PERL;
         $provC = $ppskService->ensureActive($this->ensurePayload('OP-F28-SHARED', 'occ-f28-scope-c', 1));
         $this->assertSame(201, $provC['status']);
     }
+
+    public function testCorrectiveRevocationAbsentCredentialFailsClosedOnUnattributedAuthAndTargetEvidence(): void
+    {
+        $executor = new FakeEnforcementExecutor();
+        $revService = new MduRevocationService($executor);
+        $ppskService = new MduPpskService();
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $authEvents = TableRegistry::getTableLocator()->get('MduPpskAuthEvents');
+        $now = FrozenTime::now('UTC');
+
+        // 1. Provision an unrelated credential on occ-f28-auth-scope with its own auth event.
+        $occId = 'occ-f28-auth-scope';
+        $unrelated = $ppskService->ensureActive($this->ensurePayload('OP-F28-UNREL-1', $occId, 1, 'unrel_user@rev-prop', 'UnrelSecret1'));
+        $this->assertSame(201, $unrelated['status']);
+        $unrelCredRef = (string)$unrelated['body']['credentialRef'];
+
+        $authEvents->saveOrFail($authEvents->newEntity([
+            'credential_ref' => $unrelCredRef,
+            'occupancy_id' => $occId,
+            'cloud_id' => null,
+            'realm_id' => $this->realmId,
+            'username' => 'unrel_user@rev-prop',
+            'callingstationid' => 'AA-BB-CC-DD-EE-01',
+            'nasidentifier' => 'ap-1',
+            'nasipaddress' => '10.0.0.1',
+            'calledstationid' => 'Mango-MDU',
+            'authdate' => $now,
+        ]));
+
+        // Corrective revocation targeting OP-F28-ABSENT-OK (targetCredentialRef = null) must NOT
+        // confuse the unrelated credential's auth event with OP-F28-ABSENT-OK.
+        $revOk = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-UNREL-OK',
+            'occupancyId' => $occId,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-ABSENT-OK',
+            'reason' => 'timeout',
+        ]);
+        $this->assertSame(202, $revOk['status']);
+        $revService->processPendingOperations('worker-unrel-ok', 10);
+        $revOkRow = $revTable->find()->where(['operation_id' => 'REV-F28-UNREL-OK'])->firstOrFail();
+        $this->assertSame('COMPLETED', (string)$revOkRow->aggregate_status);
+
+        // 2. Unattributed auth event on occ-f28-unattrib (credential_ref not in mdu_credentials)
+        // must fail closed when targetCredentialRef is null.
+        $occUnattrib = 'occ-f28-unattrib';
+        $revFail = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-UNATTRIB',
+            'occupancyId' => $occUnattrib,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-UNATTRIB-1',
+            'reason' => 'timeout',
+        ]);
+        $this->assertSame(202, $revFail['status']);
+
+        $authEvents->saveOrFail($authEvents->newEntity([
+            'credential_ref' => 'cred-orphan-no-row',
+            'occupancy_id' => $occUnattrib,
+            'cloud_id' => null,
+            'realm_id' => $this->realmId,
+            'username' => 'orphan_user@rev-prop',
+            'callingstationid' => 'AA-BB-CC-DD-EE-02',
+            'nasidentifier' => 'ap-2',
+            'nasipaddress' => '10.0.0.2',
+            'calledstationid' => 'Mango-MDU',
+            'authdate' => $now,
+        ]));
+
+        $revService->processPendingOperations('worker-unattrib', 10);
+        $revFailRow = $revTable->find()->where(['operation_id' => 'REV-F28-UNATTRIB'])->firstOrFail();
+        $this->assertSame('WAITING', (string)$revFailRow->execution_status);
+        $this->assertSame('PENDING', (string)$revFailRow->aggregate_status);
+    }
+
+    public function testCorrectiveRevocationOfLinkedExistingCredentialDiscoversSessionsAndCompletes(): void
+    {
+        $executor = new FakeEnforcementExecutor();
+        $revService = new MduRevocationService($executor);
+        $ppskService = new MduPpskService();
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $credsTable = TableRegistry::getTableLocator()->get('MduCredentials');
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+
+        $occId = 'occ-f28-linked';
+        // OP-1 creates PPSK-A.
+        $op1 = $ppskService->ensureActive($this->ensurePayload('OP-F28-LINK-1', $occId, 1, 'linked_ppsk@rev-prop', 'LinkedSecret1'));
+        $this->assertSame(201, $op1['status']);
+
+        // OP-2 ensure-active returns existing PPSK-A (created_operation_id remains OP-F28-LINK-1).
+        $op2 = $ppskService->ensureActive($this->ensurePayload('OP-F28-LINK-2', $occId, 1, 'linked_ppsk@rev-prop', 'LinkedSecret1'));
+        $this->assertSame(200, $op2['status']);
+
+        // Open RADIUS session for linked_ppsk@rev-prop.
+        $acct = $radaccts->newEntity([
+            'acctsessionid' => 'sess-linked-1',
+            'acctuniqueid' => 'uniq-linked-1',
+            'username' => 'linked_ppsk@rev-prop',
+            'realm' => 'rev-prop',
+            'nasipaddress' => '10.10.10.5',
+            'nasportid' => 'wlan0',
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(5),
+            'acctstoptime' => null,
+            'acctsessiontime' => 300,
+            'callingstationid' => 'AA-11-22-33-44-55',
+            'calledstationid' => 'AP-LINKED',
+        ]);
+        $radaccts->saveOrFail($acct);
+
+        // Corrective revocation targets OP-F28-LINK-2 (with targetCredentialRef = null).
+        $revRes = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-LINK-2',
+            'occupancyId' => $occId,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-LINK-2',
+            'reason' => 'revoke_linked_operation',
+        ]);
+        $this->assertSame(202, $revRes['status']);
+
+        $cred = $credsTable->find()->where(['created_operation_id' => 'OP-F28-LINK-1'])->firstOrFail();
+        $this->assertSame('REVOKED', (string)$cred->status);
+
+        // First worker pass discovers the open session and dispatches disconnect.
+        $revService->processPendingOperations('worker-linked-1', 10);
+        $midRow = $revTable->find()->where(['operation_id' => 'REV-F28-LINK-2'])->firstOrFail();
+        $this->assertSame(1, (int)$midRow->sessions_discovered_count);
+        $this->assertSame(['linked_ppsk@rev-prop'], $executor->dispatchedUsernames);
+
+        // Close session in radacct and advance next_retry_at so second worker pass verifies closure and completes.
+        $acct->acctstoptime = FrozenTime::now('UTC');
+        $radaccts->saveOrFail($acct);
+        $midRow->next_retry_at = FrozenTime::now('UTC')->subSeconds(1);
+        $revTable->saveOrFail($midRow);
+
+        $revService->processPendingOperations('worker-linked-2', 10);
+        $revRow = $revTable->find()->where(['operation_id' => 'REV-F28-LINK-2'])->firstOrFail();
+        $this->assertSame('COMPLETED', (string)$revRow->aggregate_status);
+    }
+
+    public function testCorrectiveRevocationAndProvisioningSimultaneousTransactions(): void
+    {
+        $conn = ConnectionManager::get('default');
+        $fencesTable = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+        $revService = new MduRevocationService(new FakeEnforcementExecutor());
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+
+        $occId = 'occ-f28-simul';
+        $fencesTable->saveOrFail($fencesTable->newEntity([
+            'occupancy_id' => $occId,
+            'authorization_state' => 'ABSENT',
+            'access_generation' => 0,
+            'realm_id' => $this->realmId,
+        ]));
+
+        // Initiate corrective revocation for OP-F28-SIMUL-1, leaving fence confirmed.
+        $revRes = $revService->initiateRevocation([
+            'operationId' => 'REV-F28-SIMUL-1',
+            'occupancyId' => $occId,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F28-SIMUL-1',
+            'reason' => 'simultaneous_test',
+        ]);
+        $this->assertSame(202, $revRes['status']);
+
+        // Hold canonical locks (Occupancy -> Revocation) in parent transaction while child process
+        // simultaneously runs MduPpskService::ensureActive(OP-F28-SIMUL-1).
+        $conn->begin();
+        try {
+            $conn->execute('SELECT occupancy_id FROM mdu_occupancy_fences WHERE occupancy_id = ? FOR UPDATE', [$occId])->fetch('assoc');
+            $conn->execute('SELECT operation_id FROM mdu_revocation_operations WHERE operation_id = ? FOR UPDATE', ['REV-F28-SIMUL-1'])->fetch('assoc');
+
+            $payloadJson = json_encode($this->ensurePayload('OP-F28-SIMUL-1', $occId, 1));
+            $outFile = tempnam(sys_get_temp_dir(), 'f28_simul_out_');
+            $script = sprintf(
+                '<?php
+                require %s;
+                require %s;
+                $svc = new \App\Service\Mdu\MduPpskService();
+                $res = $svc->ensureActive(json_decode(%s, true));
+                file_put_contents(%s, json_encode($res));
+                ',
+                var_export(ROOT . '/vendor/autoload.php', true),
+                var_export(ROOT . '/config/bootstrap.php', true),
+                var_export($payloadJson, true),
+                var_export($outFile, true)
+            );
+            $scriptPath = tempnam(sys_get_temp_dir(), 'f28_simul_');
+            file_put_contents($scriptPath, $script);
+
+            $proc = proc_open('php ' . escapeshellarg($scriptPath), [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            $this->assertIsResource($proc);
+
+            // Let child reach the occupancy lock wait, then commit parent locks.
+            usleep(150000);
+            $conn->commit();
+
+            $stdout = stream_get_contents($pipes[1]);
+            $stderr = stream_get_contents($pipes[2]);
+            fclose($pipes[0]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exitCode = proc_close($proc);
+            $childRes = json_decode((string)file_get_contents($outFile), true);
+            @unlink($scriptPath);
+            @unlink($outFile);
+
+            $this->assertSame(0, $exitCode, 'Child stderr: ' . $stderr . ' stdout: ' . $stdout);
+            $this->assertSame(409, $childRes['status']);
+            $this->assertSame('CORRECTIVELY_REVOKED', $childRes['body']['errorCode']);
+        } finally {
+            if ($conn->inTransaction()) {
+                $conn->rollback();
+            }
+        }
+
+        // Now complete revocation via worker and verify no deadlock occurred.
+        $revService->processPendingOperations('worker-simul', 10);
+        $revRow = $revTable->find()->where(['operation_id' => 'REV-F28-SIMUL-1'])->firstOrFail();
+        $this->assertSame('COMPLETED', (string)$revRow->aggregate_status);
+    }
 }
 
 class FakeEnforcementExecutor implements MduSessionEnforcementInterface

@@ -550,16 +550,18 @@ class MduPpskService
             return ['outcome' => 'ROLLBACK_AND_RESPOND', 'response' => $this->errorResult(422, 'VLAN_NOT_FOUND', 'Target apartment VLAN does not exist in realm.')];
         }
 
-        $existingOp = $this->findOperationForUpdate($opsTable, $input['operationId']);
-        if ($existingOp !== null) {
-            return ['outcome' => 'HANDLE_EXISTING_OPERATION', 'existingOp' => $existingOp];
-        }
-
         $this->acquireOccupancyFenceLock($conn, $input['occupancyId']);
         $fence = $fencesTable->find()
             ->where(['occupancy_id' => $input['occupancyId']])
             ->epilog('FOR UPDATE')
             ->first();
+
+        // Canonical lock order: Occupancy Fence -> Revocation Operation -> Provisioning Operation.
+        $this->findCorrectiveFenceForOperation(
+            $locator->get('MduRevocationOperations'),
+            $input['occupancyId'],
+            $input['operationId']
+        );
 
         $existingOpAfterLock = $this->findOperationForUpdate($opsTable, $input['operationId']);
         if ($existingOpAfterLock !== null) {
@@ -1166,17 +1168,19 @@ class MduPpskService
             $this->acquireOccupancyFenceLock($conn, $input['occupancyId']);
             $fencesTable->find()->where(['occupancy_id' => $input['occupancyId']])->epilog('FOR UPDATE')->first();
 
-            $existing = $this->findOperationForUpdate($opsTable, $input['operationId']);
-            if ($existing !== null) {
-                return $this->handleExistingOperation($conn, $existing, $intentHash);
-            }
-
+            // Canonical lock order: Occupancy Fence -> Revocation Operation -> Provisioning Operation.
             $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
             $correctiveFence = $this->findCorrectiveFenceForOperation(
                 $revTable,
                 $input['occupancyId'],
                 $input['operationId']
             );
+
+            $existing = $this->findOperationForUpdate($opsTable, $input['operationId']);
+            if ($existing !== null) {
+                return $this->handleExistingOperation($conn, $existing, $intentHash);
+            }
+
             if ($correctiveFence !== null) {
                 return $this->recordFailureAndCommit(
                     $conn,
@@ -1235,10 +1239,20 @@ class MduPpskService
         try {
             $this->acquireOccupancyFenceLock($conn, $occupancyId);
             $fence = $fencesTable->find()->where(['occupancy_id' => $occupancyId])->epilog('FOR UPDATE')->first();
+            $revTable = $locator->get('MduRevocationOperations');
+            $correctiveFence = $this->findCorrectiveFenceForOperation($revTable, $occupancyId, $operationId);
             $op = $this->findOperationForUpdate($opsTable, $operationId);
 
             if (!$op) {
                 $conn->rollback();
+
+                if ($correctiveFence !== null) {
+                    return $this->errorResult(
+                        409,
+                        'CORRECTIVELY_REVOKED',
+                        'Operation was fenced by corrective revocation ' . $correctiveFence->operation_id . '.'
+                    );
+                }
 
                 return $this->errorResult(
                     503,
@@ -1253,9 +1267,6 @@ class MduPpskService
                 : ($op->credential_id !== null
                     ? $credsTable->find()->where(['id' => $op->credential_id])->epilog('FOR UPDATE')->first()
                     : null);
-
-            $revTable = $locator->get('MduRevocationOperations');
-            $correctiveFence = $this->findCorrectiveFenceForOperation($revTable, $occupancyId, $operationId);
 
             if ($targetCred && (string)$targetCred->status === 'ACTIVE') {
                 $cleanupOpId = $correctiveFence !== null

@@ -526,8 +526,23 @@ class MduRevocationService
         $conn = ConnectionManager::get('default');
         $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
 
+        $revLookup = $revTable->find()
+            ->select(['occupancy_id'])
+            ->where(['operation_id' => $operationId])
+            ->first();
+        if (!$revLookup) {
+            return ['claimed' => false];
+        }
+
         $conn->begin();
         try {
+            // Canonical lock order: Occupancy Fence -> Revocation Operation -> Provisioning Operation -> Credential.
+            $this->fenceManager->ensureAndLock($conn, (string)$revLookup->occupancy_id);
+            $conn->execute(
+                'SELECT occupancy_id FROM mdu_occupancy_fences WHERE occupancy_id = ? FOR UPDATE',
+                [(string)$revLookup->occupancy_id]
+            )->fetch('assoc');
+
             $lockedOp = $revTable->find()
                 ->where(['operation_id' => $operationId])
                 ->epilog('FOR UPDATE')
@@ -1952,14 +1967,26 @@ class MduRevocationService
 
         if ($targetCredRef !== '') {
             $credRow = $conn->execute(
-                'SELECT id, credential_ref, occupancy_id, permanent_user_id, username, status FROM mdu_credentials WHERE credential_ref = ? FOR UPDATE',
-                [$targetCredRef]
+                'SELECT id, credential_ref, occupancy_id, permanent_user_id, username, status FROM mdu_credentials WHERE occupancy_id = ? AND credential_ref = ? FOR UPDATE',
+                [(string)$lockedOp->occupancy_id, $targetCredRef]
             )->fetch('assoc');
         } else {
-            $credRow = $conn->execute(
-                'SELECT id, credential_ref, occupancy_id, permanent_user_id, username, status FROM mdu_credentials WHERE created_operation_id = ? FOR UPDATE',
-                [$targetOpId]
+            $targetOpRow = $conn->execute(
+                'SELECT credential_id, credential_ref FROM mdu_ppsk_operations WHERE operation_id = ? AND occupancy_id = ? FOR UPDATE',
+                [$targetOpId, (string)$lockedOp->occupancy_id]
             )->fetch('assoc');
+
+            $credRow = $conn->execute(
+                'SELECT id, credential_ref, occupancy_id, permanent_user_id, username, status FROM mdu_credentials WHERE occupancy_id = ? AND created_operation_id = ? FOR UPDATE',
+                [(string)$lockedOp->occupancy_id, $targetOpId]
+            )->fetch('assoc');
+
+            if (!$credRow && $targetOpRow && $targetOpRow['credential_id'] !== null) {
+                $credRow = $conn->execute(
+                    'SELECT id, credential_ref, occupancy_id, permanent_user_id, username, status FROM mdu_credentials WHERE id = ? AND occupancy_id = ? FOR UPDATE',
+                    [(int)$targetOpRow['credential_id'], (string)$lockedOp->occupancy_id]
+                )->fetch('assoc');
+            }
         }
 
         if (!$credRow || (string)$credRow['status'] === 'ACTIVE') {
@@ -2043,9 +2070,10 @@ class MduRevocationService
         }
 
         $targetOpRow = $conn->execute(
-            'SELECT id, operation_id, occupancy_id, realm_id, cloud_id, logical_result, credential_id, credential_ref FROM mdu_ppsk_operations WHERE operation_id = ? FOR UPDATE',
+            'SELECT id, operation_id, occupancy_id, realm_id, cloud_id, logical_result, credential_id, credential_ref, evidence_json FROM mdu_ppsk_operations WHERE operation_id = ? FOR UPDATE',
             [$targetOpId]
         )->fetch('assoc');
+        $targetOpUsername = null;
         if ($targetOpRow) {
             if ((string)$targetOpRow['occupancy_id'] !== $occupancyId) {
                 return false;
@@ -2069,6 +2097,12 @@ class MduRevocationService
                 || ($targetOpRow['credential_ref'] !== null && (string)$targetOpRow['credential_ref'] !== '')
             ) {
                 return false;
+            }
+            if (!empty($targetOpRow['evidence_json'])) {
+                $ev = json_decode((string)$targetOpRow['evidence_json'], true);
+                if (is_array($ev) && !empty($ev['username'])) {
+                    $targetOpUsername = (string)$ev['username'];
+                }
             }
         }
 
@@ -2102,6 +2136,37 @@ class MduRevocationService
                 [$targetCredRef]
             )->fetch('assoc');
             if (!$authCountRow || (int)$authCountRow['cnt'] > 0) {
+                return false;
+            }
+        }
+
+        // Even when targetCredentialRef is unavailable, fail closed if any authentication event
+        // on this occupancy cannot be reliably attributed to an unrelated existing credential.
+        $unattributedAuthRow = $conn->execute(
+            'SELECT COUNT(*) AS cnt
+             FROM mdu_ppsk_auth_events AS ae
+             LEFT JOIN mdu_credentials AS c ON c.credential_ref = ae.credential_ref
+             WHERE ae.occupancy_id = ?
+               AND (c.id IS NULL OR c.occupancy_id != ? OR c.created_operation_id = ?)',
+            [$occupancyId, $occupancyId, $targetOpId]
+        )->fetch('assoc');
+        if (!$unattributedAuthRow || (int)$unattributedAuthRow['cnt'] > 0) {
+            return false;
+        }
+
+        if ($targetOpUsername !== null) {
+            $userAuthRow = $conn->execute(
+                'SELECT COUNT(*) AS cnt FROM mdu_ppsk_auth_events WHERE username = ?',
+                [$targetOpUsername]
+            )->fetch('assoc');
+            if (!$userAuthRow || (int)$userAuthRow['cnt'] > 0) {
+                return false;
+            }
+            $userAcctRow = $conn->execute(
+                'SELECT COUNT(*) AS cnt FROM radacct WHERE username = ?',
+                [$targetOpUsername]
+            )->fetch('assoc');
+            if (!$userAcctRow || (int)$userAcctRow['cnt'] > 0) {
                 return false;
             }
         }
@@ -2236,18 +2301,50 @@ class MduRevocationService
         $radaccts = $locator->get('Radaccts');
         $targetsTable = $locator->get('MduRevocationTargets');
 
-        $credQuery = $credsTable->find()->where(['occupancy_id' => $lockedOp->occupancy_id]);
         if ($lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL') {
             if (!empty($lockedOp->target_credential_ref)) {
-                $credQuery->where(['credential_ref' => $lockedOp->target_credential_ref]);
+                $creds = $credsTable->find()
+                    ->where([
+                        'occupancy_id' => $lockedOp->occupancy_id,
+                        'credential_ref' => $lockedOp->target_credential_ref,
+                    ])
+                    ->all()
+                    ->toList();
             } elseif (!empty($lockedOp->target_operation_id)) {
-                $credQuery->where(['created_operation_id' => $lockedOp->target_operation_id]);
+                $opsTable = $locator->get('MduPpskOperations');
+                $targetOp = $opsTable->find()
+                    ->where([
+                        'operation_id' => $lockedOp->target_operation_id,
+                        'occupancy_id' => $lockedOp->occupancy_id,
+                    ])
+                    ->first();
+                $creds = $credsTable->find()
+                    ->where([
+                        'occupancy_id' => $lockedOp->occupancy_id,
+                        'created_operation_id' => $lockedOp->target_operation_id,
+                    ])
+                    ->all()
+                    ->toList();
+                if ($creds === [] && $targetOp !== null && $targetOp->credential_id !== null) {
+                    $linkedCred = $credsTable->find()
+                        ->where([
+                            'id' => (int)$targetOp->credential_id,
+                            'occupancy_id' => $lockedOp->occupancy_id,
+                        ])
+                        ->first();
+                    if ($linkedCred !== null) {
+                        $creds[] = $linkedCred;
+                    }
+                }
             } else {
                 return 0;
             }
+        } else {
+            $creds = $credsTable->find()
+                ->where(['occupancy_id' => $lockedOp->occupancy_id])
+                ->all()
+                ->toList();
         }
-
-        $creds = $credQuery->all()->toList();
         if ($creds === []) {
             return 0;
         }
