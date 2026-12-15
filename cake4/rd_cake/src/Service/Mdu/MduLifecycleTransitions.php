@@ -174,8 +174,11 @@ final class MduLifecycleTransitions
             throw new LogicException('Cannot complete revocation without credential disablement or confirmed absence.');
         }
         foreach ($lockedTargets as $target) {
-            if ((string)$target->status !== MduLifecycleStates::TARGET_CONFIRMED || (bool)$target->evidence_invalidated) {
-                throw new LogicException('Cannot complete revocation while any target is unconfirmed or invalidated.');
+            $tStatus = (string)$target->status;
+            $dispatchSatisfied = $tStatus === MduLifecycleStates::TARGET_CONFIRMED
+                || $tStatus === MduLifecycleStates::TARGET_DISCONNECT_SENT;
+            if (!$dispatchSatisfied || (bool)$target->evidence_invalidated) {
+                throw new LogicException('Cannot complete revocation while any target is unconfirmed, not dispatched, or invalidated.');
             }
         }
         if ($lockedTargets === []
@@ -246,9 +249,9 @@ final class MduLifecycleTransitions
         $target->delivery_method = $deliveryMethod;
         $target->enforcement_endpoint = $enforcementEndpoint;
         $target->evidence_invalidated = 0;
-        $target->disconnect_ack = 1;
+        $target->disconnect_ack = !empty($dispatch['ack']) ? 1 : 0;
         $target->status = MduLifecycleStates::TARGET_DISCONNECT_SENT;
-        $target->last_error = null;
+        $target->last_error = !empty($dispatch['ack']) ? null : ($dispatch['error'] ?? null);
         $target->evidence_json = json_encode($dispatch);
         $targetsTable->saveOrFail($target);
     }

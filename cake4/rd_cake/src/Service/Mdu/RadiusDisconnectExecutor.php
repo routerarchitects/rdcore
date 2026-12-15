@@ -167,51 +167,34 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         $acctUniqueId = (string)($target['acctuniqueid'] ?? '');
         $acctSessionId = (string)($target['acctsessionid'] ?? '');
         $username = (string)($target['username'] ?? '');
-        $mac = (string)($target['callingstationid'] ?? '');
         $nasIdent = (string)($target['nasidentifier'] ?? '');
 
         $query = $radaccts->find();
         if ($radacctId !== null) {
             $query->where(['Radaccts.radacctid' => $radacctId]);
+            if ($username !== '') {
+                $query->where(['Radaccts.username' => $username]);
+            }
+            if ($nasIdent !== '') {
+                $query->where(['Radaccts.nasidentifier' => $nasIdent]);
+            }
         } elseif ($acctUniqueId !== '') {
             $query->where(['Radaccts.acctuniqueid' => $acctUniqueId]);
+            if ($username !== '') {
+                $query->where(['Radaccts.username' => $username]);
+            }
+            if ($nasIdent !== '') {
+                $query->where(['Radaccts.nasidentifier' => $nasIdent]);
+            }
         } elseif ($acctSessionId !== '' && $username !== '') {
             $query->where([
                 'Radaccts.acctsessionid' => $acctSessionId,
                 'Radaccts.username' => $username,
             ]);
-        } else {
-            // Authentication-derived target without accounting identifiers: check if delayed radacct arrived.
-            if ($username !== '' && ($mac !== '' || $nasIdent !== '')) {
-                $delayedWhere = ['Radaccts.username' => $username];
-                if ($mac !== '') {
-                    $delayedWhere['Radaccts.callingstationid'] = $mac;
-                }
-                if ($nasIdent !== '') {
-                    $delayedWhere['Radaccts.nasidentifier'] = $nasIdent;
-                }
-                $delayedRow = $radaccts->find()->where($delayedWhere)->order(['Radaccts.radacctid' => 'DESC'])->first();
-                if ($delayedRow) {
-                    if ($delayedRow->acctstoptime !== null) {
-                        return [
-                            'confirmed' => true,
-                            'sessionClosed' => true,
-                            'isolationVerified' => false,
-                            'evidenceInvalidated' => false,
-                            'reason' => 'delayed_radacct_acctstoptime_recorded',
-                        ];
-                    }
-
-                    return [
-                        'confirmed' => false,
-                        'sessionClosed' => false,
-                        'isolationVerified' => false,
-                        'evidenceInvalidated' => false,
-                        'reason' => 'delayed_session_still_open_in_radacct',
-                    ];
-                }
+            if ($nasIdent !== '') {
+                $query->where(['Radaccts.nasidentifier' => $nasIdent]);
             }
-
+        } else {
             // Optional authoritative AP client verifier (e.g. hostapd get_clients absence check).
             $apVerifier = Configure::read('Mdu.revocation.apClientVerifier');
             if (is_callable($apVerifier)) {
@@ -226,7 +209,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
                 'sessionClosed' => false,
                 'isolationVerified' => false,
                 'evidenceInvalidated' => false,
-                'reason' => 'auth_only_target_no_accounting_confirmation',
+                'reason' => 'auth_only_target_no_ap_confirmation',
             ];
         }
 
@@ -575,6 +558,8 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             return [
                 'dispatched' => true,
                 'ack' => true,
+                'timeout' => false,
+                'confirmed' => false,
                 'retryable' => false,
                 'rawOutput' => substr($combined, 0, 1000),
             ];
@@ -584,17 +569,36 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             return [
                 'dispatched' => true,
                 'ack' => false,
+                'timeout' => false,
+                'nak' => true,
+                'confirmed' => false,
                 'retryable' => true,
                 'error' => 'disconnect_nak_received',
                 'rawOutput' => substr($combined, 0, 1000),
             ];
         }
 
+        $packetSent = preg_match('/Sending\s+Disconnect-Request/i', $combined) === 1
+            || preg_match('/no\s+reply\s+from\s+server/i', $combined) === 1;
+        if ($packetSent) {
+            return [
+                'dispatched' => true,
+                'ack' => false,
+                'timeout' => true,
+                'confirmed' => false,
+                'retryable' => true,
+                'error' => 'disconnect_timeout_no_ap_response',
+                'rawOutput' => substr($combined, 0, 1000),
+            ];
+        }
+
         return [
-            'dispatched' => true,
+            'dispatched' => false,
             'ack' => false,
+            'timeout' => false,
+            'confirmed' => false,
             'retryable' => true,
-            'error' => 'disconnect_timeout_or_error',
+            'error' => 'radclient_local_dispatch_failure',
             'rawOutput' => substr($combined, 0, 1000),
         ];
     }

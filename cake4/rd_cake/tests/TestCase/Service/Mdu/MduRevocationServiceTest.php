@@ -118,23 +118,25 @@ class MduRevocationServiceTest extends TestCase
         $this->assertTrue($init['body']['fenceConfirmation']['fenceConfirmed']);
         $this->assertSame('PENDING', $init['body']['aggregateStatus']);
 
-        // Pass 1: Disconnect-ACK received, but acctstoptime is STILL NULL -> MUST stay WAITING / PENDING!
+        // Pass 1: Disconnect-ACK received, acctstoptime is STILL NULL -> business-level COMPLETED via DISCONNECT_SENT,
+        // while independent enforcement confirmation (sessions_confirmed_count) remains 0!
         $pass1 = $revSvc->processOperation('rev-ack-test', 'worker-1');
-        $this->assertSame('REVOKING_SESSIONS', $pass1['phase']);
-        $this->assertSame('WAITING', $pass1['executionStatus']);
-        $this->assertSame('PENDING', $pass1['aggregateStatus']);
+        $this->assertSame('COMPLETED', $pass1['phase']);
+        $this->assertSame('SUCCEEDED', $pass1['executionStatus']);
+        $this->assertSame('COMPLETED', $pass1['aggregateStatus']);
         $this->assertSame([$cred1->username], $executor->dispatchedUsernames);
 
-        // Now AP sends Accounting-Stop -> next pass confirms and completes!
-        $sess1->acctstoptime = FrozenTime::now('UTC');
-        $radaccts->saveOrFail($sess1);
+        $revRowAfterPass1 = TableRegistry::getTableLocator()->get('MduRevocationOperations')->find()
+            ->where(['operation_id' => 'rev-ack-test'])
+            ->firstOrFail();
+        $this->assertSame(0, (int)$revRowAfterPass1->sessions_confirmed_count);
 
-        $conn = ConnectionManager::get('default');
-        $conn->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = 'rev-ack-test'");
-        $pass2 = $revSvc->processOperation('rev-ack-test', 'worker-2');
-        $this->assertSame('COMPLETED', $pass2['phase']);
-        $this->assertSame('SUCCEEDED', $pass2['executionStatus']);
-        $this->assertSame('COMPLETED', $pass2['aggregateStatus']);
+        $targetAfterPass1 = TableRegistry::getTableLocator()->get('MduRevocationTargets')->find()
+            ->where(['revocation_operation_id' => 'rev-ack-test'])
+            ->firstOrFail();
+        $this->assertSame(MduLifecycleStates::TARGET_DISCONNECT_SENT, (string)$targetAfterPass1->status);
+        $this->assertSame(1, (int)$targetAfterPass1->disconnect_ack);
+        $this->assertSame(0, (int)$targetAfterPass1->session_closed_confirmed);
 
         // Unrelated session was never touched.
         $this->assertNotContains($cred2->username, $executor->dispatchedUsernames);
@@ -178,8 +180,9 @@ class MduRevocationServiceTest extends TestCase
         $this->assertSame('WAITING', $p1['executionStatus']);
         $this->assertSame('PENDING', $p1['aggregateStatus']);
 
-        // AP comes online but returns transient NAK/timeout until retries exhausted -> FAILED.
+        // AP comes online but local dispatch fails until retries exhausted -> FAILED.
         $executor->reachable = true;
+        $executor->dispatchedNext = false;
         $executor->ackNext = false;
         $conn = ConnectionManager::get('default');
         $conn->execute("UPDATE mdu_revocation_operations SET max_retries = 2, next_retry_at = NULL WHERE operation_id = 'rev-off-1'");
@@ -202,6 +205,7 @@ class MduRevocationServiceTest extends TestCase
         $this->assertSame('REVOKING_SESSIONS', $retryRes['body']['execution']['phase']);
         $this->assertTrue($retryRes['body']['fenceConfirmation']['fenceConfirmed']);
 
+        $executor->dispatchedNext = true;
         $executor->ackNext = true;
         $sess->acctstoptime = FrozenTime::now('UTC');
         $radaccts->saveOrFail($sess);
@@ -331,14 +335,10 @@ class MduRevocationServiceTest extends TestCase
             ->where(['operation_id' => 'rev-reconn-1'])->firstOrFail();
         $this->assertSame(0, (int)$opRow->retry_count);
 
-        // AP becomes reachable during scheduled reconciliation -> disconnect & verify -> COMPLETED.
+        // AP becomes reachable during scheduled reconciliation -> disconnect dispatched -> COMPLETED.
         $executor->reachable = true;
         ConnectionManager::get('default')->execute("UPDATE mdu_revocation_operations SET next_retry_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE operation_id = 'rev-reconn-1'");
-        $revSvc->processOperation('rev-reconn-1', 'w2');
-        $sess->acctstoptime = FrozenTime::now('UTC');
-        $radaccts->saveOrFail($sess);
-        ConnectionManager::get('default')->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = 'rev-reconn-1'");
-        $done = $revSvc->processOperation('rev-reconn-1', 'w3');
+        $done = $revSvc->processOperation('rev-reconn-1', 'w2');
         $this->assertSame('COMPLETED', $done['aggregateStatus']);
 
         // Fence stays terminally REVOKED.
@@ -1055,14 +1055,15 @@ class MduRevocationServiceTest extends TestCase
         $this->assertSame('', (string)$authOnlyExec->dispatchedTargets[0]['acctsessionid']);
         $this->assertSame('AA-BB-CC-DD-01-01', (string)$authOnlyExec->dispatchedTargets[0]['callingstationid']);
         $this->assertSame('ap-auth-1', (string)$authOnlyExec->dispatchedTargets[0]['nasidentifier']);
-        // Auth-only target cannot confirm closure solely from missing radacct -> stays WAITING/PENDING
-        $this->assertSame('WAITING', $authOnlyRes['executionStatus']);
-        $this->assertSame('PENDING', $authOnlyRes['aggregateStatus']);
+        // Auth-only target dispatches disconnect without radacct -> completes business-level revocation
+        // while keeping sessions_confirmed_count = 0 (unconfirmed by AP/accounting).
+        $this->assertSame('SUCCEEDED', $authOnlyRes['executionStatus']);
+        $this->assertSame('COMPLETED', $authOnlyRes['aggregateStatus']);
 
         // Verify real RadiusDisconnectExecutor::verifyEnforcement does NOT auto-confirm auth-only targets with missing radacct
         $realVerify = (new \App\Service\Mdu\RadiusDisconnectExecutor())->verifyEnforcement($authOnlyExec->dispatchedTargets[0]);
         $this->assertFalse($realVerify['confirmed']);
-        $this->assertSame('auth_only_target_no_accounting_confirmation', $realVerify['reason']);
+        $this->assertSame('auth_only_target_no_ap_confirmation', $realVerify['reason']);
 
         // TC-05: Delayed Accounting-Start arrives after auth-only target -> enriches existing target in-place without duplicating
         $delayedSess = $radaccts->saveOrFail($radaccts->newEntity([
@@ -1076,13 +1077,13 @@ class MduRevocationServiceTest extends TestCase
             'acctoutputoctets' => 0,
             'acctstarttime' => FrozenTime::now('UTC')->subMinutes(1),
         ]));
-        $conn->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = ?", [$cleanup2Id]);
+        $conn->execute("UPDATE mdu_revocation_operations SET phase = 'REVOKING_SESSIONS', execution_status = 'PENDING', aggregate_status = 'PENDING', next_retry_at = NULL WHERE operation_id = ?", [$cleanup2Id]);
         $delayedRes = (new MduRevocationService(new FakeEnforcementExecutor()))->processOperation($cleanup2Id, 'w-ao-2');
         $this->assertSame(1, $targetsTable->find()->where(['revocation_operation_id' => $cleanup2Id])->count(), 'Delayed Accounting-Start must enrich auth-only target in-place.');
         $enrichedTarget = $targetsTable->find()->where(['revocation_operation_id' => $cleanup2Id])->firstOrFail();
         $this->assertSame((int)$delayedSess->radacctid, (int)$enrichedTarget->radacctid);
         $this->assertSame('delayed-sess-1', (string)$enrichedTarget->acctsessionid);
-        $this->assertSame('PENDING', $delayedRes['aggregateStatus']);
+        $this->assertSame('COMPLETED', $delayedRes['aggregateStatus']);
 
         // TC-03, TC-04, TC-07 & TC-14: Mixed discovery (1 auth+radacct, 1 auth-only across 2 APs) + tenant isolation
         $cMix = $ppskSvc->ensureActive($this->ensurePayload('op-mix-1', 'occ-mix-1', 1, 'mix_g1@mdu', 'MixPpsk11'));
@@ -1111,7 +1112,7 @@ class MduRevocationServiceTest extends TestCase
         // Exactly 3 targets (1 merged auth+radacct + 2 auth-only AP targets), zero cross-tenant leakage!
         $this->assertSame(3, $targetsTable->find()->where(['revocation_operation_id' => $mixCleanupId])->count());
         $this->assertCount(3, $mixExec->dispatchedUsernames);
-        $this->assertSame('PENDING', $mixRes['aggregateStatus']);
+        $this->assertSame('COMPLETED', $mixRes['aggregateStatus']);
 
         // TC-06: Client already authenticated using replacement PPSK -> do NOT disconnect replacement session or revoke replacement cred
         $cRepProtect = $ppskSvc->ensureActive($this->ensurePayload('op-prot-1', 'occ-prot-1', 1, 'prot_g1@mdu', 'ProtPpsk1'));
@@ -1190,7 +1191,7 @@ class MduRevocationServiceTest extends TestCase
             'scope' => 'TERMINAL_OCCUPANCY',
         ]);
         $araceRes = $revSvcRace->processOperation('rev-arace-1', 'w-arace');
-        $this->assertSame('PENDING', $araceRes['aggregateStatus']);
+        $this->assertSame('COMPLETED', $araceRes['aggregateStatus']);
         $this->assertSame(1, $targetsTable->find()->where(['revocation_operation_id' => 'rev-arace-1', 'callingstationid' => 'DD-11-22-33-44-00'])->count());
     }
 
@@ -1348,7 +1349,7 @@ class MduRevocationServiceTest extends TestCase
             $exec = new FakeEnforcementExecutor();
             $exec->ackNext = true;
             $resOp = (new MduRevocationService($exec))->processOperation('rev-lease-prod-1', 'w-renew');
-            $this->assertSame('WAITING', $resOp['executionStatus']);
+            $this->assertSame('SUCCEEDED', $resOp['executionStatus']);
             $this->assertSame(['lease_prod@mdu'], $exec->dispatchedUsernames);
         } finally {
             \Cake\Core\Configure::delete('Mdu.revocation.leaseSeconds');
@@ -1652,10 +1653,10 @@ class MduRevocationServiceTest extends TestCase
             $this->assertStringContainsString('unused-credential', strtolower($e->getMessage()));
         }
 
-        $unconfirmedTarget = $targetsTable->newEntity(['status' => MduLifecycleStates::TARGET_DISCONNECT_SENT, 'evidence_invalidated' => 0]);
+        $pendingTarget = $targetsTable->newEntity(['status' => MduLifecycleStates::TARGET_WAITING_OFFLINE, 'evidence_invalidated' => 0]);
         try {
-            $transitions->completeRevocation($revTable, $revOp, $t1, [$unconfirmedTarget], false);
-            $this->fail('Expected LogicException for unconfirmed target.');
+            $transitions->completeRevocation($revTable, $revOp, $t1, [$pendingTarget], false);
+            $this->fail('Expected LogicException for unconfirmed/undispatched target.');
         } catch (\LogicException $e) {
             $this->assertStringContainsString('unconfirmed', strtolower($e->getMessage()));
         }
@@ -2351,11 +2352,339 @@ PERL;
         $revRow = $revTable->find()->where(['operation_id' => 'REV-F28-SIMUL-1'])->firstOrFail();
         $this->assertSame('COMPLETED', (string)$revRow->aggregate_status);
     }
+
+    public function testFinding29AuthDrivenDisconnectAndBusinessCompletionWithoutAccountingOrApAck(): void
+    {
+        $conn = ConnectionManager::get('default');
+        $ppskSvc = new MduPpskService();
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+
+        $recordAuth = static function (
+            string $credRef,
+            string $occId,
+            int $realmId,
+            string $username,
+            string $mac,
+            string $nasIdent,
+            string $nasIp
+        ) use ($conn): void {
+            $stmt = $conn->prepare(
+                "INSERT INTO mdu_ppsk_auth_events
+                    (credential_ref, occupancy_id, cloud_id, realm_id, username,
+                     callingstationid, nasidentifier, nasipaddress, calledstationid,
+                     authdate, created, modified)
+                 VALUES (?, ?, 1, ?, ?, ?, ?, ?, '00-11-22-33-44-55:MDU', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                 ON DUPLICATE KEY UPDATE authdate = VALUES(authdate), modified = VALUES(modified)"
+            );
+            $stmt->execute([$credRef, $occId, $realmId, $username, $mac, $nasIdent, $nasIp]);
+        };
+
+        // 1. Provision credential & record auth events on 2 devices across 2 APs WITHOUT open radacct.
+        $occId = 'occ-f29-1';
+        $p1 = $ppskSvc->ensureActive($this->ensurePayload('OP-F29-1', $occId, 1, 'f29_user@rev-prop', 'F29Secret1'));
+        $this->assertSame(201, $p1['status']);
+        $credRef = (string)$p1['body']['credentialRef'];
+
+        $recordAuth($credRef, $occId, $this->realmId, 'f29_user@rev-prop', 'AA-BB-CC-00-00-01', 'ap-f29-1', '10.50.0.1');
+        $recordAuth($credRef, $occId, $this->realmId, 'f29_user@rev-prop', 'AA-BB-CC-00-00-02', 'ap-f29-2', '10.50.0.2');
+
+        // Also seed a HISTORICAL Accounting-Stop for the same username/MAC/AP -> must NOT skip disconnection!
+        $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'hist-f29-1',
+            'acctuniqueid' => 'hist-uniq-f29-1',
+            'username' => 'f29_user@rev-prop',
+            'nasipaddress' => '10.50.0.1',
+            'nasidentifier' => 'ap-f29-1',
+            'callingstationid' => 'AA-BB-CC-00-00-01',
+            'acctstarttime' => FrozenTime::now('UTC')->subHours(2),
+            'acctstoptime' => FrozenTime::now('UTC')->subHours(1),
+        ]));
+
+        // Verify real RadiusDisconnectExecutor::verifyEnforcement does NOT treat historical Accounting-Stop as confirmation.
+        $realExec = new \App\Service\Mdu\RadiusDisconnectExecutor();
+        $verifyHist = $realExec->verifyEnforcement([
+            'radacctid' => null,
+            'acctuniqueid' => '',
+            'acctsessionid' => '',
+            'username' => 'f29_user@rev-prop',
+            'callingstationid' => 'AA-BB-CC-00-00-01',
+            'nasidentifier' => 'ap-f29-1',
+        ]);
+        $this->assertFalse($verifyHist['confirmed']);
+        $this->assertSame('auth_only_target_no_ap_confirmation', $verifyHist['reason']);
+
+        // 2. Initiate terminal revocation; AP does NOT respond (dispatched=true, ack=false).
+        $timeoutExec = new FakeEnforcementExecutor();
+        $timeoutExec->dispatchedNext = true;
+        $timeoutExec->ackNext = false;
+        $revSvc = new MduRevocationService($timeoutExec);
+
+        $init = $revSvc->initiateRevocation([
+            'operationId' => 'REV-F29-1',
+            'occupancyId' => $occId,
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]);
+        $this->assertSame(202, $init['status']);
+
+        $res = $revSvc->processOperation('REV-F29-1', 'worker-f29');
+        // Business-level revocation completes even without AP ACK or Accounting-Stop!
+        $this->assertSame('COMPLETED', $res['phase']);
+        $this->assertSame('SUCCEEDED', $res['executionStatus']);
+        $this->assertSame('COMPLETED', $res['aggregateStatus']);
+
+        // Both devices/APs were targeted & dispatched without Acct-Session-Id.
+        $this->assertCount(2, $timeoutExec->dispatchedUsernames);
+
+        $revRow = $revTable->find()->where(['operation_id' => 'REV-F29-1'])->firstOrFail();
+        $this->assertSame(2, (int)$revRow->sessions_discovered_count);
+        // Independent enforcement confirmation remains 0 (missing AP response is NOT misrepresented as confirmed).
+        $this->assertSame(0, (int)$revRow->sessions_confirmed_count);
+
+        $targets = $targetsTable->find()->where(['revocation_operation_id' => 'REV-F29-1'])->all()->toList();
+        $this->assertCount(2, $targets);
+        foreach ($targets as $t) {
+            $this->assertSame(MduLifecycleStates::TARGET_DISCONNECT_SENT, (string)$t->status);
+            $this->assertSame(0, (int)$t->disconnect_ack);
+            $this->assertSame(0, (int)$t->session_closed_confirmed);
+            $this->assertStringStartsWith('auth:', (string)$t->target_correlation);
+        }
+
+        // 3. Failed dispatch (dispatched=false) remains retryable (RETRY_PENDING), NOT completed.
+        $occFail = 'occ-f29-fail';
+        $pFail = $ppskSvc->ensureActive($this->ensurePayload('OP-F29-FAIL', $occFail, 1, 'f29_fail@rev-prop', 'F29FailSecret1'));
+        $recordAuth((string)$pFail['body']['credentialRef'], $occFail, $this->realmId, 'f29_fail@rev-prop', 'AA-BB-CC-00-00-09', 'ap-f29-9', '10.50.0.9');
+
+        $failExec = new FakeEnforcementExecutor();
+        $failExec->dispatchedNext = false;
+        $failExec->ackNext = false;
+        $revFailSvc = new MduRevocationService($failExec);
+        $revFailSvc->initiateRevocation([
+            'operationId' => 'REV-F29-FAIL',
+            'occupancyId' => $occFail,
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]);
+        $failRes = $revFailSvc->processOperation('REV-F29-FAIL', 'worker-f29-fail');
+        $this->assertSame('RETRY_PENDING', $failRes['executionStatus']);
+        $this->assertSame('PENDING', $failRes['aggregateStatus']);
+
+        // 4. Test real RadiusDisconnectExecutor::dispatchRadclientDisconnect distinguishes local failure vs timeout vs ACK.
+        $tmpDir = sys_get_temp_dir() . '/f29_radclient_' . uniqid('', true);
+        mkdir($tmpDir, 0777, true);
+        $fakeRadclient = $tmpDir . '/radclient';
+        try {
+            // Case A: Timeout (packet transmitted, no AP response) -> dispatched=true, ack=false, timeout=true
+            file_put_contents($fakeRadclient, "#!/bin/sh\necho 'Sending Disconnect-Request Id 1 to 10.50.0.1:3799'\necho 'radclient: no response from server for ID 1' >&2\nexit 1\n");
+            chmod($fakeRadclient, 0755);
+            \Cake\Core\Configure::write('Mdu.revocation.radclientPath', $fakeRadclient);
+
+            $timeoutDispatch = $realExec->dispatchDisconnect([
+                'delivery_method' => 'RADIUS_COA',
+                'username' => 'f29_user@rev-prop',
+                'callingstationid' => 'AA-BB-CC-00-00-01',
+                'nasidentifier' => 'ap-f29-1',
+                'nasipaddress' => '10.50.0.1',
+                'acctsessionid' => '',
+            ], ['reachable' => true, 'deliveryMethod' => 'RADIUS_COA', 'ip' => '10.50.0.1', 'port' => 3799, 'secret' => 'testing123']);
+            $this->assertTrue($timeoutDispatch['dispatched']);
+            $this->assertFalse($timeoutDispatch['ack']);
+            $this->assertTrue($timeoutDispatch['timeout']);
+
+            // Case B: Local dispatch failure -> dispatched=false, ack=false
+            file_put_contents($fakeRadclient, "#!/bin/sh\necho 'radclient: Failed to bind socket' >&2\nexit 1\n");
+            $localFailDispatch = $realExec->dispatchDisconnect([
+                'delivery_method' => 'RADIUS_COA',
+                'username' => 'f29_user@rev-prop',
+                'callingstationid' => 'AA-BB-CC-00-00-01',
+                'nasidentifier' => 'ap-f29-1',
+                'nasipaddress' => '10.50.0.1',
+                'acctsessionid' => '',
+            ], ['reachable' => true, 'deliveryMethod' => 'RADIUS_COA', 'ip' => '10.50.0.1', 'port' => 3799, 'secret' => 'testing123']);
+            $this->assertFalse($localFailDispatch['dispatched']);
+            $this->assertFalse($localFailDispatch['ack']);
+            $this->assertTrue($localFailDispatch['retryable']);
+
+            // Case C: Disconnect-ACK -> dispatched=true, ack=true
+            file_put_contents($fakeRadclient, "#!/bin/sh\necho 'Sending Disconnect-Request Id 1 to 10.50.0.1:3799'\necho 'Received Disconnect-ACK Id 1 from 10.50.0.1:3799'\nexit 0\n");
+            $ackDispatch = $realExec->dispatchDisconnect([
+                'delivery_method' => 'RADIUS_COA',
+                'username' => 'f29_user@rev-prop',
+                'callingstationid' => 'AA-BB-CC-00-00-01',
+                'nasidentifier' => 'ap-f29-1',
+                'nasipaddress' => '10.50.0.1',
+                'acctsessionid' => '',
+            ], ['reachable' => true, 'deliveryMethod' => 'RADIUS_COA', 'ip' => '10.50.0.1', 'port' => 3799, 'secret' => 'testing123']);
+            $this->assertTrue($ackDispatch['dispatched']);
+            $this->assertTrue($ackDispatch['ack']);
+            $this->assertFalse($ackDispatch['confirmed']);
+        } finally {
+            \Cake\Core\Configure::delete('Mdu.revocation.radclientPath');
+            @unlink($fakeRadclient);
+            @rmdir($tmpDir);
+        }
+    }
+
+    public function testFinding30VerifyOnlyReplacementSafetyAndConcurrentReauth(): void
+    {
+        $conn = ConnectionManager::get('default');
+        $ppskSvc = new MduPpskService();
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+
+        $recordAuth = static function (
+            string $credRef,
+            string $occId,
+            int $realmId,
+            string $username,
+            string $mac,
+            string $nasIdent,
+            string $nasIp
+        ) use ($conn): void {
+            $stmt = $conn->prepare(
+                "INSERT INTO mdu_ppsk_auth_events
+                    (credential_ref, occupancy_id, cloud_id, realm_id, username,
+                     callingstationid, nasidentifier, nasipaddress, calledstationid,
+                     authdate, created, modified)
+                 VALUES (?, ?, 1, ?, ?, ?, ?, ?, '00-11-22-33-44-55:MDU', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                 ON DUPLICATE KEY UPDATE authdate = VALUES(authdate), modified = VALUES(modified)"
+            );
+            $stmt->execute([$credRef, $occId, $realmId, $username, $mac, $nasIdent, $nasIp]);
+        };
+
+        // 1. Same MAC using replacement PPSK on a different AP, with missing accounting -> verify_only stays WAITING,
+        //    never dispatches ambiguous MAC-based disconnect.
+        $occ1 = 'occ-f30-1';
+        $c1 = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-1', $occ1, 1, 'f30_g1@rev-prop', 'F30Secret1'));
+        $recordAuth((string)$c1['body']['credentialRef'], $occ1, $this->realmId, 'f30_g1@rev-prop', 'AA-CC-DD-00-00-01', 'ap-f30-a', '10.60.0.1');
+
+        // Seed a historical unrelated Accounting-Stop -> must NOT confirm!
+        $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'hist-f30-unrel',
+            'acctuniqueid' => 'hist-uniq-f30-unrel',
+            'username' => 'f30_g1@rev-prop',
+            'nasipaddress' => '10.60.0.1',
+            'nasidentifier' => 'ap-f30-a',
+            'callingstationid' => 'AA-CC-DD-00-00-01',
+            'acctstarttime' => FrozenTime::now('UTC')->subHours(3),
+            'acctstoptime' => FrozenTime::now('UTC')->subHours(2),
+        ]));
+
+        $rep1 = $ppskSvc->replace($this->ensurePayload('OP-F30-1-REP', $occ1, 2, 'f30_g2@rev-prop', 'F30Secret2'));
+        $cleanup1 = $rep1['body']['priorCredentialCleanupOperationId'];
+        // Same MAC authenticated on replacement credential on a DIFFERENT AP (ap-f30-b).
+        $recordAuth((string)$rep1['body']['credentialRef'], $occ1, $this->realmId, 'f30_g2@rev-prop', 'AA-CC-DD-00-00-01', 'ap-f30-b', '10.60.0.2');
+
+        $realExec = new \App\Service\Mdu\RadiusDisconnectExecutor();
+        $resWait1 = (new MduRevocationService($realExec))->processOperation($cleanup1, 'w-f30-1');
+        $this->assertSame('WAITING', $resWait1['executionStatus']);
+        $this->assertSame('PENDING', $resWait1['aggregateStatus']);
+
+        // 2. When apClientVerifier confirms old session closed on verify_only target -> CONFIRMED & COMPLETED without disconnect!
+        \Cake\Core\Configure::write('Mdu.revocation.apClientVerifier', static function (array $target): array {
+            return [
+                'confirmed' => true,
+                'sessionClosed' => true,
+                'isolationVerified' => false,
+                'evidenceInvalidated' => false,
+                'reason' => 'ap_verified_old_session_absent',
+            ];
+        });
+        try {
+            $conn->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = ?", [$cleanup1]);
+            $resConf1 = (new MduRevocationService($realExec))->processOperation($cleanup1, 'w-f30-2');
+            $this->assertSame('COMPLETED', $resConf1['aggregateStatus']);
+            $t1 = $targetsTable->find()->where(['revocation_operation_id' => $cleanup1])->firstOrFail();
+            $this->assertSame(MduLifecycleStates::TARGET_CONFIRMED, (string)$t1->status);
+            $this->assertSame(0, (int)$t1->attempt_count);
+        } finally {
+            \Cake\Core\Configure::delete('Mdu.revocation.apClientVerifier');
+        }
+
+        // 3. Same MAC using replacement PPSK with delayed open accounting -> stays WAITING while open,
+        //    then completes when exact session acctstoptime is recorded.
+        $occ2 = 'occ-f30-2';
+        $c2 = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-2', $occ2, 1, 'f30_2_g1@rev-prop', 'F30Secret21'));
+        $recordAuth((string)$c2['body']['credentialRef'], $occ2, $this->realmId, 'f30_2_g1@rev-prop', 'AA-CC-DD-00-00-02', 'ap-f30-2', '10.60.0.3');
+        $rep2 = $ppskSvc->replace($this->ensurePayload('OP-F30-2-REP', $occ2, 2, 'f30_2_g2@rev-prop', 'F30Secret22'));
+        $cleanup2 = $rep2['body']['priorCredentialCleanupOperationId'];
+        $recordAuth((string)$rep2['body']['credentialRef'], $occ2, $this->realmId, 'f30_2_g2@rev-prop', 'AA-CC-DD-00-00-02', 'ap-f30-2', '10.60.0.3');
+
+        // Pass 1: missing accounting -> WAITING
+        $resWait2 = (new MduRevocationService($realExec))->processOperation($cleanup2, 'w-f30-3');
+        $this->assertSame('WAITING', $resWait2['executionStatus']);
+
+        // Delayed open radacct arrives -> enriched with radacctid, still open -> WAITING (or dispatched with Acct-Session-Id)
+        $openOld = $radaccts->saveOrFail($radaccts->newEntity([
+            'acctsessionid' => 'f30-old-sess-2',
+            'acctuniqueid' => 'f30-old-uniq-2',
+            'username' => 'f30_2_g1@rev-prop',
+            'nasipaddress' => '10.60.0.3',
+            'nasidentifier' => 'ap-f30-2',
+            'callingstationid' => 'AA-CC-DD-00-00-02',
+            'acctstarttime' => FrozenTime::now('UTC')->subMinutes(3),
+            'acctstoptime' => null,
+        ]));
+        $openOld->acctstoptime = FrozenTime::now('UTC');
+        $radaccts->saveOrFail($openOld);
+
+        // Verify exact-session radacct check confirms when radacctid + username + nasidentifier match.
+        $exactVerify = $realExec->verifyEnforcement([
+            'radacctid' => (int)$openOld->radacctid,
+            'username' => 'f30_2_g1@rev-prop',
+            'nasidentifier' => 'ap-f30-2',
+        ]);
+        $this->assertTrue($exactVerify['confirmed']);
+        // Mismatched AP or username must NOT confirm.
+        $wrongApVerify = $realExec->verifyEnforcement([
+            'radacctid' => (int)$openOld->radacctid,
+            'username' => 'f30_2_g1@rev-prop',
+            'nasidentifier' => 'ap-other',
+        ]);
+        $this->assertFalse($wrongApVerify['confirmed']);
+
+        // 4. Concurrent replacement authentication during worker reconciliation (after prepareRevocationTarget,
+        //    before prepareDisconnectDispatch) -> prepareDisconnectDispatch must block unsafe dispatch!
+        $occ3 = 'occ-f30-3';
+        $c3 = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-3', $occ3, 1, 'f30_3_g1@rev-prop', 'F30Secret31'));
+        $recordAuth((string)$c3['body']['credentialRef'], $occ3, $this->realmId, 'f30_3_g1@rev-prop', 'AA-CC-DD-00-00-03', 'ap-f30-3', '10.60.0.4');
+        $rep3 = $ppskSvc->replace($this->ensurePayload('OP-F30-3-REP', $occ3, 2, 'f30_3_g2@rev-prop', 'F30Secret32'));
+        $cleanup3 = $rep3['body']['priorCredentialCleanupOperationId'];
+        $rep3CredRef = (string)$rep3['body']['credentialRef'];
+
+        $raceExec = new class($recordAuth, $rep3CredRef, $occ3, $this->realmId) extends FakeEnforcementExecutor {
+            private $recordAuth;
+            private string $repCredRef;
+            private string $occId;
+            private int $realmId;
+            public function __construct($recordAuth, string $repCredRef, string $occId, int $realmId)
+            {
+                $this->recordAuth = $recordAuth;
+                $this->repCredRef = $repCredRef;
+                $this->occId = $occId;
+                $this->realmId = $realmId;
+            }
+            public function resolveEndpoint(array $target): array
+            {
+                // Concurrent replacement authentication occurs right before prepareDisconnectDispatch!
+                ($this->recordAuth)($this->repCredRef, $this->occId, $this->realmId, 'f30_3_g2@rev-prop', 'AA-CC-DD-00-00-03', 'ap-f30-3', '10.60.0.4');
+                return parent::resolveEndpoint($target);
+            }
+        };
+        $raceRes = (new MduRevocationService($raceExec))->processOperation($cleanup3, 'w-f30-race');
+        $this->assertSame([], $raceExec->dispatchedUsernames, 'Concurrent replacement auth must prevent unsafe MAC-based disconnect.');
+        $this->assertSame('WAITING', $raceRes['executionStatus']);
+        $this->assertSame('PENDING', $raceRes['aggregateStatus']);
+    }
 }
 
 class FakeEnforcementExecutor implements MduSessionEnforcementInterface
 {
     public bool $reachable = true;
+    public bool $dispatchedNext = true;
     public bool $ackNext = true;
     /** @var array<int,string> */
     public array $dispatchedUsernames = [];
@@ -2375,10 +2704,10 @@ class FakeEnforcementExecutor implements MduSessionEnforcementInterface
         $this->dispatchedUsernames[] = (string)($target['username'] ?? '');
 
         return [
-            'dispatched' => true,
-            'ack' => $this->ackNext,
-            'retryable' => !$this->ackNext,
-            'error' => $this->ackNext ? null : 'disconnect_timeout',
+            'dispatched' => $this->dispatchedNext,
+            'ack' => $this->dispatchedNext && $this->ackNext,
+            'retryable' => !($this->dispatchedNext && $this->ackNext),
+            'error' => ($this->dispatchedNext && $this->ackNext) ? null : 'disconnect_timeout',
         ];
     }
 

@@ -1033,15 +1033,19 @@ class MduRevocationService
 
                 $totalTargets = count($allTargets);
                 $confirmedTargets = 0;
+                $dispatchedOrConfirmedTargets = 0;
                 $persistedFailed = false;
                 $persistedWaiting = false;
                 foreach ($allTargets as $t) {
                     if ($t->status === 'CONFIRMED' && !(bool)$t->evidence_invalidated) {
                         $confirmedTargets++;
+                        $dispatchedOrConfirmedTargets++;
+                    } elseif ($t->status === 'DISCONNECT_SENT' && !(bool)$t->evidence_invalidated) {
+                        $dispatchedOrConfirmedTargets++;
                     } elseif ($t->status === 'FAILED') {
                         $persistedFailed = true;
                         $lastError = $lastError ?? $t->last_error;
-                    } elseif (in_array((string)$t->status, ['WAITING_OFFLINE', 'DISCONNECT_SENT'], true) || (bool)$t->evidence_invalidated) {
+                    } elseif ($t->status === 'WAITING_OFFLINE' || (bool)$t->evidence_invalidated) {
                         $persistedWaiting = true;
                     }
                 }
@@ -1098,7 +1102,7 @@ class MduRevocationService
 
                     if ($hadWaiting
                         || $persistedWaiting
-                        || $confirmedTargets < $totalTargets
+                        || $dispatchedOrConfirmedTargets < $totalTargets
                         || ($zeroTargetCorrective && !$zeroTargetCompletionVerified)
                     ) {
                         $waitSeconds = max(1, (int)Configure::read('Mdu.revocation.waitingReconcileSeconds', 15));
@@ -1172,7 +1176,7 @@ class MduRevocationService
                 $passStartedAt,
                 $renewalsUsed
             );
-            if ($prep['status'] !== 'proceed') {
+            if ($prep['status'] !== 'proceed' && $prep['status'] !== 'verify_only') {
                 return $prep;
             }
 
@@ -1200,20 +1204,17 @@ class MduRevocationService
             }
             $verify = $verifyRes['verify'];
 
-            if ($targetArr['status'] === MduLifecycleStates::TARGET_DISCONNECT_SENT
-                && !empty($targetArr['disconnect_ack'])
-                && empty($targetArr['evidence_invalidated'])
-            ) {
-                $ackWait = $this->handleAcknowledgedTarget(
+            if ($prep['status'] === 'verify_only') {
+                $waitRes = $this->markTargetWaitingWithClaim(
                     $operationId,
                     $workerId,
                     $claimGen,
                     $targetId,
                     $targetsTable,
-                    (string)($verify['reason'] ?? ''),
+                    (string)($prep['error'] ?? 'mac_reauthenticated_with_replacement_credential_ambiguous_transport'),
                     $expectedRevision
                 );
-                if ($ackWait['status'] === 'evidence_revision_mismatch') {
+                if ($waitRes['status'] === 'evidence_revision_mismatch') {
                     if ($reconcileAttempts >= $maxReconcileRetries) {
                         return ['status' => 'waiting'];
                     }
@@ -1221,7 +1222,13 @@ class MduRevocationService
                     continue;
                 }
 
-                return $ackWait;
+                return $waitRes;
+            }
+
+            if ($targetArr['status'] === MduLifecycleStates::TARGET_DISCONNECT_SENT
+                && empty($targetArr['evidence_invalidated'])
+            ) {
+                return ['status' => 'ok'];
             }
 
             $endpointRes = $this->resolveTargetEndpoint(
@@ -1272,6 +1279,26 @@ class MduRevocationService
                 $reconcileAttempts++;
                 continue;
             }
+            if ($preDispatch['status'] === 'verify_only') {
+                $waitRes = $this->markTargetWaitingWithClaim(
+                    $operationId,
+                    $workerId,
+                    $claimGen,
+                    $targetId,
+                    $targetsTable,
+                    (string)($preDispatch['error'] ?? 'mac_reauthenticated_with_replacement_credential_ambiguous_transport'),
+                    $expectedRevision
+                );
+                if ($waitRes['status'] === 'evidence_revision_mismatch') {
+                    if ($reconcileAttempts >= $maxReconcileRetries) {
+                        return ['status' => 'waiting'];
+                    }
+                    $reconcileAttempts++;
+                    continue;
+                }
+
+                return $waitRes;
+            }
             if ($preDispatch['status'] !== 'dispatch') {
                 return $preDispatch;
             }
@@ -1282,7 +1309,7 @@ class MduRevocationService
 
             $dispatch = $this->executor->dispatchDisconnect($dispatchTargetArr, $endpoint);
 
-            if (!empty($dispatch['ack'])) {
+            if (!empty($dispatch['dispatched'])) {
                 $ackRes = $this->handleDisconnectAcknowledgement(
                     $operationId,
                     $workerId,
@@ -1350,16 +1377,16 @@ class MduRevocationService
 
         // Do not blindly disconnect an auth-only MAC target (no Acct-Session-Id) if the MAC
         // already authenticated using an active replacement credential for this occupancy.
+        // Allow read-only accounting verification (verify_only) while prohibiting ambiguous disconnect.
         if ($freshTarget->radacctid === null
             && $this->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)
         ) {
-            $this->transitions->markTargetWaiting(
-                $targetsTable,
-                $freshTarget,
-                'mac_reauthenticated_with_replacement_credential_ambiguous_transport'
-            );
-
-            return ['action' => 'waiting_ambiguous', 'error' => (string)$freshTarget->last_error];
+            return [
+                'action' => 'verify_only',
+                'target' => $freshTarget->toArray(),
+                'expectedRevision' => (int)$freshTarget->evidence_revision,
+                'error' => 'mac_reauthenticated_with_replacement_credential_ambiguous_transport',
+            ];
         }
 
         return null;
@@ -1403,7 +1430,7 @@ class MduRevocationService
                 }
 
                 $safety = $this->validateTargetSafetyLocked($conn, $lockedOp, $targetsTable, $freshTarget);
-                if ($safety !== null) {
+                if ($safety !== null && $safety['action'] !== 'verify_only') {
                     return $safety;
                 }
 
@@ -1419,6 +1446,10 @@ class MduRevocationService
                     $maxPassSeconds
                 )) {
                     return ['action' => 'budget_exhausted'];
+                }
+
+                if ($safety !== null && $safety['action'] === 'verify_only') {
+                    return $safety;
                 }
 
                 return [
@@ -1443,8 +1474,13 @@ class MduRevocationService
         if ($action === 'budget_exhausted') {
             return ['status' => 'budget_exhausted'];
         }
-        if ($action === 'waiting_ambiguous') {
-            return ['status' => 'waiting', 'error' => $prep['result']['error']];
+        if ($action === 'verify_only') {
+            return [
+                'status' => 'verify_only',
+                'target' => $prep['result']['target'],
+                'expectedRevision' => (int)$prep['result']['expectedRevision'],
+                'error' => $prep['result']['error'],
+            ];
         }
 
         return [
@@ -1510,6 +1546,48 @@ class MduRevocationService
         }
 
         return ['status' => 'ok'];
+    }
+
+    private function markTargetWaitingWithClaim(
+        string $operationId,
+        string $workerId,
+        int $claimGen,
+        int $targetId,
+        $targetsTable,
+        string $reason,
+        int $expectedRevision
+    ): array {
+        $waitSave = $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            function ($conn, $lockedOp) use ($targetsTable, $targetId, $reason, $expectedRevision): string {
+                $freshTarget = $targetsTable->find()
+                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
+                    ->epilog('FOR UPDATE')
+                    ->first();
+                if (!$freshTarget || ($freshTarget->status === MduLifecycleStates::TARGET_CONFIRMED && !(bool)$freshTarget->evidence_invalidated)) {
+                    return 'skipped';
+                }
+                if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
+                    return 'evidence_revision_mismatch';
+                }
+                $this->transitions->markTargetWaiting($targetsTable, $freshTarget, $reason);
+
+                return 'waiting';
+            },
+            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+        );
+        if (!$waitSave['claimed']) {
+            return ['status' => 'claim_lost'];
+        }
+        if ($waitSave['result'] === 'evidence_revision_mismatch') {
+            return ['status' => 'evidence_revision_mismatch'];
+        }
+
+        return $waitSave['result'] === 'waiting'
+            ? ['status' => 'waiting', 'error' => $reason]
+            : ['status' => 'ok'];
     }
 
     private function handleAcknowledgedTarget(
@@ -1716,8 +1794,11 @@ class MduRevocationService
         if ($preAction === 'budget_exhausted') {
             return ['status' => 'budget_exhausted'];
         }
-        if ($preAction === 'waiting_ambiguous') {
-            return ['status' => 'waiting', 'error' => $preDispatch['result']['error']];
+        if ($preAction === 'verify_only') {
+            return [
+                'status' => 'verify_only',
+                'error' => $preDispatch['result']['error'],
+            ];
         }
         if ($preAction === 'evidence_revision_mismatch') {
             return ['status' => 'evidence_revision_mismatch'];
@@ -1797,48 +1878,49 @@ class MduRevocationService
             return ['status' => 'ok'];
         }
 
-        // Post-ACK verification OUTSIDE DB locks (Disconnect-ACK alone is NOT complete!).
-        $postVerifyTarget = $ackSave['result']['target'];
-        $postExpectedRevision = (int)$ackSave['result']['expectedRevision'];
-        $postVerify = $this->executor->verifyEnforcement($postVerifyTarget);
-        if (!empty($postVerify['confirmed'])) {
-            $postConfirm = $this->executeWithValidClaim(
-                $operationId,
-                $workerId,
-                $claimGen,
-                function ($conn, $lockedOp, FrozenTime $now) use (
-                    $targetsTable,
-                    $targetId,
-                    $postVerify,
-                    $postExpectedRevision
-                ): string {
-                    $freshTarget = $targetsTable->find()
-                        ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                        ->epilog('FOR UPDATE')
-                        ->first();
-                    if (!$freshTarget) {
-                        return 'skipped';
-                    }
-                    if ((int)$freshTarget->evidence_revision !== $postExpectedRevision) {
-                        return 'evidence_revision_mismatch';
-                    }
-                    $this->transitions->markTargetConfirmed($targetsTable, $freshTarget, $postVerify, $now);
+        // Post-dispatch verification OUTSIDE DB locks (only when AP acknowledged or verifier is available).
+        // Business-level completion does not block waiting for AP response or Accounting-Stop.
+        if (!empty($dispatch['ack'])) {
+            $postVerifyTarget = $ackSave['result']['target'];
+            $postExpectedRevision = (int)$ackSave['result']['expectedRevision'];
+            $postVerify = $this->executor->verifyEnforcement($postVerifyTarget);
+            if (!empty($postVerify['confirmed'])) {
+                $postConfirm = $this->executeWithValidClaim(
+                    $operationId,
+                    $workerId,
+                    $claimGen,
+                    function ($conn, $lockedOp, FrozenTime $now) use (
+                        $targetsTable,
+                        $targetId,
+                        $postVerify,
+                        $postExpectedRevision
+                    ): string {
+                        $freshTarget = $targetsTable->find()
+                            ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
+                            ->epilog('FOR UPDATE')
+                            ->first();
+                        if (!$freshTarget) {
+                            return 'skipped';
+                        }
+                        if ((int)$freshTarget->evidence_revision !== $postExpectedRevision) {
+                            return 'evidence_revision_mismatch';
+                        }
+                        $this->transitions->markTargetConfirmed($targetsTable, $freshTarget, $postVerify, $now);
 
-                    return 'confirmed';
-                },
-                MduLifecycleStates::REVOCATION_PHASE_SESSIONS
-            );
-            if (!$postConfirm['claimed']) {
-                return ['status' => 'claim_lost'];
+                        return 'confirmed';
+                    },
+                    MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+                );
+                if (!$postConfirm['claimed']) {
+                    return ['status' => 'claim_lost'];
+                }
+                if ($postConfirm['result'] === 'evidence_revision_mismatch') {
+                    return ['status' => 'evidence_revision_mismatch'];
+                }
             }
-            if ($postConfirm['result'] === 'evidence_revision_mismatch') {
-                return ['status' => 'evidence_revision_mismatch'];
-            }
-
-            return ['status' => 'ok'];
         }
 
-        return ['status' => 'waiting'];
+        return ['status' => 'ok'];
     }
 
     private function handleDisconnectFailure(
@@ -2364,7 +2446,86 @@ class MduRevocationService
 
         $insertedOrEnriched = 0;
 
-        // 1. Supplementary accounting sessions: enrich auth-only targets in-place if matching, or insert new.
+        $existingTargets = $targetsTable->find()
+            ->where(['revocation_operation_id' => $lockedOp->operation_id])
+            ->epilog('FOR UPDATE')
+            ->all()
+            ->toList();
+
+        // 1. Primary source: successful PPSK authentication events (`mdu_ppsk_auth_events`).
+        $placeholders = implode(', ', array_fill(0, count($credRefs), '?'));
+        $authStmt = $conn->prepare(
+            "SELECT id, credential_ref, username, callingstationid, nasidentifier, nasipaddress, calledstationid, authdate
+             FROM mdu_ppsk_auth_events
+             WHERE credential_ref IN ($placeholders)
+               AND occupancy_id = ?
+             ORDER BY id ASC"
+        );
+        $authStmt->execute(array_merge($credRefs, [(string)$lockedOp->occupancy_id]));
+        $authRows = $authStmt->fetchAll('assoc');
+
+        foreach ($authRows as $authRow) {
+            $credRef = (string)$authRow['credential_ref'];
+            $uname = (string)$authRow['username'];
+            $normMac = $this->normalizeMacAddress((string)$authRow['callingstationid']);
+            $nasIdent = (string)$authRow['nasidentifier'];
+            $nasIp = (string)$authRow['nasipaddress'];
+            $called = (string)$authRow['calledstationid'];
+
+            $alreadyCovered = false;
+            foreach ($existingTargets as $et) {
+                if ((string)$et->username === $uname
+                    && $this->normalizeMacAddress((string)$et->callingstationid) === $normMac
+                    && (string)$et->nasidentifier === $nasIdent
+                    && (string)$et->nasipaddress === $nasIp
+                ) {
+                    $alreadyCovered = true;
+                    break;
+                }
+            }
+            if ($alreadyCovered) {
+                continue;
+            }
+
+            $authCorrelation = 'auth:' . sha1($credRef . '|' . $normMac . '|' . $nasIdent . '|' . $nasIp);
+            $authEvidence = json_encode([
+                'source' => 'mdu_ppsk_auth_events',
+                'authEventId' => (int)$authRow['id'],
+                'authDate' => (string)$authRow['authdate'],
+            ]);
+            $insAuth = $conn->prepare(
+                "INSERT IGNORE INTO mdu_revocation_targets
+                 (revocation_operation_id, target_correlation, occupancy_id, credential_ref, radacctid,
+                  username, acctsessionid, acctuniqueid, callingstationid, calledstationid,
+                  nasidentifier, nasipaddress, operator_name, delivery_method, enforcement_endpoint,
+                  status, evidence_json, created, modified)
+                 VALUES (?, ?, ?, ?, NULL, ?, '', '', ?, ?, ?, ?, '', 'RADIUS_COA', '', 'PENDING', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+            );
+            $insAuth->execute([
+                $lockedOp->operation_id,
+                $authCorrelation,
+                $lockedOp->occupancy_id,
+                $credRef,
+                $uname,
+                $normMac,
+                $called,
+                $nasIdent,
+                $nasIp,
+                $authEvidence,
+            ]);
+            if ($insAuth->rowCount() > 0) {
+                $insertedOrEnriched++;
+                $existingTargets[] = (object)[
+                    'radacctid' => null,
+                    'username' => $uname,
+                    'callingstationid' => $normMac,
+                    'nasidentifier' => $nasIdent,
+                    'nasipaddress' => $nasIp,
+                ];
+            }
+        }
+
+        // 2. Optional supplementary accounting enrichment: attach radacct identifiers if an open session exists.
         $openSessions = $radaccts->find()
             ->where([
                 'Radaccts.username IN' => array_keys($usernamesToCredRef),
@@ -2384,7 +2545,6 @@ class MduRevocationService
             $nasIp = (string)$session->nasipaddress;
             $uname = (string)$session->username;
 
-            // Check if this radacct session is already tracked OR matches an auth-only target to enrich in-place.
             $alreadyTrackedRadacct = false;
             $matchedAuthTarget = null;
             foreach ($existingTargets as $et) {
@@ -2411,7 +2571,7 @@ class MduRevocationService
                 $matchedAuthTarget->acctsessionid = (string)$session->acctsessionid;
                 $matchedAuthTarget->acctuniqueid = (string)$session->acctuniqueid;
                 $matchedAuthTarget->operator_name = (string)($session->operator_name ?? '');
-                if ($matchedAuthTarget->status === 'CONFIRMED' || $matchedAuthTarget->status === 'WAITING_OFFLINE' || $matchedAuthTarget->status === 'DISCONNECT_SENT') {
+                if ($matchedAuthTarget->status === 'CONFIRMED' || $matchedAuthTarget->status === 'WAITING_OFFLINE') {
                     $matchedAuthTarget->status = 'PENDING';
                     $matchedAuthTarget->evidence_invalidated = 1;
                     $matchedAuthTarget->evidence_revision = (int)$matchedAuthTarget->evidence_revision + 1;
@@ -2446,72 +2606,6 @@ class MduRevocationService
                 (string)($session->operator_name ?? ''),
             ]);
             if ($stmt->rowCount() > 0) {
-                $insertedOrEnriched++;
-            }
-        }
-
-        // Reload targets after accounting merge so auth-event discovery skips already-covered (mac, ap) pairs.
-        $existingTargets = $targetsTable->find()
-            ->where(['revocation_operation_id' => $lockedOp->operation_id])
-            ->all()
-            ->toList();
-
-        // 2. Primary source: successful PPSK authentication events (`mdu_ppsk_auth_events`).
-        $placeholders = implode(', ', array_fill(0, count($credRefs), '?'));
-        $authStmt = $conn->prepare(
-            "SELECT credential_ref, username, callingstationid, nasidentifier, nasipaddress, calledstationid
-             FROM mdu_ppsk_auth_events
-             WHERE credential_ref IN ($placeholders)
-               AND occupancy_id = ?
-             ORDER BY id ASC"
-        );
-        $authStmt->execute(array_merge($credRefs, [(string)$lockedOp->occupancy_id]));
-        $authRows = $authStmt->fetchAll('assoc');
-
-        foreach ($authRows as $authRow) {
-            $credRef = (string)$authRow['credential_ref'];
-            $uname = (string)$authRow['username'];
-            $normMac = $this->normalizeMacAddress((string)$authRow['callingstationid']);
-            $nasIdent = (string)$authRow['nasidentifier'];
-            $nasIp = (string)$authRow['nasipaddress'];
-            $called = (string)$authRow['calledstationid'];
-
-            $alreadyCovered = false;
-            foreach ($existingTargets as $et) {
-                if ((string)$et->username === $uname
-                    && $this->normalizeMacAddress((string)$et->callingstationid) === $normMac
-                    && (string)$et->nasidentifier === $nasIdent
-                    && (string)$et->nasipaddress === $nasIp
-                ) {
-                    $alreadyCovered = true;
-                    break;
-                }
-            }
-            if ($alreadyCovered) {
-                continue;
-            }
-
-            $authCorrelation = 'auth:' . sha1($credRef . '|' . $normMac . '|' . $nasIdent . '|' . $nasIp);
-            $insAuth = $conn->prepare(
-                "INSERT IGNORE INTO mdu_revocation_targets
-                 (revocation_operation_id, target_correlation, occupancy_id, credential_ref, radacctid,
-                  username, acctsessionid, acctuniqueid, callingstationid, calledstationid,
-                  nasidentifier, nasipaddress, operator_name, delivery_method, enforcement_endpoint,
-                  status, created, modified)
-                 VALUES (?, ?, ?, ?, NULL, ?, '', '', ?, ?, ?, ?, '', 'RADIUS_COA', '', 'PENDING', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
-            );
-            $insAuth->execute([
-                $lockedOp->operation_id,
-                $authCorrelation,
-                $lockedOp->occupancy_id,
-                $credRef,
-                $uname,
-                $normMac,
-                $called,
-                $nasIdent,
-                $nasIp,
-            ]);
-            if ($insAuth->rowCount() > 0) {
                 $insertedOrEnriched++;
             }
         }
