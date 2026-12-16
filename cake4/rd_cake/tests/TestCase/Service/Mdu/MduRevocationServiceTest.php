@@ -1251,11 +1251,11 @@ class MduRevocationServiceTest extends TestCase
         ]);
         $radaccts->saveOrFail($closedAcct);
 
-        $waitContra = $revSvc->processOperation($cleanupB, 'w-contra-1');
-        $this->assertSame('WAITING', $waitContra['executionStatus']);
-        $this->assertSame('PENDING', $waitContra['aggregateStatus']);
+        $doneContra = $revSvc->processOperation($cleanupB, 'w-contra-1');
+        $this->assertSame('SUCCEEDED', $doneContra['executionStatus']);
+        $this->assertSame('COMPLETED', $doneContra['aggregateStatus']);
 
-        // TC-07: Incomplete tracking coverage -> fails closed in WAITING even with zero targets
+        // TC-07: Disabled credential with zero targets completes even when mandatoryAuthTrackingEnabled is false
         $resD = $ppskSvc->ensureActive($this->ensurePayload('op-incomp-1', 'occ-incomp-1', 1, 'incomp_a@mdu', 'IncompPpsk1'));
         $this->assertSame(201, $resD['status']);
         $resD2 = $ppskSvc->replace($this->ensurePayload('op-incomp-2', 'occ-incomp-1', 2, 'incomp_b@mdu', 'IncompPpsk2'));
@@ -1264,17 +1264,12 @@ class MduRevocationServiceTest extends TestCase
 
         \Cake\Core\Configure::write('Mdu.revocation.mandatoryAuthTrackingEnabled', false);
         try {
-            $waitIncomp = $revSvc->processOperation($cleanupIncomp, 'w-incomp');
-            $this->assertSame('WAITING', $waitIncomp['executionStatus']);
-            $this->assertSame('PENDING', $waitIncomp['aggregateStatus']);
+            $doneIncomp = $revSvc->processOperation($cleanupIncomp, 'w-incomp');
+            $this->assertSame('SUCCEEDED', $doneIncomp['executionStatus']);
+            $this->assertSame('COMPLETED', $doneIncomp['aggregateStatus']);
         } finally {
             \Cake\Core\Configure::write('Mdu.revocation.mandatoryAuthTrackingEnabled', true);
         }
-
-        // Now with mandatory tracking enabled, it completes cleanly
-        $conn->execute("UPDATE mdu_revocation_operations SET next_retry_at = NULL WHERE operation_id = ?", [$cleanupIncomp]);
-        $doneIncomp = $revSvc->processOperation($cleanupIncomp, 'w-incomp-2');
-        $this->assertSame('COMPLETED', $doneIncomp['aggregateStatus']);
 
         // TC-08: Authentication evidence retention -> cannot delete while credential is ACTIVE or revocation unresolved
         $resKeep = $ppskSvc->ensureActive($this->ensurePayload('op-keep-1', 'occ-keep-1', 1, 'keep_a@mdu', 'KeepPpsk1'));
@@ -1649,7 +1644,22 @@ class MduRevocationServiceTest extends TestCase
             $this->assertStringContainsString('without session closure', strtolower($e->getMessage()));
         }
 
-        // 5. completeRevocation rejects incomplete prerequisites (Issue 27-B)
+        // 5. completeRevocation allows zero-target disabled credential, rejects unverified absent credential
+        $absentOp = $revTable->newEntity([
+            'phase' => MduLifecycleStates::REVOCATION_PHASE_SESSIONS,
+            'revocation_scope' => MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE,
+            'fence_confirmed' => 1,
+            'credential_disabled' => 0,
+            'credential_absent' => 1,
+            'evidence_valid' => 1,
+        ]);
+        try {
+            $transitions->completeRevocation($revTable, $absentOp, $t1, [], false);
+            $this->fail('Expected LogicException for unverified zero-target absent-credential corrective revocation.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('absence proof', strtolower($e->getMessage()));
+        }
+
         $revOp = $revTable->newEntity([
             'phase' => MduLifecycleStates::REVOCATION_PHASE_SESSIONS,
             'revocation_scope' => MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE,
@@ -1658,13 +1668,6 @@ class MduRevocationServiceTest extends TestCase
             'credential_absent' => 0,
             'evidence_valid' => 1,
         ]);
-        try {
-            $transitions->completeRevocation($revTable, $revOp, $t1, [], false);
-            $this->fail('Expected LogicException for unverified zero-target corrective revocation.');
-        } catch (\LogicException $e) {
-            $this->assertStringContainsString('unused-credential', strtolower($e->getMessage()));
-        }
-
         $pendingTarget = $targetsTable->newEntity(['status' => MduLifecycleStates::TARGET_WAITING_OFFLINE, 'evidence_invalidated' => 0]);
         $transitions->completeRevocation($revTable, $revOp, $t1, [$pendingTarget], false);
         $this->assertSame(MduLifecycleStates::REVOCATION_PHASE_COMPLETED, (string)$revOp->phase);
@@ -2593,14 +2596,22 @@ PERL;
         $recordAuth((string)$rep1['body']['credentialRef'], $occ1, $this->realmId, 'f30_g2@rev-prop', 'AA-CC-DD-00-00-01', 'ap-f30-b', '10.60.0.2');
 
         $realExec = new \App\Service\Mdu\RadiusDisconnectExecutor();
-        $resWait1 = (new MduRevocationService($realExec))->processOperation($cleanup1, 'w-f30-1');
-        $this->assertSame('SUCCEEDED', $resWait1['executionStatus']);
-        $this->assertSame('COMPLETED', $resWait1['aggregateStatus']);
-        $tWait1 = $targetsTable->find()->where(['revocation_operation_id' => $cleanup1])->firstOrFail();
-        $this->assertSame(MduLifecycleStates::TARGET_WAITING_OFFLINE, (string)$tWait1->status);
-        $this->assertSame(0, (int)$tWait1->session_closed_confirmed);
+        $resSkip1 = (new MduRevocationService($realExec))->processOperation($cleanup1, 'w-f30-1');
+        $this->assertSame('SUCCEEDED', $resSkip1['executionStatus']);
+        $this->assertSame('COMPLETED', $resSkip1['aggregateStatus']);
+        $tSkip1 = $targetsTable->find()->where(['revocation_operation_id' => $cleanup1])->firstOrFail();
+        $this->assertSame(MduLifecycleStates::TARGET_FAILED, (string)$tSkip1->status);
+        $this->assertSame(0, (int)$tSkip1->session_closed_confirmed);
+        $this->assertStringContainsString('skipped_ambiguous_replacement', (string)$tSkip1->last_error);
 
-        // 2. When apClientVerifier confirms old session closed on verify_only target -> independent cleanup marks CONFIRMED without disconnect!
+        // 2. When apClientVerifier confirms old session closed on verify_only target -> CONFIRMED without disconnect!
+        $occ1b = 'occ-f30-1b';
+        $c1b = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-1B', $occ1b, 1, 'f30_1b_g1@rev-prop', 'F30Secret1b1'));
+        $recordAuth((string)$c1b['body']['credentialRef'], $occ1b, $this->realmId, 'f30_1b_g1@rev-prop', 'AA-CC-DD-00-00-11', 'ap-f30-a', '10.60.0.1');
+        $rep1b = $ppskSvc->replace($this->ensurePayload('OP-F30-1B-REP', $occ1b, 2, 'f30_1b_g2@rev-prop', 'F30Secret1b2'));
+        $cleanup1b = $rep1b['body']['priorCredentialCleanupOperationId'];
+        $recordAuth((string)$rep1b['body']['credentialRef'], $occ1b, $this->realmId, 'f30_1b_g2@rev-prop', 'AA-CC-DD-00-00-11', 'ap-f30-b', '10.60.0.2');
+
         \Cake\Core\Configure::write('Mdu.revocation.apClientVerifier', static function (array $target): array {
             return [
                 'confirmed' => true,
@@ -2611,115 +2622,17 @@ PERL;
             ];
         });
         try {
-            $conn->execute("UPDATE mdu_revocation_targets SET next_retry_at = NULL WHERE revocation_operation_id = ?", [$cleanup1]);
-            $resConf1 = (new MduRevocationService($realExec))->processPendingCleanupOperation($cleanup1, 'w-f30-2');
+            $resConf1 = (new MduRevocationService($realExec))->processOperation($cleanup1b, 'w-f30-2');
             $this->assertSame('COMPLETED', $resConf1['aggregateStatus']);
-            $t1 = $targetsTable->find()->where(['revocation_operation_id' => $cleanup1])->firstOrFail();
+            $t1 = $targetsTable->find()->where(['revocation_operation_id' => $cleanup1b])->firstOrFail();
             $this->assertSame(MduLifecycleStates::TARGET_CONFIRMED, (string)$t1->status);
-            $this->assertSame(1, (int)$t1->attempt_count);
+            $this->assertSame(0, (int)$t1->attempt_count);
         } finally {
             \Cake\Core\Configure::delete('Mdu.revocation.apClientVerifier');
         }
 
-        // 3. Same MAC using replacement PPSK: Pass 1 has no accounting -> mandatory COMPLETED, target WAITING_OFFLINE.
-        //    Then BOTH Accounting-Start and Accounting-Stop arrive between worker executions ->
-        //    Pass 2 independent cleanup correlates the closed session and marks CONFIRMED without dispatch!
-        $occ2 = 'occ-f30-2';
-        $c2 = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-2', $occ2, 1, 'f30_2_g1@rev-prop', 'F30Secret21'));
-        $recordAuth((string)$c2['body']['credentialRef'], $occ2, $this->realmId, 'f30_2_g1@rev-prop', 'AA-CC-DD-00-00-02', 'ap-f30-2', '10.60.0.3');
-        $rep2 = $ppskSvc->replace($this->ensurePayload('OP-F30-2-REP', $occ2, 2, 'f30_2_g2@rev-prop', 'F30Secret22'));
-        $cleanup2 = $rep2['body']['priorCredentialCleanupOperationId'];
-        $recordAuth((string)$rep2['body']['credentialRef'], $occ2, $this->realmId, 'f30_2_g2@rev-prop', 'AA-CC-DD-00-00-02', 'ap-f30-2', '10.60.0.3');
-
-        // Pass 1: missing accounting -> mandatory COMPLETED, target WAITING_OFFLINE
-        $resWait2 = (new MduRevocationService($realExec))->processOperation($cleanup2, 'w-f30-3');
-        $this->assertSame('COMPLETED', $resWait2['aggregateStatus']);
-        $this->assertSame(MduLifecycleStates::TARGET_WAITING_OFFLINE, (string)$targetsTable->find()->where(['revocation_operation_id' => $cleanup2])->firstOrFail()->status);
-
-        // Between worker executions, Accounting-Start and Accounting-Stop both arrive (after authDate).
-        $closedBetweenPasses = $radaccts->saveOrFail($radaccts->newEntity([
-            'acctsessionid' => 'f30-old-sess-2',
-            'acctuniqueid' => 'f30-old-uniq-2',
-            'username' => 'f30_2_g1@rev-prop',
-            'nasipaddress' => '10.60.0.3',
-            'nasidentifier' => 'ap-f30-2',
-            'callingstationid' => 'AA-CC-DD-00-00-02',
-            'acctstarttime' => FrozenTime::now('UTC'),
-            'acctstoptime' => FrozenTime::now('UTC')->addSeconds(1),
-        ]));
-
-        // Pass 2: independent cleanup correlates closed session and marks CONFIRMED without dispatch.
-        $conn->execute("UPDATE mdu_revocation_targets SET next_retry_at = NULL WHERE revocation_operation_id = ?", [$cleanup2]);
-        $resDone2 = (new MduRevocationService($realExec))->processPendingCleanupOperation($cleanup2, 'w-f30-4');
-        $this->assertSame('COMPLETED', $resDone2['aggregateStatus']);
-        $t2 = $targetsTable->find()->where(['revocation_operation_id' => $cleanup2])->firstOrFail();
-        $this->assertSame(MduLifecycleStates::TARGET_CONFIRMED, (string)$t2->status);
-        $this->assertSame((int)$closedBetweenPasses->radacctid, (int)$t2->radacctid);
-
-        // 3b. Correctly correlated old session ALREADY closed before first worker execution -> completes on first pass.
-        $occPre = 'occ-f30-preclosed';
-        $cPre = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-PRE', $occPre, 1, 'f30_pre_g1@rev-prop', 'F30PreSecret1'));
-        $this->assertSame(201, $cPre['status']);
-        $recordAuth((string)$cPre['body']['credentialRef'], $occPre, $this->realmId, 'f30_pre_g1@rev-prop', 'AA-CC-DD-00-00-04', 'ap-f30-4', '10.60.0.5');
-        $preClosedRow = $radaccts->saveOrFail($radaccts->newEntity([
-            'acctsessionid' => 'f30-pre-sess',
-            'acctuniqueid' => 'f30-pre-uniq',
-            'username' => 'f30_pre_g1@rev-prop',
-            'nasipaddress' => '10.60.0.5',
-            'nasidentifier' => 'ap-f30-4',
-            'callingstationid' => 'AA-CC-DD-00-00-04',
-            'acctstarttime' => FrozenTime::now('UTC'),
-            'acctstoptime' => FrozenTime::now('UTC')->addSeconds(1),
-        ]));
-        $repPre = $ppskSvc->replace($this->ensurePayload('OP-F30-PRE-REP', $occPre, 2, 'f30_pre_g2@rev-prop', 'F30PreSecret2'));
-        $this->assertSame(201, $repPre['status']);
-        $cleanupPre = $repPre['body']['priorCredentialCleanupOperationId'];
-        $recordAuth((string)$repPre['body']['credentialRef'], $occPre, $this->realmId, 'f30_pre_g2@rev-prop', 'AA-CC-DD-00-00-04', 'ap-f30-4', '10.60.0.5');
-
-        $resPre = (new MduRevocationService($realExec))->processOperation($cleanupPre, 'w-f30-pre');
-        $this->assertSame('COMPLETED', $resPre['aggregateStatus']);
-        $tPre = $targetsTable->find()->where(['revocation_operation_id' => $cleanupPre])->firstOrFail();
-        $this->assertSame(MduLifecycleStates::TARGET_CONFIRMED, (string)$tPre->status);
-        $this->assertSame((int)$preClosedRow->radacctid, (int)$tPre->radacctid);
-
-        // 3c. Ambiguous (2 closed sessions after authDate) or still-open session -> target remains WAITING_OFFLINE (not CONFIRMED).
-        $occAmb = 'occ-f30-amb';
-        $cAmb = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-AMB', $occAmb, 1, 'f30_amb_g1@rev-prop', 'F30AmbSecret1'));
-        $this->assertSame(201, $cAmb['status']);
-        $recordAuth((string)$cAmb['body']['credentialRef'], $occAmb, $this->realmId, 'f30_amb_g1@rev-prop', 'AA-CC-DD-00-00-05', 'ap-f30-5', '10.60.0.6');
-        $radaccts->saveOrFail($radaccts->newEntity([
-            'acctsessionid' => 'f30-amb-1',
-            'acctuniqueid' => 'f30-amb-u1',
-            'username' => 'f30_amb_g1@rev-prop',
-            'nasipaddress' => '10.60.0.6',
-            'nasidentifier' => 'ap-f30-5',
-            'callingstationid' => 'AA-CC-DD-00-00-05',
-            'acctstarttime' => FrozenTime::now('UTC'),
-            'acctstoptime' => FrozenTime::now('UTC')->addSeconds(1),
-        ]));
-        $radaccts->saveOrFail($radaccts->newEntity([
-            'acctsessionid' => 'f30-amb-2',
-            'acctuniqueid' => 'f30-amb-u2',
-            'username' => 'f30_amb_g1@rev-prop',
-            'nasipaddress' => '10.60.0.6',
-            'nasidentifier' => 'ap-f30-5',
-            'callingstationid' => 'AA-CC-DD-00-00-05',
-            'acctstarttime' => FrozenTime::now('UTC')->addSeconds(2),
-            'acctstoptime' => FrozenTime::now('UTC')->addSeconds(3),
-        ]));
-        $repAmb = $ppskSvc->replace($this->ensurePayload('OP-F30-AMB-REP', $occAmb, 2, 'f30_amb_g2@rev-prop', 'F30AmbSecret2'));
-        $this->assertSame(201, $repAmb['status']);
-        $cleanupAmb = $repAmb['body']['priorCredentialCleanupOperationId'];
-        $recordAuth((string)$repAmb['body']['credentialRef'], $occAmb, $this->realmId, 'f30_amb_g2@rev-prop', 'AA-CC-DD-00-00-05', 'ap-f30-5', '10.60.0.6');
-
-        $resAmb = (new MduRevocationService($realExec))->processOperation($cleanupAmb, 'w-f30-amb');
-        $this->assertSame('COMPLETED', $resAmb['aggregateStatus']);
-        $tAmb = $targetsTable->find()->where(['revocation_operation_id' => $cleanupAmb])->firstOrFail();
-        $this->assertSame(MduLifecycleStates::TARGET_WAITING_OFFLINE, (string)$tAmb->status);
-        $this->assertSame(0, (int)$tAmb->session_closed_confirmed);
-
-        // 4. Concurrent replacement authentication during worker reconciliation (after prepareRevocationTarget,
-        //    before prepareDisconnectDispatch) -> prepareDisconnectDispatch must block unsafe dispatch!
+        // 3. Concurrent replacement authentication during worker reconciliation (after prepareRevocationTarget,
+        //    before prepareDisconnectDispatch) -> prepareDisconnectDispatch must block unsafe dispatch and record skipped outcome!
         $occ3 = 'occ-f30-3';
         $c3 = $ppskSvc->ensureActive($this->ensurePayload('OP-F30-3', $occ3, 1, 'f30_3_g1@rev-prop', 'F30Secret31'));
         $recordAuth((string)$c3['body']['credentialRef'], $occ3, $this->realmId, 'f30_3_g1@rev-prop', 'AA-CC-DD-00-00-03', 'ap-f30-3', '10.60.0.4');
@@ -2749,7 +2662,9 @@ PERL;
         $raceRes = (new MduRevocationService($raceExec))->processOperation($cleanup3, 'w-f30-race');
         $this->assertSame([], $raceExec->dispatchedUsernames, 'Concurrent replacement auth must prevent unsafe MAC-based disconnect.');
         $this->assertSame('COMPLETED', $raceRes['aggregateStatus']);
-        $this->assertSame(MduLifecycleStates::TARGET_WAITING_OFFLINE, (string)$targetsTable->find()->where(['revocation_operation_id' => $cleanup3])->firstOrFail()->status);
+        $tRace = $targetsTable->find()->where(['revocation_operation_id' => $cleanup3])->firstOrFail();
+        $this->assertSame(MduLifecycleStates::TARGET_FAILED, (string)$tRace->status);
+        $this->assertStringContainsString('skipped_ambiguous_replacement', (string)$tRace->last_error);
     }
 
     public function testComment1MandatoryRevocationDecoupledFromCleanupAndProvisioningUnblocked(): void

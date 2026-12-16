@@ -215,22 +215,6 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
 
         $row = $query->first();
         if (!$row) {
-            // Check radacct_history in case accounting compacting moved a closed session.
-            $histories = TableRegistry::getTableLocator()->get('RadacctHistories');
-            $histWhere = $acctUniqueId !== ''
-                ? ['RadacctHistories.acctuniqueid' => $acctUniqueId]
-                : ['RadacctHistories.radacctid' => $radacctId];
-            $histRow = $histories->find()->where($histWhere)->first();
-            if ($histRow && $histRow->acctstoptime !== null) {
-                return [
-                    'confirmed' => true,
-                    'sessionClosed' => true,
-                    'isolationVerified' => false,
-                    'evidenceInvalidated' => false,
-                    'reason' => 'radacct_history_acctstoptime_recorded',
-                ];
-            }
-
             return [
                 'confirmed' => false,
                 'sessionClosed' => false,
