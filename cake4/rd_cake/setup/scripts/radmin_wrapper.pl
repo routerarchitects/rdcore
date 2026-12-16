@@ -13,6 +13,7 @@ if ($#ARGV < 0) {
 |  Syntax - radmin_wrapper.pl stop freeradius               |
 |  Syntax - radmin_wrapper.pl start freeradius              |
 |  Syntax - radmin_wrapper.pl reload freeradius              |
+|  Syntax - radmin_wrapper.pl del_client <ipaddr>          |
 |                                                           |
 =============================================================
 };
@@ -40,13 +41,36 @@ if($arg1 eq 'start'){
 }
 
 #___ Stop ____
-if($arg1 eq 'stop')
+if($arg1 eq 'stop'){
     system("service freeradius stop");
 }
 
 #___ Reload ____
 if($arg1 eq 'reload'){
     system("service freeradius force-reload");   
+}
+
+#___ Evict dynamic client cache entry by source IP ____
+if($arg1 eq 'del_client'){
+    if($arg2 =~ /^[0-9A-Fa-f:.]+$/){
+        my $radmin_bin = $ENV{'RADMIN_BIN'} || 'radmin';
+        my $sock_flag  = $ENV{'RADMIN_SOCKET'} ? " -f $ENV{'RADMIN_SOCKET'}" : '';
+        my $return_val = `$radmin_bin$sock_flag -e "del client ipaddr $arg2" 2>&1`;
+        my $raw_status = $?;
+        print($return_val);
+        if($raw_status == -1){
+            print STDERR "Failed to execute $radmin_bin: $!\n";
+            exit 1;
+        }
+        if($raw_status & 127){
+            exit(128 + ($raw_status & 127));
+        }
+        my $exit_code = $raw_status >> 8;
+        exit($exit_code);
+    }else{
+        print STDERR "Invalid IP address\n";
+        exit 1;
+    }
 }
 
 

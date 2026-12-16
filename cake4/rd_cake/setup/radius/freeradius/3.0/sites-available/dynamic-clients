@@ -64,77 +64,33 @@ client dynamic {
 #	directory = ${confdir}/dynamic-clients/
 
 	#
-	#  Define the lifetime (in seconds) for dynamic clients.
-	#  They will be cached for this lifetime, and deleted afterwards.
-	#
-	#  If the lifetime is "0", then the dynamic client is never
-	#  deleted.  The only way to delete the client is to re-start
-	#  the server.
-	lifetime = 3600
+	#  Shortened to 300s as defense-in-depth alongside immediate radmin del client eviction.
+	lifetime = 300
 }
 
 #
 #  This is the virtual server referenced above by "dynamic_clients".
 server dynamic_clients {
 
-	#
-	#  The only contents of the virtual server is the "authorize" section.
 	authorize {
-
 		#
-		#  Put any modules you want here.  SQL, LDAP, "exec",
-		#  Perl, etc.  The only requirements is that the
-		#  attributes MUST go into the control item list.
+		#  Look up the Property NAS registration by Packet-Src-IP-Address in SQL.
+		#  Only active registrations in `nas` are admitted; common-secret fallback is disabled
+		#  so unregistered/deleted/disabled Properties cannot bypass Property secrets.
 		#
-		#  The request that is processed through this section
-		#  is EMPTY.  There are NO attributes.  The request is fake,
-		#  and is NOT the packet that triggered the lookup of
-		#  the dynamic client.
-		#
-		#  The ONLY piece of useful information is either
-		#
-		#	Packet-Src-IP-Address (IPv4 clients)
-		#	Packet-Src-IPv6-Address (IPv6 clients)
-		#
-		#  The attributes used to define a dynamic client mirror
-		#  the configuration items in the "client" structure.
-		#
-
-		#
-		#  Example 1: Hard-code a client IP.  This example is
-		#             useless, but it documents the attributes
-		#             you need.
-		#
-		update control {
-
-			#
-			#  Echo the IP address of the client.
-			&FreeRADIUS-Client-IP-Address = "%{Packet-Src-IP-Address}"
-
-			# require_message_authenticator
-			&FreeRADIUS-Client-Require-MA = no
-
-			# secret
-			&FreeRADIUS-Client-Secret = "testing123"
-
-			# shortname
-			&FreeRADIUS-Client-Shortname = "%{Packet-Src-IP-Address}"
-
-			# nas_type
-			&FreeRADIUS-Client-NAS-Type = "other"
-
-			# virtual_server
-			#
-			#  This can ONLY be used if the network client
-			#  definition (e.g. "client dynamic" above) has
-			#  NO virtual_server defined.
-			#
-			#  If the network client definition does have a
-			#  virtual_server defined, then that is used,
-			#  and there is no need to define this attribute.
-			#
-			&FreeRADIUS-Client-Virtual-Server = "radiusdesk-plain"
-
+		if ("%{sql:SELECT secret FROM nas WHERE nasname = '%{Packet-Src-IP-Address}' AND active = 1 LIMIT 1}" != "") {
+			update control {
+				&FreeRADIUS-Client-IP-Address = "%{Packet-Src-IP-Address}"
+				&FreeRADIUS-Client-Require-MA = yes
+				&FreeRADIUS-Client-Secret = "%{sql:SELECT secret FROM nas WHERE nasname = '%{Packet-Src-IP-Address}' AND active = 1 LIMIT 1}"
+				&FreeRADIUS-Client-Shortname = "%{sql:SELECT IFNULL(NULLIF(shortname, ''), '%{Packet-Src-IP-Address}') FROM nas WHERE nasname = '%{Packet-Src-IP-Address}' AND active = 1 LIMIT 1}"
+				&FreeRADIUS-Client-NAS-Type = "other"
+				&FreeRADIUS-Client-Virtual-Server = "radiusdesk-plain"
+			}
+			ok
+		}
+		else {
+			noop
 		}
 
 		#

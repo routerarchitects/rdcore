@@ -51,6 +51,33 @@ class AaComponent extends Component {
         $this->_fail_no_rights($message);
     }
 
+    /**
+     * Verify whether the authenticated user (admin or access provider) is authorized
+     * to access/mutate resources owned by the given cloud_id. Fails closed on invalid IDs.
+     */
+    public function canAccessCloud(array $user, ?int $cloudId): bool
+    {
+        if (($user['group_name'] ?? '') === Configure::read('group.admin')) {
+            return true;
+        }
+        if ($cloudId === null || $cloudId <= 0) {
+            return false;
+        }
+
+        $userId = (int)($user['id'] ?? 0);
+        if ($userId <= 0) {
+            return false;
+        }
+
+        $clouds = TableRegistry::getTableLocator()->get('Clouds');
+        if ($clouds->exists(['Clouds.id' => $cloudId, 'Clouds.user_id' => $userId])) {
+            return true;
+        }
+
+        $cloudAdmins = TableRegistry::getTableLocator()->get('CloudAdmins');
+        return $cloudAdmins->exists(['CloudAdmins.cloud_id' => $cloudId, 'CloudAdmins.user_id' => $userId]);
+    }
+
     public function admin_check($controller,$hard_fail=true){
 
         //Check if the supplied token belongs to a user that is part of the Configure::read('group.admin') group

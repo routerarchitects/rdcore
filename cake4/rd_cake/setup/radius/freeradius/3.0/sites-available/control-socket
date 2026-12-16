@@ -72,21 +72,7 @@ listen {
 	#
 	#  Name of user that is allowed to connect to the control socket.
 	#
-#	uid = freerad
-
-	#
-	#  Name of group that is allowed to connect to the control socket.
-	#
-#	gid = freerad
-
-	#
-	#  Access mode.
-	#
-	#  This can be used to give *some* administrators access to
-	#  monitor the system, but not to change it.
-	#
-	#	ro = read only access (default)
-	#	rw = read/write access.
-	#
-#	mode = rw
+	uid = freerad
+	gid = freerad
+	mode = rw
 }

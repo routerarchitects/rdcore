@@ -13,9 +13,9 @@ class RealmsTable extends Table
         $this->hasMany('NaRealms',['dependent' => true]);
         $this->hasMany('DynamicClientRealms',['dependent' => true]);
         $this->hasMany('DynamicDetailSocialLogins',['dependent' => true]);      
-        $this->hasMany('PermanentUsers',['dependent' => true]);
-        $this->hasMany('Vouchers',['dependent' => true]);
-        $this->hasMany('Devices',['dependent' => true]);
+        $this->hasMany('PermanentUsers', ['dependent' => true, 'cascadeCallbacks' => true]);
+        $this->hasMany('Vouchers', ['dependent' => true, 'cascadeCallbacks' => true]);
+        $this->hasMany('Devices', ['dependent' => true, 'cascadeCallbacks' => true]);
         
         $this->hasMany('RealmVlans',['dependent' => true]);
         $this->hasMany('RealmSsids',['dependent' => true]);

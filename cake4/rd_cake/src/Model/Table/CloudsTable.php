@@ -23,19 +23,32 @@ class CloudsTable extends Table {
         ]);
         
         $this->hasMany('Vouchers',[
-            'dependent' => true
+            'dependent' => true,
+            'cascadeCallbacks' => true
         ]);
         
         $this->hasMany('PermanentUsers',[
-            'dependent' => true
+            'dependent' => true,
+            'cascadeCallbacks' => true
         ]);
         
+        $this->hasMany('Realms',[
+            'dependent' => true,
+            'cascadeCallbacks' => true
+        ]);
+
+        $this->hasMany('Nas',[
+            'dependent' => true,
+            'cascadeCallbacks' => true
+        ]);
+
         $this->hasMany('DynamicDetails',[
             'dependent' => true
         ]);
         
         $this->hasMany('DynamicClients',[
-            'dependent' => true
+            'dependent' => true,
+            'cascadeCallbacks' => true
         ]);
         
         $this->hasMany('Profiles',[

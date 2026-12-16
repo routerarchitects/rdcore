@@ -55,3 +55,4 @@ $INCLUDE /usr/share/freeradius/dictionary
 
 $INCLUDE  /etc/freeradius/3.0/dictionary_overrides/dictionary.radiusdesk
 $INCLUDE  /etc/freeradius/3.0/dictionary_overrides/dictionary.accel
+$INCLUDE  /etc/freeradius/3.0/dictionary_overrides/dictionary.tip

@@ -51,7 +51,9 @@ use vars qw(
     $stmt_realm_id 
     $stmt_ssid_id 
     $stmt_pmk_list
+    $stmt_pmk_disabled
     $stmt_dynamic_defaults
+    $stmt_private_vlan_check
     $stmt_password
 );
 
@@ -154,6 +156,7 @@ sub _prepare_statements {
         LEFT JOIN realms ON realms.id=dynamic_client_realms.realm_id 
         WHERE dynamic_clients.nasidentifier=? 
         AND dynamic_clients.type='private_psk'
+        AND dynamic_clients.active=1
      });
      
     $stmt_ssid_id  = $dbh->prepare(q{
@@ -168,27 +171,75 @@ sub _prepare_statements {
             permanent_users.active,
             realm_vlans.vlan,
             realm_pmks.pmk,
-            realm_pmks.ppsk
+            realm_pmks.ppsk,
+            mdu_credentials.id AS mdu_credential_id,
+            mdu_credentials.credential_ref,
+            mdu_credentials.occupancy_id,
+            mdu_credentials.realm_id AS mdu_realm_id,
+            mdu_occupancy_fences.cloud_id AS mdu_cloud_id
         FROM permanent_users
         LEFT JOIN realm_vlans ON realm_vlans.id = permanent_users.realm_vlan_id
         INNER JOIN realm_pmks ON realm_pmks.ppsk = permanent_users.ppsk
             AND realm_pmks.realm_ssid_id = ?
+        LEFT JOIN mdu_credentials ON mdu_credentials.permanent_user_id = permanent_users.id
+        LEFT JOIN mdu_occupancy_fences ON mdu_occupancy_fences.occupancy_id = mdu_credentials.occupancy_id
         WHERE permanent_users.realm_id = ?
           AND permanent_users.active = 1
+          AND (
+              mdu_credentials.id IS NULL
+              OR (
+                  mdu_credentials.status = 'ACTIVE'
+                  AND mdu_occupancy_fences.authorization_state = 'AUTHORIZED'
+              )
+          )
+    });
+
+    $stmt_pmk_disabled = $dbh->prepare(q{
+        SELECT
+            permanent_users.id,
+            permanent_users.username,
+            realm_pmks.pmk,
+            realm_pmks.ppsk
+        FROM permanent_users
+        INNER JOIN realm_pmks ON realm_pmks.ppsk = permanent_users.ppsk
+            AND realm_pmks.realm_ssid_id = ?
+        LEFT JOIN mdu_credentials ON mdu_credentials.permanent_user_id = permanent_users.id
+        LEFT JOIN mdu_occupancy_fences ON mdu_occupancy_fences.occupancy_id = mdu_credentials.occupancy_id
+        WHERE permanent_users.realm_id = ?
+          AND (
+              permanent_users.active = 0
+              OR (
+                  mdu_credentials.id IS NOT NULL
+                  AND (
+                      mdu_credentials.status != 'ACTIVE'
+                      OR mdu_occupancy_fences.authorization_state != 'AUTHORIZED'
+                  )
+              )
+          )
     });
 
     # Used to return the "Default Key / Default VLAN" when there is no PPSK match.
     # IMPORTANT: RadiusDesk stores PPSK defaults in dynamic_client_settings, not on dynamic_clients.
     #
-    # Security: do NOT invent a default PPSK/VLAN when settings are missing.
-    # CI/ops should ensure defaults exist where intended, otherwise we reject.
+    # Security: do NOT invent a default PPSK/VLAN when settings are missing,
+    # never fall back to a private apartment VLAN, and verify EAPOL MIC against the default key.
     $stmt_dynamic_defaults = $dbh->prepare(q{
         SELECT dcs.name, dcs.value
         FROM dynamic_client_settings dcs
         INNER JOIN dynamic_clients dc ON dc.id = dcs.dynamic_client_id
         WHERE dc.nasidentifier = ?
           AND dc.type = 'private_psk'
+          AND dc.active = 1
           AND dcs.name IN ('ppsk_default_key','ppsk_default_vlan')
+    });
+
+    $stmt_private_vlan_check = $dbh->prepare(q{
+        SELECT COUNT(*) AS cnt
+        FROM realm_vlans rv
+        INNER JOIN dynamic_client_realms dcr ON dcr.realm_id = rv.realm_id
+        INNER JOIN dynamic_clients dc ON dc.id = dcr.dynamic_client_id
+        WHERE dc.nasidentifier = ?
+          AND rv.vlan = ?
     });
 
     $stmt_password  = $dbh->prepare(q{
@@ -355,10 +406,10 @@ sub ppsk {
     my $ssid   = 0;
     my $ap_mac = 0;
     if(defined $RAD_REQUEST{'Called-Station-Id'} && length $RAD_REQUEST{'Called-Station-Id'} > 0) {
-        if ($RAD_REQUEST{'Called-Station-Id'} =~ /(.+):(.+)/) {
+        if ($RAD_REQUEST{'Called-Station-Id'} =~ /^([0-9A-Fa-f:-]{12,17}):(.+)$/) {
             $ap_mac = $1;  # MAC
             $ssid   = $2;  # SSID
-        }          
+        }
     }else{
         $RAD_REPLY{'Reply-Message'} = "Missing SSID in Called-Station-Id";
         $return = RLM_MODULE_REJECT;
@@ -376,29 +427,36 @@ sub ppsk {
 
     if(defined $RAD_REQUEST{'NAS-Identifier'} && length $RAD_REQUEST{'NAS-Identifier'} > 0) {
     
-        my $realm_id = 0;
-        _ensure_dbh() or return RLM_MODULE_FAIL;
+        my @realm_ids;
+        if(!_ensure_dbh()){
+            $return = RLM_MODULE_FAIL;
+            return;
+        }
         $stmt_realm_id->execute($RAD_REQUEST{'NAS-Identifier'});     
         while(my $row = $stmt_realm_id->fetchrow_hashref()){        
-            $realm_id = $row->{'id'};
+            push @realm_ids, $row->{'id'} if defined $row->{'id'};
         }
         $stmt_realm_id->finish();
         
-        if(($ssid)&&($realm_id)){
-            &radiusd::radlog("2", "Found Realm ID $realm_id and ssid $ssid. We can try to get the realm_ssid ID");
-            
-            #Get the realm_ssid id
-            my $ssid_id = 0;
-            _ensure_dbh() or return RLM_MODULE_FAIL;
-            $stmt_ssid_id->execute($ssid,$realm_id);        
-            while(my $row = $stmt_ssid_id->fetchrow_hashref()){        
-                $ssid_id = $row->{'id'};
+        if(($ssid) && (@realm_ids)){
+            my ($realm_id, $ssid_id) = (0, 0);
+            for my $cand_realm_id (@realm_ids){
+                $stmt_ssid_id->execute($ssid, $cand_realm_id);
+                while(my $row = $stmt_ssid_id->fetchrow_hashref()){
+                    $realm_id = $cand_realm_id;
+                    $ssid_id = $row->{'id'};
+                    last;
+                }
+                $stmt_ssid_id->finish();
+                last if $ssid_id;
             }
-            $stmt_ssid_id->finish();
             
             if($ssid_id){
                 &radiusd::radlog("2", "Found Realm ID $realm_id and ssid_id $ssid_id. We can try to get the LIST OF PPSKs");
-                _ensure_dbh() or return RLM_MODULE_FAIL;
+                if(!_ensure_dbh()){
+                    $return = RLM_MODULE_FAIL;
+                    return;
+                }
                 $stmt_pmk_list->execute($ssid_id,$realm_id);
 
                 my $match_found = 0;
@@ -431,9 +489,26 @@ sub ppsk {
                 }
 
                 if($match_found == 0){
+                    # Reject disabled/revoked PPSK matches before ever considering default fallback.
+                    $stmt_pmk_disabled->execute($ssid_id,$realm_id);
+                    my $disabled_match = 0;
+                    while(my $row = $stmt_pmk_disabled->fetchrow_hashref()){
+                        if(process_row($EAPOL1,$EAPOL2,$ssid,$row->{'ppsk'},$row)){
+                            $disabled_match = 1;
+                            last;
+                        }
+                    }
+                    $stmt_pmk_disabled->finish();
+
+                    if($disabled_match){
+                        $RAD_REPLY{'Reply-Message'} = "Credential disabled or revoked";
+                        $return = RLM_MODULE_REJECT;
+                        return;
+                    }
+
                     # No PPSK match: fall back to the Dynamic Client "Default Key / Default VLAN"
-                    # (instead of hard-rejecting and preventing later fallback policies).
-                    if (_fallback_dynamic_client_defaults($RAD_REQUEST{'NAS-Identifier'})) {
+                    # only if MIC matches default_key and default_vlan is not a private apartment VLAN.
+                    if (_fallback_dynamic_client_defaults($RAD_REQUEST{'NAS-Identifier'}, $ssid, $EAPOL1, $EAPOL2)) {
                         return;
                     }
 
@@ -445,8 +520,25 @@ sub ppsk {
     }
 }
 
+sub _pbkdf2_sha1 {
+    my ($password, $salt, $iterations, $key_length) = @_;
+    my $hlen = 20;
+    my $blocks = int(($key_length + $hlen - 1) / $hlen);
+    my $output = '';
+    for my $block (1 .. $blocks) {
+        my $u = hmac_sha1($salt . pack('N', $block), $password);
+        my $t = $u;
+        for (2 .. $iterations) {
+            $u = hmac_sha1($u, $password);
+            $t ^= $u;
+        }
+        $output .= $t;
+    }
+    return substr($output, 0, $key_length);
+}
+
 sub _fallback_dynamic_client_defaults {
-    my ($nasidentifier) = @_;
+    my ($nasidentifier, $ssid, $EAPOL1, $EAPOL2) = @_;
     return 0 if (!defined $nasidentifier || $nasidentifier eq '');
 
     _ensure_dbh() or return 0;
@@ -468,6 +560,25 @@ sub _fallback_dynamic_client_defaults {
     # Only fall back if the dynamic client actually has a configured default key.
     # Never invent a fallback PPSK/VLAN.
     return 0 if (!defined $default_key || $default_key eq '');
+
+    # Verify the client's EAPOL MIC actually matches the default fallback key.
+    if (defined $ssid && $ssid ne '' && defined $EAPOL1 && defined $EAPOL2) {
+        my $default_pmk_hex = unpack('H*', _pbkdf2_sha1($default_key, $ssid, 4096, 32));
+        if (!process_row($EAPOL1, $EAPOL2, $ssid, $default_key, { 'pmk' => $default_pmk_hex })) {
+            return 0;
+        }
+    }
+
+    # Never allow default/shared fallback to grant access to any private apartment VLAN.
+    if (defined $default_vlan && $default_vlan ne '' && $default_vlan ne '0') {
+        $stmt_private_vlan_check->execute($nasidentifier, $default_vlan);
+        my $priv_row = $stmt_private_vlan_check->fetchrow_hashref();
+        $stmt_private_vlan_check->finish();
+        if ($priv_row && $priv_row->{'cnt'} && $priv_row->{'cnt'} > 0) {
+            &radiusd::radlog(RAD_LOG_ERROR, "Blocked fallback default VLAN '$default_vlan' on '$nasidentifier' because it matches a private realm_vlans VLAN");
+            return 0;
+        }
+    }
 
     $RAD_REPLY{'Tunnel-Password'}           = $default_key;
     if (defined $default_vlan && $default_vlan ne '' && $default_vlan ne '0') {
@@ -561,7 +672,10 @@ sub formulate_reply{
     
     #Get the cleartext password   
     my $password = '';
-    _ensure_dbh() or return RLM_MODULE_FAIL;
+    if(!_ensure_dbh()){
+        $return = RLM_MODULE_FAIL;
+        return;
+    }
     $stmt_password->execute($row->{'username'});     
     while(my $row = $stmt_password->fetchrow_hashref()){        
         $password = $row->{'value'};
@@ -589,6 +703,12 @@ sub formulate_reply{
         return;   
     }
     
+    if(defined $row->{'mdu_credential_id'} && (!$row->{'vlan'} || $row->{'vlan'} <= 0)){
+        $RAD_REPLY{'Reply-Message'} = "Missing authorized VLAN for MDU credential";
+        $return = RLM_MODULE_REJECT;
+        return;
+    }
+
     $RAD_REPLY{'Tunnel-Medium-Type'} = "IEEE-802";
     $RAD_REPLY{'Tunnel-Password'} = $row->{'ppsk'};
 
@@ -601,5 +721,106 @@ sub formulate_reply{
 	    if($row->{'session_limit'} > 0){
 		$RAD_CHECK{'Simultaneous-Use'} = $row->{'session_limit'};
 	    }
+    }
+
+    if(defined $row->{'mdu_credential_id'} && defined $row->{'credential_ref'}){
+        my $mac_norm = uc($RAD_REQUEST{'Calling-Station-Id'} // '');
+        if($mac_norm =~ /([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})/){
+            $mac_norm = "$1-$2-$3-$4-$5-$6";
+        }
+        my $nas_ident = $RAD_REQUEST{'NAS-Identifier'} // '';
+        my $nas_ip = $RAD_REQUEST{'NAS-IP-Address'} // '';
+        my $called_station = $RAD_REQUEST{'Called-Station-Id'} // '';
+
+        my $mdu_reject_reason;
+        eval {
+            $dbh->begin_work();
+
+            # Lock in the same order as MduPpskService / MduRevocationService:
+            # occupancy fence -> credential -> permanent_user
+            my $stmt_fence_lock = $dbh->prepare(q{
+                SELECT occupancy_id, authorization_state, active_credential_id, cloud_id, realm_id
+                FROM mdu_occupancy_fences
+                WHERE occupancy_id = ?
+                FOR UPDATE
+            });
+            $stmt_fence_lock->execute($row->{'occupancy_id'});
+            my $fence_row = $stmt_fence_lock->fetchrow_hashref();
+
+            my $stmt_cred_lock = $dbh->prepare(q{
+                SELECT id, credential_ref, occupancy_id, realm_id, permanent_user_id, status
+                FROM mdu_credentials
+                WHERE credential_ref = ?
+                FOR UPDATE
+            });
+            $stmt_cred_lock->execute($row->{'credential_ref'});
+            my $cred_row = $stmt_cred_lock->fetchrow_hashref();
+
+            my $stmt_pu_lock = $dbh->prepare(q{
+                SELECT id, active
+                FROM permanent_users
+                WHERE id = ?
+                FOR UPDATE
+            });
+            $stmt_pu_lock->execute($row->{'id'});
+            my $pu_row = $stmt_pu_lock->fetchrow_hashref();
+
+            if (
+                !$fence_row
+                || !$cred_row
+                || !$pu_row
+                || ($fence_row->{'authorization_state'} // '') ne 'AUTHORIZED'
+                || ($cred_row->{'status'} // '') ne 'ACTIVE'
+                || ($cred_row->{'occupancy_id'} // '') ne ($fence_row->{'occupancy_id'} // '')
+                || !defined $fence_row->{'active_credential_id'}
+                || ($fence_row->{'active_credential_id'} + 0) != ($cred_row->{'id'} + 0)
+                || ($pu_row->{'active'} // 0) != 1
+            ) {
+                $dbh->rollback();
+                $mdu_reject_reason = "MDU credential revoked during authentication";
+            } else {
+                my $stmt_auth_track = $dbh->prepare(q{
+                    INSERT INTO mdu_ppsk_auth_events
+                        (credential_ref, occupancy_id, cloud_id, realm_id, username,
+                         callingstationid, nasidentifier, nasipaddress, calledstationid,
+                         authdate, created, modified)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                    ON DUPLICATE KEY UPDATE
+                        authdate = VALUES(authdate),
+                        calledstationid = VALUES(calledstationid),
+                        modified = VALUES(modified)
+                });
+                $stmt_auth_track->execute(
+                    $cred_row->{'credential_ref'},
+                    $fence_row->{'occupancy_id'},
+                    $fence_row->{'cloud_id'},
+                    $cred_row->{'realm_id'},
+                    $row->{'username'},
+                    $mac_norm,
+                    $nas_ident,
+                    $nas_ip,
+                    $called_station
+                );
+
+                $dbh->commit();
+            }
+        };
+        if ($@) {
+            my $err = $@;
+            eval { $dbh->rollback(); };
+            &radiusd::radlog(RAD_LOG_ERROR, "MDU auth event tracking failed: $err");
+            $mdu_reject_reason = "MDU authentication tracking failed";
+        }
+
+        if (defined $mdu_reject_reason) {
+            delete $RAD_REPLY{'Tunnel-Password'};
+            delete $RAD_REPLY{'Tunnel-Private-Group-ID'};
+            delete $RAD_REPLY{'Tunnel-Type'};
+            delete $RAD_REPLY{'Tunnel-Medium-Type'};
+            delete $RAD_CHECK{'Simultaneous-Use'};
+            $RAD_REPLY{'Reply-Message'} = $mdu_reject_reason;
+            $return = RLM_MODULE_REJECT;
+            return;
+        }
     }
 }

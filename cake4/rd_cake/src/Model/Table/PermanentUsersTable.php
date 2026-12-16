@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Model\Table;
 
 use Cake\ORM\Table;
+use Cake\ORM\TableRegistry;
 use Cake\Validation\Validator;
 use Cake\Event\EventInterface;
 use Cake\I18n\FrozenTime;
@@ -113,5 +114,72 @@ class PermanentUsersTable extends Table{
                 $entity->admin_state = 'active';
             }
         }
+
+        if (!$entity->isNew() && $entity->isDirty('active') && (int)$entity->active === 1) {
+            $creds = TableRegistry::getTableLocator()->get('MduCredentials');
+            $cred = $creds->find()->where(['permanent_user_id' => $entity->id])->first();
+            if ($cred) {
+                $fences = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+                $fence = $fences->find()->where(['occupancy_id' => $cred->occupancy_id])->first();
+                if ($cred->status === 'REVOKED' || ($fence && $fence->authorization_state === 'REVOKED')) {
+                    $entity->setError('active', 'Cannot reactivate a revoked MDU credential.');
+                    $event->setResult(false);
+                    $event->stopPropagation();
+                }
+            }
+        }
+    }
+
+    public function beforeDelete(
+        EventInterface $event,
+        EntityInterface $entity,
+        \ArrayObject $options
+    ): void {
+        $creds = TableRegistry::getTableLocator()->get('MduCredentials');
+        $matchingCreds = $creds->find()->where(['permanent_user_id' => $entity->id])->all()->toList();
+        if ($matchingCreds === []) {
+            return;
+        }
+
+        if (!empty($options['_allowRevokedMduCascade'])) {
+            $fences = TableRegistry::getTableLocator()->get('MduOccupancyFences');
+            $revOps = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+            foreach ($matchingCreds as $cred) {
+                if ((string)$cred->status !== 'REVOKED') {
+                    $entity->setError('id', 'Cannot delete a PermanentUser linked to a non-revoked MDU credential.');
+                    $event->setResult(false);
+                    $event->stopPropagation();
+
+                    return;
+                }
+
+                $occId = (string)$cred->occupancy_id;
+                $fence = $fences->find()->where(['occupancy_id' => $occId])->first();
+                if ($fence && (string)$fence->authorization_state === 'AUTHORIZED') {
+                    $entity->setError('id', 'Cannot delete a PermanentUser while its occupancy fence is AUTHORIZED.');
+                    $event->setResult(false);
+                    $event->stopPropagation();
+
+                    return;
+                }
+
+                $unresolved = $revOps->find()
+                    ->where(['occupancy_id' => $occId, 'aggregate_status !=' => 'COMPLETED'])
+                    ->count();
+                if ($unresolved > 0) {
+                    $entity->setError('id', 'Cannot delete a PermanentUser with unresolved MDU revocation operations.');
+                    $event->setResult(false);
+                    $event->stopPropagation();
+
+                    return;
+                }
+            }
+
+            return;
+        }
+
+        $entity->setError('id', 'Cannot delete a PermanentUser linked to an MDU credential.');
+        $event->setResult(false);
+        $event->stopPropagation();
     }
 }
