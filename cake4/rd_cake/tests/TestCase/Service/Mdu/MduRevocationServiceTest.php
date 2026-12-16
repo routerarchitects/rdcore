@@ -3000,8 +3000,20 @@ PERL;
             $this->assertSame('Session-Context-Not-Found', $nakDispatch['errorCause']);
             $this->assertFalse($nakDispatch['retryable']);
 
+            $nasTable = TableRegistry::getTableLocator()->get('Nas');
+            $nasTable->saveOrFail($nasTable->newEntity([
+                'cloud_id' => 902,
+                'nasname' => '10.90.0.2',
+                'shortname' => 'ap-c3-nak',
+                'nasidentifier' => 'ap-c3-nak',
+                'type' => 'other',
+                'secret' => 'testing123',
+                'coa_port' => 3799,
+                'active' => 1,
+            ]));
             $dcSettingsTable = TableRegistry::getTableLocator()->get('DynamicClientSettings');
             $dcNak = $dcTable->saveOrFail($dcTable->newEntity([
+                'cloud_id' => 902,
                 'name' => 'dc-c3-nak',
                 'nasidentifier' => 'ap-c3-nak',
                 'calledstationid' => '',
@@ -3013,13 +3025,11 @@ PERL;
                 'default_vlan' => 0,
                 'default_key' => '',
             ]));
-            foreach (['coa_delivery_mode' => 'direct', 'coa_ip' => '10.90.0.2', 'coa_port' => '3799', 'coa_secret' => 'testing123'] as $k => $v) {
-                $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
-                    'dynamic_client_id' => (int)$dcNak->id,
-                    'name' => $k,
-                    'value' => $v,
-                ]));
-            }
+            $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
+                'dynamic_client_id' => (int)$dcNak->id,
+                'name' => 'coa_delivery_mode',
+                'value' => 'direct',
+            ]));
 
             $occNak = 'occ-c3-nak';
             $pNak = $ppskSvc->ensureActive($this->ensurePayload('OP-C3-NAK-1', $occNak, 1, 'c3_nak@rev-prop', 'C3NakSecret1'));
@@ -3099,11 +3109,12 @@ PERL;
             }
         }
 
-        // 2. Direct AP configured with coa_delivery_mode=direct and verified last_contact_ip -> RADIUS_COA.
+        // 2. Direct AP configured with coa_delivery_mode=direct and authoritative per-AP NAS -> RADIUS_COA.
         $nasTable->saveOrFail($nasTable->newEntity([
             'cloud_id' => 911,
-            'nasname' => '10.20.0.1',
+            'nasname' => '10.20.0.15',
             'shortname' => 'prop-911',
+            'nasidentifier' => 'ap-direct-coa',
             'secret' => 'directSecret123',
             'type' => 'other',
             'coa_port' => 3799,
@@ -3128,6 +3139,46 @@ PERL;
             'name' => 'coa_delivery_mode',
             'value' => 'direct',
         ]));
+
+        // 2a. No fallback to last_contact_ip, legacy coa_ip, or legacy coa_secret when authoritative NAS is missing.
+        $dcNoNas = $dcTable->saveOrFail($dcTable->newEntity([
+            'cloud_id' => 912,
+            'name' => 'dc-direct-no-nas',
+            'nasidentifier' => 'ap-direct-no-nas',
+            'calledstationid' => '',
+            'last_contact_ip' => '10.20.0.99',
+            'type' => 'private_psk',
+            'active' => 1,
+            'available_to_siblings' => 1,
+            'data_limit_active' => 0,
+            'daily_data_limit_active' => 0,
+            'default_vlan' => 0,
+            'default_key' => '',
+        ]));
+        foreach (['coa_delivery_mode' => 'direct', 'coa_ip' => '10.20.0.99', 'coa_secret' => 'legacySecret'] as $k => $v) {
+            $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
+                'dynamic_client_id' => (int)$dcNoNas->id,
+                'name' => $k,
+                'value' => $v,
+            ]));
+        }
+        $epNoNas = $realExec->resolveEndpoint(['occupancy_id' => 'occ-no-nas', 'nasidentifier' => 'ap-direct-no-nas']);
+        $this->assertFalse($epNoNas['reachable']);
+        $this->assertSame('UNMAPPED', $epNoNas['deliveryMethod']);
+        $this->assertSame('missing_nas_for_cloud', $epNoNas['reason']);
+
+        // Mandatory credential revocation still completes even when disconnect routing is UNMAPPED.
+        $pUnmapped = $ppskSvc->ensureActive($this->ensurePayload('OP-UNMAPPED-1', 'occ-unmapped-rev', 1, 'unmap@rev-prop', 'UnmapSecret1'));
+        $this->recordAuthEvent((string)$pUnmapped['body']['credentialRef'], 'occ-unmapped-rev', 'unmap@rev-prop', 'AA-95-00-00-00-99', 'ap-direct-no-nas', '10.20.0.99');
+        $revUnmappedSvc = new MduRevocationService($realExec);
+        $revUnmappedSvc->initiateRevocation([
+            'operationId' => 'REV-UNMAPPED-1',
+            'occupancyId' => 'occ-unmapped-rev',
+            'accessGeneration' => 2,
+            'scope' => 'TERMINAL_OCCUPANCY',
+        ]);
+        $resUnmapped = $revUnmappedSvc->processOperation('REV-UNMAPPED-1', 'w-unmap-1');
+        $this->assertSame('COMPLETED', $resUnmapped['aggregateStatus']);
 
         $ep1 = $realExec->resolveEndpoint(['occupancy_id' => 'occ-nat', 'nasidentifier' => 'ap-nat-1', 'nasipaddress' => '10.95.0.1']);
         $ep2 = $realExec->resolveEndpoint(['occupancy_id' => 'occ-nat', 'nasidentifier' => 'ap-nat-2', 'nasipaddress' => '10.95.0.1']);
@@ -3287,7 +3338,19 @@ PERL;
         $dcSettingsTable = TableRegistry::getTableLocator()->get('DynamicClientSettings');
         $realExec = new \App\Service\Mdu\RadiusDisconnectExecutor();
 
+        $nasTable = TableRegistry::getTableLocator()->get('Nas');
+        $nasTable->saveOrFail($nasTable->newEntity([
+            'cloud_id' => 903,
+            'nasname' => '10.96.0.1',
+            'shortname' => 'ap-c4-local-fail',
+            'nasidentifier' => 'ap-c4-local-fail',
+            'type' => 'other',
+            'secret' => 'testing123',
+            'coa_port' => 3799,
+            'active' => 1,
+        ]));
         $dcLocalFail = $dcTable->saveOrFail($dcTable->newEntity([
+            'cloud_id' => 903,
             'name' => 'dc-c4-local-fail',
             'nasidentifier' => 'ap-c4-local-fail',
             'calledstationid' => '',
@@ -3299,13 +3362,11 @@ PERL;
             'default_vlan' => 0,
             'default_key' => '',
         ]));
-        foreach (['coa_delivery_mode' => 'direct', 'coa_ip' => '10.96.0.1', 'coa_port' => '3799', 'coa_secret' => 'testing123'] as $k => $v) {
-            $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
-                'dynamic_client_id' => (int)$dcLocalFail->id,
-                'name' => $k,
-                'value' => $v,
-            ]));
-        }
+        $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
+            'dynamic_client_id' => (int)$dcLocalFail->id,
+            'name' => 'coa_delivery_mode',
+            'value' => 'direct',
+        ]));
 
         $occ = 'occ-c4-local-fail';
         $p1 = $ppskSvc->ensureActive($this->ensurePayload('OP-C4-1', $occ, 1, 'c4_local@rev-prop', 'C4LocalSecret1'));
