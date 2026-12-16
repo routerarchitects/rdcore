@@ -862,10 +862,6 @@ class MduDynamicClientService
             $res = $this->normalizeVlanSetting($raw, null, 'INVALID_PPSK_DEFAULT_VLAN', '');
             return ($res['ok'] && $res['value'] !== null) ? (string)$res['value'] : null;
         }
-        if ($settingName === 'coa_port') {
-            $res = $this->normalizeCoaPort($raw, null);
-            return ($res['ok'] && $res['value'] !== null) ? (string)$res['value'] : null;
-        }
         if ($settingName === 'coa_delivery_mode') {
             $norm = strtolower(trim($raw));
             return in_array($norm, ['direct', 'owgw_proxy'], true) ? $norm : null;
@@ -905,12 +901,6 @@ class MduDynamicClientService
         $apSerial = isset($settings['ap_serial']) && $settings['ap_serial'] !== ''
             ? (string)$settings['ap_serial']
             : null;
-        $coaIp = isset($settings['coa_ip']) && $settings['coa_ip'] !== ''
-            ? (string)$settings['coa_ip']
-            : null;
-        $coaPort = isset($settings['coa_port']) && $settings['coa_port'] !== ''
-            ? (int)$settings['coa_port']
-            : null;
 
         $out = [
             'success' => true,
@@ -924,8 +914,6 @@ class MduDynamicClientService
             'realmIds' => $realmIds,
             'coaDeliveryMode' => $coaDeliveryMode,
             'apSerial' => $apSerial,
-            'coaIp' => $coaIp,
-            'coaPort' => $coaPort,
         ];
         if ($created !== null) {
             $out['created'] = $created;
@@ -942,7 +930,7 @@ class MduDynamicClientService
         }
         $settings = $updateRes['settings'];
         $merged = [];
-        foreach (['coa_delivery_mode', 'ap_serial', 'coa_ip', 'coa_port', 'coa_secret'] as $key) {
+        foreach (['coa_delivery_mode', 'ap_serial'] as $key) {
             if (isset($settings[$key]) && $settings[$key] !== null) {
                 $merged[$key] = $settings[$key];
             } else {
@@ -991,80 +979,20 @@ class MduDynamicClientService
             }
         }
 
-        if (array_key_exists('coaIp', $payload)) {
-            if ($payload['coaIp'] === null) {
-                $settings['coa_ip'] = null;
-            } else {
-                if (!is_string($payload['coaIp'])) {
-                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_IP', 'coaIp must be a valid IPv4 or IPv6 address.')];
-                }
-                $ip = trim($payload['coaIp']);
-                if ($ip === '' || filter_var($ip, FILTER_VALIDATE_IP) === false) {
-                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_IP', 'coaIp must be a valid IPv4 or IPv6 address.')];
-                }
-                $settings['coa_ip'] = $ip;
-            }
-        }
-
-        if (array_key_exists('coaPort', $payload)) {
-            $portRes = $this->normalizeCoaPort($payload['coaPort'], null);
-            if (!$portRes['ok']) {
-                return $portRes;
-            }
-            $settings['coa_port'] = $portRes['value'] !== null ? (string)$portRes['value'] : null;
-        }
-
-        if (array_key_exists('coaSecret', $payload)) {
-            $secRes = $this->normalizeOptionalKeyString($payload['coaSecret'], 255, 'INVALID_COA_SECRET', 'coaSecret must be a string <= 255 characters.');
-            if (!$secRes['ok']) {
-                return $secRes;
-            }
-            $settings['coa_secret'] = $secRes['value'];
-        }
-
         return ['ok' => true, 'settings' => $settings];
-    }
-
-    private function normalizeCoaPort($raw, ?int $default): array
-    {
-        if ($raw === null) {
-            return ['ok' => true, 'value' => $default];
-        }
-        if (is_int($raw)) {
-            $val = $raw;
-        } elseif (is_string($raw) && $raw !== '' && ctype_digit(trim($raw))) {
-            $val = (int)trim($raw);
-        } else {
-            return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_PORT', 'coaPort must be a valid UDP port (1..65535).')];
-        }
-        if ($val < 1 || $val > 65535) {
-            return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_PORT', 'coaPort must be a valid UDP port (1..65535).')];
-        }
-
-        return ['ok' => true, 'value' => $val];
     }
 
     private function validateMergedRoutingSettings(array $mergedSettings, array &$settingsUpdate): ?array
     {
         $mode = $mergedSettings['coa_delivery_mode'] ?? null;
         $apSerial = $mergedSettings['ap_serial'] ?? null;
-        $coaIp = $mergedSettings['coa_ip'] ?? null;
-        $coaPort = $mergedSettings['coa_port'] ?? null;
 
         if ($mode === null) {
-            if ($apSerial !== null || $coaIp !== null || $coaPort !== null) {
-                return $this->error(422, 'COA_DELIVERY_MODE_REQUIRED', 'coaDeliveryMode (direct or owgw_proxy) is required when routing fields are configured.');
+            if ($apSerial !== null) {
+                return $this->error(422, 'COA_DELIVERY_MODE_REQUIRED', 'coaDeliveryMode (direct or owgw_proxy) is required when apSerial is configured.');
             }
 
             return null;
-        }
-
-        if ($coaIp === null || filter_var($coaIp, FILTER_VALIDATE_IP) === false) {
-            return $this->error(422, 'COA_IP_REQUIRED', 'coaIp is required when coaDeliveryMode is configured.');
-        }
-
-        if ($coaPort === null) {
-            $settingsUpdate['coa_port'] = '3799';
         }
 
         if ($mode === 'owgw_proxy' && ($apSerial === null || $apSerial === '')) {

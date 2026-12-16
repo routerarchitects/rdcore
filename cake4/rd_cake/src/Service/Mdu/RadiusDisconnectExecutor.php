@@ -55,11 +55,11 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             $mode = strtolower(trim((string)($settings['coa_delivery_mode'] ?? '')));
 
             if ($mode === 'direct') {
-                return $this->extractCoaEndpointFromDynamicClient($dc, $settings);
+                return $this->extractCoaEndpointFromDynamicClient($dc, $settings, $nasIp);
             }
 
             if ($mode === 'owgw_proxy') {
-                return $this->extractOwgwProxyEndpointFromDynamicClient($dc, $settings, $nasIdentifier);
+                return $this->extractOwgwProxyEndpointFromDynamicClient($dc, $settings, $nasIdentifier, $nasIp);
             }
 
             return [
@@ -265,43 +265,105 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         return $settings;
     }
 
-    private function resolveDasSecret($dc, array $settings): string
+    /**
+     * Resolve the authoritative active NAS record belonging to the Dynamic Client's Cloud.
+     * Never selects an arbitrary first record when multiple active NAS entries exist.
+     *
+     * @return array{nas:mixed|null,reason?:string}
+     */
+    private function resolveAssociatedNasForDynamicClient($dc, string $nasIp): array
     {
-        $explicit = trim((string)($settings['coa_secret'] ?? $settings['ppsk_coa_secret'] ?? ''));
-        if ($explicit !== '') {
-            return $explicit;
+        $cloudId = (int)($dc->cloud_id ?? 0);
+        if ($cloudId <= 0) {
+            return ['nas' => null, 'reason' => 'missing_dynamic_client_cloud'];
         }
 
-        $shared = trim((string)Configure::read('DynamicClients.shared_secret', ''));
-        if ($shared !== '') {
-            return $shared;
-        }
-
-        if (!empty($dc->cloud_id)) {
-            $nas = TableRegistry::getTableLocator()->get('Nas')->find()
-                ->where(['cloud_id' => (int)$dc->cloud_id, 'active' => 1])
-                ->order(['id' => 'ASC'])
-                ->first();
-            if ($nas && trim((string)$nas->secret) !== '') {
-                return (string)$nas->secret;
+        $nasTable = TableRegistry::getTableLocator()->get('Nas');
+        if ($nasIp !== '') {
+            $byIp = $nasTable->find()
+                ->where(['cloud_id' => $cloudId, 'nasname' => $nasIp])
+                ->all()
+                ->toList();
+            $activeByIp = array_values(array_filter($byIp, static fn($n): bool => (int)$n->active === 1));
+            if (count($activeByIp) === 1) {
+                return ['nas' => $activeByIp[0]];
+            }
+            if (count($activeByIp) > 1) {
+                return ['nas' => null, 'reason' => 'ambiguous_nas_for_ip'];
+            }
+            if ($byIp !== []) {
+                return ['nas' => null, 'reason' => 'nas_disabled'];
             }
         }
 
-        return '';
+        $cloudNas = $nasTable->find()
+            ->where(['cloud_id' => $cloudId])
+            ->order(['id' => 'ASC'])
+            ->all()
+            ->toList();
+        $activeCloudNas = array_values(array_filter($cloudNas, static fn($n): bool => (int)$n->active === 1));
+        if (count($activeCloudNas) === 1) {
+            return ['nas' => $activeCloudNas[0]];
+        }
+        if (count($activeCloudNas) > 1) {
+            return ['nas' => null, 'reason' => 'ambiguous_nas_for_cloud'];
+        }
+
+        return ['nas' => null, 'reason' => $cloudNas !== [] ? 'nas_disabled' : 'missing_nas_for_cloud'];
     }
 
-    private function extractCoaEndpointFromDynamicClient($dc, array $settings): array
+    private function resolveDasSecret(array $settings, $nas): array
     {
+        $explicit = trim((string)($settings['coa_secret'] ?? $settings['ppsk_coa_secret'] ?? ''));
+        $nasSecret = $nas !== null ? trim((string)($nas->secret ?? '')) : '';
+
+        if ($nas !== null) {
+            if ($nasSecret === '') {
+                return ['secret' => '', 'reason' => 'missing_nas_secret'];
+            }
+            if ($explicit !== '' && !hash_equals($nasSecret, $explicit)) {
+                return ['secret' => '', 'reason' => 'das_secret_mismatch'];
+            }
+
+            return ['secret' => $nasSecret];
+        }
+
+        if ($explicit !== '') {
+            return ['secret' => $explicit];
+        }
+
+        return ['secret' => '', 'reason' => 'missing_coa_secret'];
+    }
+
+    private function extractCoaEndpointFromDynamicClient($dc, array $settings, string $nasIp): array
+    {
+        $nasRes = $this->resolveAssociatedNasForDynamicClient($dc, $nasIp);
+        $nas = $nasRes['nas'];
+
+        // For direct delivery, require an authoritative directly-reachable AP endpoint:
+        // explicit coa_ip setting, a per-AP NAS matching nasidentifier, or verified last_contact_ip.
+        // Never assume a shared Property NAT nas.nasname reaches an individual AP.
         $ip = trim((string)($settings['coa_ip'] ?? ''));
-        $port = (int)($settings['coa_port'] ?? Configure::read('Mdu.revocation.defaultCoaPort', 3799));
-        $secret = $this->resolveDasSecret($dc, $settings);
+        if ($ip === '' && $nas !== null && (string)($nas->nasidentifier ?? '') === (string)$dc->nasidentifier) {
+            $ip = trim((string)($nas->nasname ?? ''));
+        }
+        if ($ip === '') {
+            $ip = trim((string)($dc->last_contact_ip ?? ''));
+        }
+
+        $port = (int)($settings['coa_port']
+            ?? ($nas !== null && !empty($nas->coa_port) ? $nas->coa_port : Configure::read('Mdu.revocation.defaultCoaPort', 3799)));
+        $secretRes = $this->resolveDasSecret($settings, $nas);
+        $secret = $secretRes['secret'];
 
         if ($ip === '' || filter_var($ip, FILTER_VALIDATE_IP) === false || $port < 1 || $port > 65535 || $secret === '') {
             return [
                 'reachable' => false,
                 'deliveryMethod' => 'UNMAPPED',
                 'endpoint' => $ip !== '' ? $ip : (string)$dc->nasidentifier,
-                'reason' => $secret === '' ? 'missing_coa_secret' : 'missing_or_invalid_coa_endpoint',
+                'reason' => $secret === ''
+                    ? ($secretRes['reason'] ?? 'missing_coa_secret')
+                    : 'missing_direct_ap_coa_endpoint',
             ];
         }
 
@@ -327,13 +389,9 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         ];
     }
 
-    private function extractOwgwProxyEndpointFromDynamicClient($dc, array $settings, string $nasIdentifier): array
+    private function extractOwgwProxyEndpointFromDynamicClient($dc, array $settings, string $nasIdentifier, string $nasIp): array
     {
-        $ip = trim((string)($settings['coa_ip'] ?? ''));
-        $port = (int)($settings['coa_port'] ?? Configure::read('Mdu.revocation.defaultCoaPort', 3799));
         $apSerial = strtolower(trim((string)($settings['ap_serial'] ?? '')));
-        $secret = $this->resolveDasSecret($dc, $settings);
-
         if ($apSerial === '') {
             return [
                 'reachable' => false,
@@ -343,12 +401,39 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             ];
         }
 
+        $nasRes = $this->resolveAssociatedNasForDynamicClient($dc, $nasIp);
+        $nas = $nasRes['nas'];
+        if ($nas === null) {
+            return [
+                'reachable' => false,
+                'deliveryMethod' => 'UNMAPPED',
+                'endpoint' => $nasIp !== '' ? $nasIp : $nasIdentifier,
+                'reason' => $nasRes['reason'] ?? 'missing_nas_for_cloud',
+            ];
+        }
+
+        $ip = trim((string)($nas->nasname ?? ''));
+        $port = (int)($nas->coa_port ?: Configure::read('Mdu.revocation.defaultCoaPort', 3799));
+        if ($this->isNasOffline($nas)) {
+            return [
+                'reachable' => false,
+                'deliveryMethod' => 'OWGW_PROXY',
+                'endpoint' => sprintf('%s:%d', $ip !== '' ? $ip : $nasIdentifier, $port),
+                'reason' => 'nas_offline',
+            ];
+        }
+
+        $secretRes = $this->resolveDasSecret($settings, $nas);
+        $secret = $secretRes['secret'];
+
         if ($ip === '' || filter_var($ip, FILTER_VALIDATE_IP) === false || $port < 1 || $port > 65535 || $secret === '') {
             return [
                 'reachable' => false,
                 'deliveryMethod' => 'UNMAPPED',
                 'endpoint' => $ip !== '' ? $ip : $nasIdentifier,
-                'reason' => $secret === '' ? 'missing_coa_secret' : 'missing_or_invalid_owgw_coa_endpoint',
+                'reason' => $secret === ''
+                    ? ($secretRes['reason'] ?? 'missing_coa_secret')
+                    : 'missing_or_invalid_owgw_coa_endpoint',
             ];
         }
 
@@ -365,6 +450,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
                 'apSerial' => $apSerial,
                 'coaIp' => $ip,
                 'coaPort' => $port,
+                'nasId' => (int)$nas->id,
             ],
         ];
     }

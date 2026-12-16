@@ -434,7 +434,7 @@ class MduProvisioningControllerTest extends TestCase
         $this->assertSame('UNMAPPED', $endpoint['deliveryMethod']);
         $this->assertSame('missing_coa_delivery_mode', $endpoint['reason']);
 
-        // Register Dynamic Client with explicit owgw_proxy routing and verify GET/PATCH/idempotency + secret non-disclosure
+        // Register Dynamic Client with explicit owgw_proxy routing (only coaDeliveryMode + apSerial) and verify GET/PATCH/idempotency
         $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'cloudId' => $this->cloud10Id,
@@ -443,16 +443,13 @@ class MduProvisioningControllerTest extends TestCase
             'availableForAll' => true,
             'coaDeliveryMode' => 'owgw_proxy',
             'apSerial' => 'AABBCCDDEEFF',
-            'coaIp' => '10.10.0.20',
-            'coaPort' => 3799,
-            'coaSecret' => 'SuperSecretCoA',
         ]));
         $this->assertResponseCode(201);
         $regBody = json_decode((string)$this->_response->getBody(), true);
         $this->assertSame('owgw_proxy', $regBody['coaDeliveryMode']);
         $this->assertSame('aabbccddeeff', $regBody['apSerial']);
-        $this->assertSame('10.10.0.20', $regBody['coaIp']);
-        $this->assertSame(3799, $regBody['coaPort']);
+        $this->assertArrayNotHasKey('coaIp', $regBody);
+        $this->assertArrayNotHasKey('coaPort', $regBody);
         $this->assertArrayNotHasKey('coaSecret', $regBody);
 
         // Idempotent replay with same config returns 200
@@ -464,33 +461,27 @@ class MduProvisioningControllerTest extends TestCase
             'availableForAll' => true,
             'coaDeliveryMode' => 'owgw_proxy',
             'apSerial' => 'aabbccddeeff',
-            'coaIp' => '10.10.0.20',
-            'coaPort' => 3799,
-            'coaSecret' => 'SuperSecretCoA',
         ]));
         $this->assertResponseCode(200);
 
-        // GET by nasIdentifier returns non-secret routing fields
+        // GET by nasIdentifier returns coaDeliveryMode and apSerial
         $this->setAuthRequest($this->cloud10Token);
         $this->get('/api/v1/mdu/dynamic-clients/by-nas-identifier/ap-owgw-01');
         $this->assertResponseCode(200);
         $getBody = json_decode((string)$this->_response->getBody(), true);
         $this->assertSame('owgw_proxy', $getBody['coaDeliveryMode']);
-        $this->assertArrayNotHasKey('coaSecret', $getBody);
+        $this->assertSame('aabbccddeeff', $getBody['apSerial']);
 
-        // Partial PATCH to direct mode preserves coaPort and rejects invalid merged states
+        // Partial PATCH to direct mode preserves/updates routing cleanly
         $this->setAuthRequest($this->cloud10Token);
         $this->patch('/api/v1/mdu/dynamic-clients/' . (int)$regBody['dynamicClientId'], json_encode([
             'coaDeliveryMode' => 'direct',
-            'coaIp' => '10.20.0.15',
         ]));
         $this->assertResponseCode(200);
         $patchBody = json_decode((string)$this->_response->getBody(), true);
         $this->assertSame('direct', $patchBody['coaDeliveryMode']);
-        $this->assertSame('10.20.0.15', $patchBody['coaIp']);
-        $this->assertSame(3799, $patchBody['coaPort']);
 
-        // Invalid routing: owgw_proxy without apSerial rejected 422
+        // Invalid routing: owgw_proxy without apSerial rejected 422; apSerial without coaDeliveryMode rejected 422
         $this->setAuthRequest($this->cloud10Token);
         $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
             'cloudId' => $this->cloud10Id,
@@ -498,7 +489,16 @@ class MduProvisioningControllerTest extends TestCase
             'nasIdentifier' => 'ap-owgw-bad',
             'availableForAll' => true,
             'coaDeliveryMode' => 'owgw_proxy',
-            'coaIp' => '10.10.0.20',
+        ]));
+        $this->assertResponseCode(422);
+
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'cloudId' => $this->cloud10Id,
+            'name' => 'AP-OWGW-BAD-2',
+            'nasIdentifier' => 'ap-owgw-bad-2',
+            'availableForAll' => true,
+            'apSerial' => 'aabbccddeeff',
         ]));
         $this->assertResponseCode(422);
     }

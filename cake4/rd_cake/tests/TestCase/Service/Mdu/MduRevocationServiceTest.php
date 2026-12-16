@@ -3060,10 +3060,22 @@ PERL;
         $dcSettingsTable = TableRegistry::getTableLocator()->get('DynamicClientSettings');
         $realExec = new \App\Service\Mdu\RadiusDisconnectExecutor();
 
-        // 1. Two APs sharing a property NAT IP (10.95.0.1) configured with explicit coa_delivery_mode=owgw_proxy
-        //    and distinct AP serials -> OWGW_PROXY to OWGW endpoint with distinct apSerials.
+        $nasTable = TableRegistry::getTableLocator()->get('Nas');
+        $owgwNas = $nasTable->saveOrFail($nasTable->newEntity([
+            'cloud_id' => 910,
+            'nasname' => '10.10.0.20',
+            'shortname' => 'owgw-cloud-910',
+            'secret' => 'owgwSecret123',
+            'type' => 'other',
+            'coa_port' => 3799,
+            'active' => 1,
+        ]));
+
+        // 1. Two APs sharing one OWGW NAS endpoint (cloud_id=910) with distinct serials and only
+        //    coa_delivery_mode + ap_serial in dynamic_client_settings.
         foreach ([['ap-nat-1', 'aabbccddeef1'], ['ap-nat-2', 'aabbccddeef2']] as [$apIdent, $serial]) {
             $dc = $dcTable->saveOrFail($dcTable->newEntity([
+                'cloud_id' => 910,
                 'name' => 'dc-' . $apIdent,
                 'nasidentifier' => $apIdent,
                 'calledstationid' => '',
@@ -3078,9 +3090,6 @@ PERL;
             foreach ([
                 'coa_delivery_mode' => 'owgw_proxy',
                 'ap_serial' => $serial,
-                'coa_ip' => '10.10.0.20',
-                'coa_port' => '3799',
-                'coa_secret' => 'owgwSecret123',
             ] as $k => $v) {
                 $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
                     'dynamic_client_id' => (int)$dc->id,
@@ -3090,11 +3099,22 @@ PERL;
             }
         }
 
-        // 2. Direct AP configured with coa_delivery_mode=direct -> RADIUS_COA using explicit coa_ip/coa_port.
+        // 2. Direct AP configured with coa_delivery_mode=direct and verified last_contact_ip -> RADIUS_COA.
+        $nasTable->saveOrFail($nasTable->newEntity([
+            'cloud_id' => 911,
+            'nasname' => '10.20.0.1',
+            'shortname' => 'prop-911',
+            'secret' => 'directSecret123',
+            'type' => 'other',
+            'coa_port' => 3799,
+            'active' => 1,
+        ]));
         $dcDirect = $dcTable->saveOrFail($dcTable->newEntity([
+            'cloud_id' => 911,
             'name' => 'dc-direct-coa',
             'nasidentifier' => 'ap-direct-coa',
             'calledstationid' => '',
+            'last_contact_ip' => '10.20.0.15',
             'type' => 'private_psk',
             'active' => 1,
             'available_to_siblings' => 1,
@@ -3103,24 +3123,18 @@ PERL;
             'default_vlan' => 0,
             'default_key' => '',
         ]));
-        foreach ([
-            'coa_delivery_mode' => 'direct',
-            'coa_ip' => '10.20.0.15',
-            'coa_port' => '3799',
-            'coa_secret' => 'directSecret123',
-        ] as $k => $v) {
-            $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
-                'dynamic_client_id' => (int)$dcDirect->id,
-                'name' => $k,
-                'value' => $v,
-            ]));
-        }
+        $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
+            'dynamic_client_id' => (int)$dcDirect->id,
+            'name' => 'coa_delivery_mode',
+            'value' => 'direct',
+        ]));
 
         $ep1 = $realExec->resolveEndpoint(['occupancy_id' => 'occ-nat', 'nasidentifier' => 'ap-nat-1', 'nasipaddress' => '10.95.0.1']);
         $ep2 = $realExec->resolveEndpoint(['occupancy_id' => 'occ-nat', 'nasidentifier' => 'ap-nat-2', 'nasipaddress' => '10.95.0.1']);
         $this->assertTrue($ep1['reachable']);
         $this->assertSame('OWGW_PROXY', $ep1['deliveryMethod']);
         $this->assertSame('10.10.0.20:3799', $ep1['endpoint']);
+        $this->assertSame('owgwSecret123', $ep1['secret']);
         $this->assertSame('aabbccddeef1', $ep1['apSerial']);
 
         $this->assertTrue($ep2['reachable']);
@@ -3132,6 +3146,51 @@ PERL;
         $this->assertTrue($epDirect['reachable']);
         $this->assertSame('RADIUS_COA', $epDirect['deliveryMethod']);
         $this->assertSame('10.20.0.15:3799', $epDirect['endpoint']);
+        $this->assertSame('directSecret123', $epDirect['secret']);
+
+        // 2b. NAS IP & secret rotation in `nas` table takes effect immediately without updating Dynamic Clients.
+        $nasTable->patchEntity($owgwNas, ['nasname' => '10.10.0.21', 'secret' => 'rotatedOwgwSecret']);
+        $nasTable->saveOrFail($owgwNas);
+        $epRotated = $realExec->resolveEndpoint(['occupancy_id' => 'occ-nat', 'nasidentifier' => 'ap-nat-1', 'nasipaddress' => '10.95.0.1']);
+        $this->assertTrue($epRotated['reachable']);
+        $this->assertSame('10.10.0.21:3799', $epRotated['endpoint']);
+        $this->assertSame('rotatedOwgwSecret', $epRotated['secret']);
+
+        // 2c. Ambiguous NAS (multiple active NAS in same cloud without matching nasIp) -> UNMAPPED;
+        //     Cross-cloud mismatch -> UNMAPPED; no global DynamicClients.shared_secret fallback for MDU.
+        \Cake\Core\Configure::write('DynamicClients.shared_secret', 'globalFallbackShouldNotBeUsed');
+        try {
+            $crossCloud = $realExec->resolveEndpoint(['occupancy_id' => 'occ-nat', 'cloud_id' => 999, 'nasidentifier' => 'ap-nat-1']);
+            $this->assertFalse($crossCloud['reachable']);
+            $this->assertSame('UNMAPPED', $crossCloud['deliveryMethod']);
+            $this->assertSame('dynamic_client_cloud_mismatch', $crossCloud['reason']);
+
+            $extraNas = $nasTable->saveOrFail($nasTable->newEntity([
+                'cloud_id' => 910,
+                'nasname' => '10.10.0.22',
+                'shortname' => 'owgw-cloud-910-b',
+                'secret' => 'otherSecret',
+                'type' => 'other',
+                'coa_port' => 3799,
+                'active' => 1,
+            ]));
+            $ambig = $realExec->resolveEndpoint(['occupancy_id' => 'occ-nat', 'nasidentifier' => 'ap-nat-1', 'nasipaddress' => '10.95.0.1']);
+            $this->assertFalse($ambig['reachable']);
+            $this->assertSame('UNMAPPED', $ambig['deliveryMethod']);
+            $this->assertSame('ambiguous_nas_for_cloud', $ambig['reason']);
+
+            // Disabled NAS -> UNMAPPED (no global fallback)
+            $nasTable->patchEntity($owgwNas, ['active' => 0]);
+            $nasTable->saveOrFail($owgwNas);
+            $nasTable->patchEntity($extraNas, ['active' => 0]);
+            $nasTable->saveOrFail($extraNas);
+            $disabledNas = $realExec->resolveEndpoint(['occupancy_id' => 'occ-nat', 'nasidentifier' => 'ap-nat-1', 'nasipaddress' => '10.95.0.1']);
+            $this->assertFalse($disabledNas['reachable']);
+            $this->assertSame('UNMAPPED', $disabledNas['deliveryMethod']);
+            $this->assertSame('nas_disabled', $disabledNas['reason']);
+        } finally {
+            \Cake\Core\Configure::delete('DynamicClients.shared_secret');
+        }
 
         // 3. Verify OWGW_PROXY radclient invocation includes TIP-Serial and omits NAS-IP-Address.
         $tmpDir = sys_get_temp_dir() . '/owgw_radclient_' . uniqid('', true);

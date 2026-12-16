@@ -13,9 +13,8 @@ use Cake\Http\Response;
  * Supports optional CoA disconnect routing fields persisted in dynamic_client_settings:
  * - coaDeliveryMode: 'direct' | 'owgw_proxy'
  * - apSerial: AP serial number (required for 'owgw_proxy')
- * - coaIp: AP or OWGW destination IP (required when coaDeliveryMode is set)
- * - coaPort: UDP port 1..65535 (defaults to 3799 when coaDeliveryMode is set)
- * - coaSecret: write-only optional CoA shared secret (never returned in responses)
+ *
+ * Destination IP, port, and shared secret are reused from the associated `nas` registration.
  */
 class DynamicClientsController extends MduApiController
 {
