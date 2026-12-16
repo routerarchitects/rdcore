@@ -3161,6 +3161,63 @@ PERL;
             \Cake\Core\Configure::delete('Mdu.revocation.owprovBaseUrl');
         }
     }
+
+    public function testComment4LocalDeliveryFailureAndManualRetryOnCompletedMandatoryRevocation(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $nasTable = TableRegistry::getTableLocator()->get('Nas');
+        $realExec = new \App\Service\Mdu\RadiusDisconnectExecutor();
+
+        $nasTable->saveOrFail($nasTable->newEntity([
+            'nasname' => '10.96.0.1',
+            'shortname' => 'ap-c4-local-fail',
+            'nasidentifier' => 'ap-c4-local-fail',
+            'type' => 'other',
+            'secret' => 'testing123',
+            'coa_port' => 3799,
+        ]));
+
+        $occ = 'occ-c4-local-fail';
+        $p1 = $ppskSvc->ensureActive($this->ensurePayload('OP-C4-1', $occ, 1, 'c4_local@rev-prop', 'C4LocalSecret1'));
+        $this->recordAuthEvent((string)$p1['body']['credentialRef'], $occ, 'c4_local@rev-prop', 'AA-96-00-00-00-01', 'ap-c4-local-fail', '10.96.0.1');
+
+        // Missing/non-executable radclient simulates local delivery failure without blocking mandatory revocation.
+        \Cake\Core\Configure::write('Mdu.revocation.radclientPath', '/nonexistent/radclient-missing');
+        try {
+            $revSvc = new MduRevocationService($realExec);
+            $revSvc->initiateRevocation([
+                'operationId' => 'REV-C4-LOCAL-1',
+                'occupancyId' => $occ,
+                'accessGeneration' => 1,
+                'scope' => 'CORRECTIVE_CREDENTIAL',
+                'targetOperationId' => 'OP-C4-1',
+            ]);
+            $res = $revSvc->processOperation('REV-C4-LOCAL-1', 'w-c4-1');
+            $this->assertSame('COMPLETED', $res['aggregateStatus']);
+            $this->assertSame('SUCCEEDED', $res['executionStatus']);
+
+            $t = $targetsTable->find()->where(['revocation_operation_id' => 'REV-C4-LOCAL-1'])->firstOrFail();
+            $this->assertSame(MduLifecycleStates::TARGET_PENDING, (string)$t->status);
+            $this->assertSame('radclient_not_executable', (string)$t->last_error);
+            $this->assertNotNull($t->next_retry_at);
+            $ev = json_decode((string)$t->evidence_json, true);
+            $this->assertSame('delivery_failure', $ev['outcome'] ?? null);
+
+            // Manual retry on already-COMPLETED mandatory revocation returns existing 200 success without reopening it.
+            $retryRes = $revSvc->retryRevocation('REV-C4-LOCAL-1');
+            $this->assertSame(200, $retryRes['status']);
+            $this->assertSame('COMPLETED', $retryRes['body']['aggregateStatus']);
+            $this->assertSame('SUCCEEDED', $retryRes['body']['execution']['executionStatus']);
+            $this->assertTrue((bool)($retryRes['body']['execution']['evidenceValid'] ?? false));
+
+            // Fresh authorized provisioning proceeds unblocked.
+            $p2 = $ppskSvc->ensureActive($this->ensurePayload('OP-C4-2', $occ, 1, 'c4_fresh@rev-prop', 'C4FreshSecret2'));
+            $this->assertSame(201, $p2['status']);
+        } finally {
+            \Cake\Core\Configure::delete('Mdu.revocation.radclientPath');
+        }
+    }
 }
 
 class FakeEnforcementExecutor implements MduSessionEnforcementInterface
