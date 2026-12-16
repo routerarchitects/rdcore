@@ -1709,16 +1709,6 @@ class MduPpskService
         return (string)$value;
     }
 
-    private function decodeJson(?string $raw): ?array
-    {
-        if ($raw === null || $raw === '') {
-            return null;
-        }
-        $decoded = json_decode($raw, true);
-
-        return is_array($decoded) ? $decoded : null;
-    }
-
     private function errorResult(int $status, string $errorCode, string $message): array
     {
         return [

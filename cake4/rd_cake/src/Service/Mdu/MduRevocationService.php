@@ -866,9 +866,6 @@ class MduRevocationService
             return false;
         }
 
-        $hadRetryableFailure = false;
-        $hadPermanentFailure = false;
-        $hadWaiting = false;
         $lastError = null;
 
         foreach ($initRes['result']['targetIds'] as $targetId) {
@@ -889,17 +886,9 @@ class MduRevocationService
                 return false;
             }
             if ($outcome['status'] === 'budget_exhausted') {
-                $hadWaiting = true;
                 break;
             }
-            if ($outcome['status'] === 'permanent_fail') {
-                $hadPermanentFailure = true;
-                $lastError = $outcome['error'] ?? $lastError;
-            } elseif ($outcome['status'] === 'retryable_fail') {
-                $hadRetryableFailure = true;
-                $lastError = $outcome['error'] ?? $lastError;
-            } elseif ($outcome['status'] === 'waiting') {
-                $hadWaiting = true;
+            if (in_array($outcome['status'], ['permanent_fail', 'retryable_fail', 'waiting'], true)) {
                 $lastError = $outcome['error'] ?? $lastError;
             }
         }
@@ -912,15 +901,9 @@ class MduRevocationService
             function ($conn, $lockedOp, FrozenTime $now) use (
                 $revTable,
                 $targetsTable,
-                $hadPermanentFailure,
-                $hadRetryableFailure,
-                $hadWaiting,
                 $lastError
             ): void {
-                $newlyDiscovered = $this->targetDiscovery->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
-                if ($newlyDiscovered > 0) {
-                    $hadWaiting = true;
-                }
+                $this->targetDiscovery->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
 
                 $allTargets = $targetsTable->find()
                     ->where(['revocation_operation_id' => $lockedOp->operation_id])
@@ -1481,49 +1464,6 @@ class MduRevocationService
         }
 
         return ['status' => 'ok'];
-    }
-
-    private function handleAcknowledgedTarget(
-        string $operationId,
-        string $workerId,
-        int $claimGen,
-        int $targetId,
-        $targetsTable,
-        string $reason,
-        int $expectedRevision
-    ): array {
-        $waitSave = $this->executeWithValidClaim(
-            $operationId,
-            $workerId,
-            $claimGen,
-            static function ($conn, $lockedOp) use ($targetsTable, $targetId, $reason, $expectedRevision): string {
-                $freshTarget = $targetsTable->find()
-                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                    ->epilog('FOR UPDATE')
-                    ->first();
-                if (!$freshTarget) {
-                    return 'skipped';
-                }
-                if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
-                    return 'evidence_revision_mismatch';
-                }
-                if ($freshTarget->status === MduLifecycleStates::TARGET_DISCONNECT_SENT && !(bool)$freshTarget->evidence_invalidated) {
-                    $freshTarget->last_error = $reason;
-                    $targetsTable->saveOrFail($freshTarget);
-                }
-
-                return 'waiting';
-            },
-            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
-        );
-        if (!$waitSave['claimed']) {
-            return ['status' => 'claim_lost'];
-        }
-        if ($waitSave['result'] === 'evidence_revision_mismatch') {
-            return ['status' => 'evidence_revision_mismatch'];
-        }
-
-        return ['status' => 'waiting'];
     }
 
     private function resolveTargetEndpoint(
@@ -2264,9 +2204,7 @@ class MduRevocationService
     }
 
     /**
-     * Discover affected clients solely from primary successful PPSK authentication
-     * events (`mdu_ppsk_auth_events`) while holding parent `mdu_revocation_operations`
-     * FOR UPDATE lock. Accounting records are not used to create or enrich disconnect targets.
+     * Append an error to the operation's bounded error history.
      */
     private function appendError($revOp, string $error, FrozenTime $now): void
     {
