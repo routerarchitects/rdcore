@@ -2940,37 +2940,36 @@ PERL;
 
         \Cake\Core\Configure::write('Mdu.revocation.owprovBaseUrl', 'http://127.0.0.1:19999');
         try {
+            // Restored hostapd routing for a_hosta_ / m_hosta_ operator_name.
             $epHostapd = $realExec->resolveEndpoint([
                 'nasidentifier' => 'ap-c3-unsafe',
                 'nasipaddress' => '10.90.0.1',
                 'operator_name' => 'a_hosta_1_1',
             ]);
             $this->assertFalse($epHostapd['reachable']);
-            $this->assertSame('UNSAFE_ASYNC_HOSTAPD', $epHostapd['deliveryMethod']);
-            $this->assertSame('unsafe_async_transport_excluded', $epHostapd['reason']);
+            $this->assertSame('invalid_operator_name_mapping', $epHostapd['reason']);
 
             $epOwprov = $realExec->resolveEndpoint([
                 'nasidentifier' => 'ap-c3-unsafe',
                 'nasipaddress' => '10.90.0.1',
                 'operator_name' => '',
             ]);
-            $this->assertFalse($epOwprov['reachable']);
-            $this->assertSame('UNMAPPED', $epOwprov['deliveryMethod']);
+            $this->assertTrue($epOwprov['reachable']);
+            $this->assertSame('OWPROV_DISCONNECT', $epOwprov['deliveryMethod']);
+            $this->assertSame('ap-c3-unsafe', $epOwprov['details']['nasidentifier']);
         } finally {
             \Cake\Core\Configure::delete('Mdu.revocation.owprovBaseUrl');
         }
 
-        // Dispatch level rejects non-RADIUS_COA methods permanently.
-        foreach (['APDESK_HOSTAPD', 'MESHDESK_HOSTAPD', 'OWPROV_DISCONNECT'] as $unsafeMethod) {
-            $blockedDispatch = $realExec->dispatchDisconnect(
-                ['username' => 'u@mdu'],
-                ['reachable' => true, 'deliveryMethod' => $unsafeMethod, 'endpoint' => 'http://127.0.0.1']
-            );
-            $this->assertFalse($blockedDispatch['dispatched']);
-            $this->assertFalse($blockedDispatch['ack']);
-            $this->assertFalse($blockedDispatch['retryable']);
-            $this->assertSame('unsupported_or_unsafe_delivery_method', $blockedDispatch['outcome']);
-        }
+        // Dispatch level rejects unknown/unsupported delivery methods permanently.
+        $blockedDispatch = $realExec->dispatchDisconnect(
+            ['username' => 'u@mdu'],
+            ['reachable' => true, 'deliveryMethod' => 'UNKNOWN_METHOD', 'endpoint' => 'http://127.0.0.1']
+        );
+        $this->assertFalse($blockedDispatch['dispatched']);
+        $this->assertFalse($blockedDispatch['ack']);
+        $this->assertFalse($blockedDispatch['retryable']);
+        $this->assertSame('unsupported_or_unsafe_delivery_method', $blockedDispatch['outcome']);
 
         // 2. NAK with Error-Cause -> ack=false, outcome=nak_received, retryable=false, target FAILED (no automatic retry),
         //    while mandatory revocation completes and fresh provisioning succeeds.
@@ -3035,6 +3034,131 @@ PERL;
             \Cake\Core\Configure::delete('Mdu.revocation.radclientPath');
             @unlink($fakeRadclient);
             @rmdir($tmpDir);
+        }
+    }
+
+    public function testOwprovSharedNatRoutingAndApiAcceptedHandoff(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $dcTable = TableRegistry::getTableLocator()->get('DynamicClients');
+        $dcSettingsTable = TableRegistry::getTableLocator()->get('DynamicClientSettings');
+        $realExec = new \App\Service\Mdu\RadiusDisconnectExecutor();
+
+        // 1. Two APs sharing a property NAT IP (10.95.0.1) without explicit per-AP coa_secret -> OWPROV_DISCONNECT
+        //    with distinct logical NAS-Identifiers.
+        foreach (['ap-nat-1', 'ap-nat-2'] as $apIdent) {
+            $dcTable->saveOrFail($dcTable->newEntity([
+                'name' => 'dc-' . $apIdent,
+                'nasidentifier' => $apIdent,
+                'calledstationid' => '',
+                'type' => 'private_psk',
+                'active' => 1,
+                'available_to_siblings' => 1,
+                'data_limit_active' => 0,
+                'daily_data_limit_active' => 0,
+                'default_vlan' => 0,
+                'default_key' => '',
+            ]));
+        }
+
+        // 2. Explicit per-AP coa_secret + coa_ip -> prefers direct RADIUS_COA even when owprovBaseUrl is configured.
+        $dcDirect = $dcTable->saveOrFail($dcTable->newEntity([
+            'name' => 'dc-direct-coa',
+            'nasidentifier' => 'ap-direct-coa',
+            'calledstationid' => '',
+            'type' => 'private_psk',
+            'active' => 1,
+            'available_to_siblings' => 1,
+            'data_limit_active' => 0,
+            'daily_data_limit_active' => 0,
+            'default_vlan' => 0,
+            'default_key' => '',
+        ]));
+        $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
+            'dynamic_client_id' => (int)$dcDirect->id,
+            'name' => 'coa_secret',
+            'value' => 'directSecret123',
+        ]));
+        $dcSettingsTable->saveOrFail($dcSettingsTable->newEntity([
+            'dynamic_client_id' => (int)$dcDirect->id,
+            'name' => 'coa_ip',
+            'value' => '10.95.0.50',
+        ]));
+
+        \Cake\Core\Configure::write('Mdu.revocation.owprovBaseUrl', 'http://127.0.0.1:19998');
+        try {
+            $ep1 = $realExec->resolveEndpoint(['nasidentifier' => 'ap-nat-1', 'nasipaddress' => '10.95.0.1', 'operator_name' => '']);
+            $ep2 = $realExec->resolveEndpoint(['nasidentifier' => 'ap-nat-2', 'nasipaddress' => '10.95.0.1', 'operator_name' => '']);
+            $this->assertSame('OWPROV_DISCONNECT', $ep1['deliveryMethod']);
+            $this->assertSame('ap-nat-1', $ep1['details']['nasidentifier']);
+            $this->assertSame('OWPROV_DISCONNECT', $ep2['deliveryMethod']);
+            $this->assertSame('ap-nat-2', $ep2['details']['nasidentifier']);
+
+            $epDirect = $realExec->resolveEndpoint(['nasidentifier' => 'ap-direct-coa', 'nasipaddress' => '10.95.0.50', 'operator_name' => '']);
+            $this->assertTrue($epDirect['reachable']);
+            $this->assertSame('RADIUS_COA', $epDirect['deliveryMethod']);
+            $this->assertSame('10.95.0.50:3799', $epDirect['endpoint']);
+
+            // 3. OWPROV apiAccepted handoff -> TARGET_DISCONNECT_SENT with disconnect_ack=0,
+            //    evidence_json.outcome='http_accepted_unacknowledged', and no duplicate requests on subsequent passes.
+            $occNat = 'occ-nat-owprov';
+            $pNat = $ppskSvc->ensureActive($this->ensurePayload('OP-NAT-1', $occNat, 1, 'nat_user@rev-prop', 'NatSecret1'));
+            $this->recordAuthEvent((string)$pNat['body']['credentialRef'], $occNat, 'nat_user@rev-prop', 'AA-95-00-00-00-01', 'ap-nat-1', '10.95.0.1');
+            $this->recordAuthEvent((string)$pNat['body']['credentialRef'], $occNat, 'nat_user@rev-prop', 'AA-95-00-00-00-02', 'ap-nat-2', '10.95.0.1');
+
+            $owprovStub = new class extends FakeEnforcementExecutor {
+                public array $dispatchedTargets = [];
+                public function resolveEndpoint(array $target): array
+                {
+                    return [
+                        'reachable' => true,
+                        'deliveryMethod' => 'OWPROV_DISCONNECT',
+                        'endpoint' => 'http://127.0.0.1:19998',
+                        'details' => ['nasidentifier' => $target['nasidentifier'] ?? ''],
+                    ];
+                }
+                public function dispatchDisconnect(array $target, array $endpoint): array
+                {
+                    $this->dispatchedTargets[] = $target;
+
+                    return [
+                        'dispatched' => true,
+                        'apiAccepted' => true,
+                        'ack' => false,
+                        'outcome' => 'http_accepted_unacknowledged',
+                        'retryable' => false,
+                        'error' => null,
+                    ];
+                }
+            };
+
+            $revSvc = new MduRevocationService($owprovStub);
+            $revSvc->initiateRevocation([
+                'operationId' => 'REV-NAT-1',
+                'occupancyId' => $occNat,
+                'accessGeneration' => 2,
+                'scope' => 'TERMINAL_OCCUPANCY',
+            ]);
+            $res = $revSvc->processOperation('REV-NAT-1', 'w-nat-1');
+            $this->assertSame('COMPLETED', $res['aggregateStatus']);
+            $this->assertCount(2, $owprovStub->dispatchedTargets);
+
+            $targets = $targetsTable->find()->where(['revocation_operation_id' => 'REV-NAT-1'])->all()->toList();
+            $this->assertCount(2, $targets);
+            foreach ($targets as $t) {
+                $this->assertSame(MduLifecycleStates::TARGET_DISCONNECT_SENT, (string)$t->status);
+                $this->assertSame(0, (int)$t->disconnect_ack);
+                $this->assertSame(0, (int)$t->session_closed_confirmed);
+                $ev = json_decode((string)$t->evidence_json, true);
+                $this->assertSame('http_accepted_unacknowledged', $ev['outcome']);
+            }
+
+            // Subsequent cleanup pass must NOT trigger duplicate OWPROV requests.
+            $revSvc->processPendingOperations('w-nat-2', 10);
+            $this->assertCount(2, $owprovStub->dispatchedTargets);
+        } finally {
+            \Cake\Core\Configure::delete('Mdu.revocation.owprovBaseUrl');
         }
     }
 }

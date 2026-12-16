@@ -252,13 +252,13 @@ final class MduLifecycleTransitions
         $target->delivery_method = $deliveryMethod;
         $target->enforcement_endpoint = $enforcementEndpoint;
         $target->evidence_invalidated = 0;
-        $target->disconnect_ack = 1;
+        $target->disconnect_ack = !empty($dispatch['ack']) ? 1 : 0;
         $target->status = MduLifecycleStates::TARGET_DISCONNECT_SENT;
         $target->next_retry_at = null;
         $target->last_error = null;
         $evidence = $dispatch;
         if (!isset($evidence['outcome'])) {
-            $evidence['outcome'] = 'ack_received';
+            $evidence['outcome'] = !empty($dispatch['ack']) ? 'ack_received' : 'http_accepted_unacknowledged';
         }
         $target->evidence_json = json_encode($evidence);
         $targetsTable->saveOrFail($target);
