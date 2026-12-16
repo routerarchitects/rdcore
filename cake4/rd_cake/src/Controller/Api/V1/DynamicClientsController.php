@@ -14,7 +14,7 @@ use Cake\Http\Response;
  * - coaDeliveryMode: 'direct' | 'owgw_proxy'
  * - apSerial: AP serial number (required for 'owgw_proxy')
  *
- * Destination IP, port, and shared secret are reused from the associated `nas` registration.
+ * Destination IP, port, and shared secret are reused from the Cloud's single active `nas` registration.
  */
 class DynamicClientsController extends MduApiController
 {

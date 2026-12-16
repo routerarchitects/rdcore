@@ -55,11 +55,11 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             $mode = strtolower(trim((string)($settings['coa_delivery_mode'] ?? '')));
 
             if ($mode === 'direct') {
-                return $this->extractCoaEndpointFromDynamicClient($dc, $settings, $nasIp);
+                return $this->extractCoaEndpointFromDynamicClient($dc);
             }
 
             if ($mode === 'owgw_proxy') {
-                return $this->extractOwgwProxyEndpointFromDynamicClient($dc, $settings, $nasIdentifier, $nasIp);
+                return $this->extractOwgwProxyEndpointFromDynamicClient($dc, $settings, $nasIdentifier);
             }
 
             return [
@@ -266,62 +266,24 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
     }
 
     /**
-     * Resolve the authoritative active NAS record associated with the Dynamic Client.
-     * Prefers an exact Nas.nasidentifier match for the Dynamic Client, then an unambiguous
-     * nasname match, and never picks an arbitrary first record when multiple active NAS entries exist.
+     * Resolve the single active Property NAS record for the Dynamic Client's `cloud_id`.
+     * Requires exactly one active NAS record; returns UNMAPPED for missing, disabled, or ambiguous NAS.
      *
      * @return array{nas:mixed|null,reason?:string}
      */
-    private function resolveAssociatedNasForDynamicClient($dc, string $nasIp): array
+    private function resolveAssociatedNasForDynamicClient($dc): array
     {
         $cloudId = (int)($dc->cloud_id ?? 0);
         if ($cloudId <= 0) {
             return ['nas' => null, 'reason' => 'missing_dynamic_client_cloud'];
         }
 
-        $nasTable = TableRegistry::getTableLocator()->get('Nas');
-        $nasIdentifier = trim((string)($dc->nasidentifier ?? ''));
-        if ($nasIdentifier !== '') {
-            $byIdent = $nasTable->find()
-                ->where(['cloud_id' => $cloudId, 'nasidentifier' => $nasIdentifier])
-                ->all()
-                ->toList();
-            if ($byIdent !== []) {
-                $activeByIdent = array_values(array_filter($byIdent, static fn($n): bool => (int)$n->active === 1));
-                if (count($activeByIdent) === 1) {
-                    return ['nas' => $activeByIdent[0]];
-                }
-                if (count($activeByIdent) > 1) {
-                    return ['nas' => null, 'reason' => 'ambiguous_nas_for_dynamic_client'];
-                }
-
-                return ['nas' => null, 'reason' => 'nas_disabled'];
-            }
-        }
-
-        if ($nasIp !== '') {
-            $byIp = $nasTable->find()
-                ->where(['cloud_id' => $cloudId, 'nasname' => $nasIp])
-                ->all()
-                ->toList();
-            if ($byIp !== []) {
-                $activeByIp = array_values(array_filter($byIp, static fn($n): bool => (int)$n->active === 1));
-                if (count($activeByIp) === 1) {
-                    return ['nas' => $activeByIp[0]];
-                }
-                if (count($activeByIp) > 1) {
-                    return ['nas' => null, 'reason' => 'ambiguous_nas_for_ip'];
-                }
-
-                return ['nas' => null, 'reason' => 'nas_disabled'];
-            }
-        }
-
-        $cloudNas = $nasTable->find()
+        $cloudNas = TableRegistry::getTableLocator()->get('Nas')->find()
             ->where(['cloud_id' => $cloudId])
             ->order(['id' => 'ASC'])
             ->all()
             ->toList();
+
         $activeCloudNas = array_values(array_filter($cloudNas, static fn($n): bool => (int)$n->active === 1));
         if (count($activeCloudNas) === 1) {
             return ['nas' => $activeCloudNas[0]];
@@ -347,9 +309,9 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         return ['secret' => $nasSecret];
     }
 
-    private function extractCoaEndpointFromDynamicClient($dc, array $settings, string $nasIp): array
+    private function extractCoaEndpointFromDynamicClient($dc): array
     {
-        $nasRes = $this->resolveAssociatedNasForDynamicClient($dc, $nasIp);
+        $nasRes = $this->resolveAssociatedNasForDynamicClient($dc);
         $nas = $nasRes['nas'];
         if ($nas === null) {
             return [
@@ -357,17 +319,6 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
                 'deliveryMethod' => 'UNMAPPED',
                 'endpoint' => (string)$dc->nasidentifier,
                 'reason' => $nasRes['reason'] ?? 'missing_nas_for_cloud',
-            ];
-        }
-
-        // Direct delivery requires an authoritative per-AP NAS association (nas.nasidentifier matching
-        // the Dynamic Client) so a shared Property NAT IP is never mistaken for an individual AP.
-        if (trim((string)($nas->nasidentifier ?? '')) !== trim((string)$dc->nasidentifier)) {
-            return [
-                'reachable' => false,
-                'deliveryMethod' => 'UNMAPPED',
-                'endpoint' => (string)$dc->nasidentifier,
-                'reason' => 'missing_direct_ap_nas_association',
             ];
         }
 
@@ -406,7 +357,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         ];
     }
 
-    private function extractOwgwProxyEndpointFromDynamicClient($dc, array $settings, string $nasIdentifier, string $nasIp): array
+    private function extractOwgwProxyEndpointFromDynamicClient($dc, array $settings, string $nasIdentifier): array
     {
         $apSerial = strtolower(trim((string)($settings['ap_serial'] ?? '')));
         if ($apSerial === '') {
@@ -418,13 +369,13 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             ];
         }
 
-        $nasRes = $this->resolveAssociatedNasForDynamicClient($dc, $nasIp);
+        $nasRes = $this->resolveAssociatedNasForDynamicClient($dc);
         $nas = $nasRes['nas'];
         if ($nas === null) {
             return [
                 'reachable' => false,
                 'deliveryMethod' => 'UNMAPPED',
-                'endpoint' => $nasIp !== '' ? $nasIp : $nasIdentifier,
+                'endpoint' => $nasIdentifier,
                 'reason' => $nasRes['reason'] ?? 'missing_nas_for_cloud',
             ];
         }

@@ -3001,11 +3001,10 @@ PERL;
             $this->assertFalse($nakDispatch['retryable']);
 
             $nasTable = TableRegistry::getTableLocator()->get('Nas');
-            $nasTable->saveOrFail($nasTable->newEntity([
+            $nakNas = $nasTable->saveOrFail($nasTable->newEntity([
                 'cloud_id' => 902,
                 'nasname' => '10.90.0.2',
                 'shortname' => 'ap-c3-nak',
-                'nasidentifier' => 'ap-c3-nak',
                 'type' => 'other',
                 'secret' => 'testing123',
                 'coa_port' => 3799,
@@ -3109,12 +3108,11 @@ PERL;
             }
         }
 
-        // 2. Direct AP configured with coa_delivery_mode=direct and authoritative per-AP NAS -> RADIUS_COA.
-        $nasTable->saveOrFail($nasTable->newEntity([
+        // 2. Direct AP configured with coa_delivery_mode=direct and single Cloud NAS (without populating nas.nasidentifier) -> RADIUS_COA.
+        $directNas = $nasTable->saveOrFail($nasTable->newEntity([
             'cloud_id' => 911,
             'nasname' => '10.20.0.15',
             'shortname' => 'prop-911',
-            'nasidentifier' => 'ap-direct-coa',
             'secret' => 'directSecret123',
             'type' => 'other',
             'coa_port' => 3799,
@@ -3140,7 +3138,7 @@ PERL;
             'value' => 'direct',
         ]));
 
-        // 2a. No fallback to last_contact_ip, legacy coa_ip, or legacy coa_secret when authoritative NAS is missing.
+        // 2a. Missing NAS in Cloud -> UNMAPPED (no fallback to last_contact_ip, legacy coa_ip, or legacy coa_secret).
         $dcNoNas = $dcTable->saveOrFail($dcTable->newEntity([
             'cloud_id' => 912,
             'name' => 'dc-direct-no-nas',
@@ -3207,8 +3205,7 @@ PERL;
         $this->assertSame('10.10.0.21:3799', $epRotated['endpoint']);
         $this->assertSame('rotatedOwgwSecret', $epRotated['secret']);
 
-        // 2c. Ambiguous NAS (multiple active NAS in same cloud without matching nasIp) -> UNMAPPED;
-        //     Cross-cloud mismatch -> UNMAPPED; no global DynamicClients.shared_secret fallback for MDU.
+        // 2c. Ambiguous NAS (multiple active NAS in Cloud) -> UNMAPPED; disabled NAS -> UNMAPPED; cross-cloud -> UNMAPPED.
         \Cake\Core\Configure::write('DynamicClients.shared_secret', 'globalFallbackShouldNotBeUsed');
         try {
             $crossCloud = $realExec->resolveEndpoint(['occupancy_id' => 'occ-nat', 'cloud_id' => 999, 'nasidentifier' => 'ap-nat-1']);
@@ -3216,6 +3213,7 @@ PERL;
             $this->assertSame('UNMAPPED', $crossCloud['deliveryMethod']);
             $this->assertSame('dynamic_client_cloud_mismatch', $crossCloud['reason']);
 
+            // Multiple active NAS in same Cloud -> UNMAPPED (never selects an arbitrary NAS)
             $extraNas = $nasTable->saveOrFail($nasTable->newEntity([
                 'cloud_id' => 910,
                 'nasname' => '10.10.0.22',
@@ -3339,11 +3337,10 @@ PERL;
         $realExec = new \App\Service\Mdu\RadiusDisconnectExecutor();
 
         $nasTable = TableRegistry::getTableLocator()->get('Nas');
-        $nasTable->saveOrFail($nasTable->newEntity([
+        $localFailNas = $nasTable->saveOrFail($nasTable->newEntity([
             'cloud_id' => 903,
             'nasname' => '10.96.0.1',
             'shortname' => 'ap-c4-local-fail',
-            'nasidentifier' => 'ap-c4-local-fail',
             'type' => 'other',
             'secret' => 'testing123',
             'coa_port' => 3799,
