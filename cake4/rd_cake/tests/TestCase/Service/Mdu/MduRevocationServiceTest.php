@@ -3570,6 +3570,106 @@ PERL;
         // Unrelated REV-F44-OTHER still completed in the same batch!
         $otherRow = $revTable->find()->where(['operation_id' => 'REV-F44-OTHER'])->firstOrFail();
         $this->assertSame('COMPLETED', (string)$otherRow->aggregate_status);
+
+        // 5. Repeated exceptions from verifyEnforcement, resolveEndpoint, and dispatchDisconnect AFTER target rows exist:
+        //    - No retry before cleanup_next_retry_at (even via direct call or expired lease).
+        //    - Retry occurs when due.
+        //    - Stops permanently at cleanup_status = FAILED when max_retries exhausted, even with PENDING target rows.
+        $occ5 = 'occ-f44-ex';
+        $p5 = $ppskSvc->ensureActive($this->ensurePayload('OP-F44-5', $occ5, 1, 'f44_5@rev-prop', 'F44Secret5'));
+        $this->recordAuthEvent((string)$p5['body']['credentialRef'], $occ5, 'f44_5@rev-prop', 'AA-44-00-00-00-05', 'ap-f44-5', '10.44.0.5');
+
+        $exSvcInit = new MduRevocationService($okExec);
+        $exSvcInit->initiateRevocation([
+            'operationId' => 'REV-F44-EX',
+            'occupancyId' => $occ5,
+            'accessGeneration' => 1,
+            'scope' => 'CORRECTIVE_CREDENTIAL',
+            'targetOperationId' => 'OP-F44-5',
+        ]);
+        $exSvcInit->processOperation('REV-F44-EX', 'w-f44-5');
+        $conn = ConnectionManager::get('default');
+        $conn->execute("UPDATE mdu_revocation_operations SET max_retries = 3 WHERE operation_id = 'REV-F44-EX'");
+
+        $stageExec = new class extends FakeEnforcementExecutor {
+            public int $stage = 0;
+            public int $invocations = 0;
+            public function verifyEnforcement(array $target): array
+            {
+                $this->invocations++;
+                if ($this->stage === 1) {
+                    throw new \RuntimeException('verify_boom');
+                }
+                return parent::verifyEnforcement($target);
+            }
+            public function resolveEndpoint(array $target): array
+            {
+                if ($this->stage === 2) {
+                    throw new \RuntimeException('resolve_boom');
+                }
+                return parent::resolveEndpoint($target);
+            }
+            public function dispatchDisconnect(array $target, array $endpoint): array
+            {
+                if ($this->stage === 3) {
+                    throw new \RuntimeException('dispatch_boom');
+                }
+                return parent::dispatchDisconnect($target, $endpoint);
+            }
+        };
+        $exSvc = new MduRevocationService($stageExec);
+
+        // Attempt 1: verifyEnforcement throws AFTER target row is created -> RETRY_PENDING (retry_count=1)
+        $stageExec->stage = 1;
+        $exSvc->processPendingOperations('w-f44-ex-1', 10);
+        $this->assertSame(1, $targetsTable->find()->where(['revocation_operation_id' => 'REV-F44-EX', 'status' => 'PENDING'])->count());
+        $exRow1 = $revTable->find()->where(['operation_id' => 'REV-F44-EX'])->firstOrFail();
+        $this->assertSame('RETRY_PENDING', (string)$exRow1->cleanup_status);
+        $this->assertSame(1, (int)$exRow1->cleanup_retry_count);
+        $this->assertNotNull($exRow1->cleanup_next_retry_at);
+
+        // Before cleanup_next_retry_at (even with expired lease), neither processPendingOperations nor direct call retries!
+        $conn->execute("UPDATE mdu_revocation_operations SET worker_id = 'stale-w', lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 SECOND) WHERE operation_id = 'REV-F44-EX'");
+        $prevInv = $stageExec->invocations;
+        $exSvc->processPendingOperations('w-f44-ex-early', 10);
+        $directEarly = $exSvc->processPendingCleanupOperation('REV-F44-EX', 'w-f44-ex-direct');
+        $this->assertFalse($directEarly['claimed']);
+        $this->assertSame($prevInv, $stageExec->invocations);
+
+        // Attempt 2 (when due): resolveEndpoint throws -> RETRY_PENDING (retry_count=2)
+        $stageExec->stage = 2;
+        $conn->execute("UPDATE mdu_revocation_operations SET cleanup_next_retry_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE operation_id = 'REV-F44-EX'");
+        $exSvc->processPendingOperations('w-f44-ex-2', 10);
+        $exRow2 = $revTable->find()->where(['operation_id' => 'REV-F44-EX'])->firstOrFail();
+        $this->assertSame('RETRY_PENDING', (string)$exRow2->cleanup_status);
+        $this->assertSame(2, (int)$exRow2->cleanup_retry_count);
+
+        // Attempt 3 (when due): dispatchDisconnect throws -> max_retries=3 exhausted -> cleanup_status=FAILED
+        $stageExec->stage = 3;
+        $conn->execute("UPDATE mdu_revocation_operations SET cleanup_next_retry_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE operation_id = 'REV-F44-EX'");
+        $exSvc->processPendingOperations('w-f44-ex-3', 10);
+        $exRow3 = $revTable->find()->where(['operation_id' => 'REV-F44-EX'])->firstOrFail();
+        $this->assertSame('FAILED', (string)$exRow3->cleanup_status);
+        $this->assertSame(3, (int)$exRow3->cleanup_retry_count);
+        $this->assertNull($exRow3->cleanup_next_retry_at);
+        // Mandatory status remains COMPLETED / SUCCEEDED / evidence_valid=1!
+        $this->assertSame('COMPLETED', (string)$exRow3->phase);
+        $this->assertSame('SUCCEEDED', (string)$exRow3->execution_status);
+        $this->assertSame('COMPLETED', (string)$exRow3->aggregate_status);
+        $this->assertTrue((bool)$exRow3->evidence_valid);
+
+        // After cleanup_status = FAILED, neither processPendingOperations nor direct call nor expired lease restarts retries,
+        // even though the target row is still PENDING!
+        $conn->execute("UPDATE mdu_revocation_operations SET worker_id = 'stale-w2', lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 SECOND) WHERE operation_id = 'REV-F44-EX'");
+        $invAfterFail = $stageExec->invocations;
+        $exSvc->processPendingOperations('w-f44-ex-after', 10);
+        $directAfterFail = $exSvc->processPendingCleanupOperation('REV-F44-EX', 'w-f44-ex-direct2');
+        $this->assertFalse($directAfterFail['claimed']);
+        $this->assertSame($invAfterFail, $stageExec->invocations);
+
+        // Subsequent authorized provisioning remains unaffected.
+        $freshAfterEx = $ppskSvc->ensureActive($this->ensurePayload('OP-F44-5-NEW', $occ5, 1, 'f44_5_new@rev-prop', 'F44Secret5New'));
+        $this->assertSame(201, $freshAfterEx['status']);
     }
 }
 

@@ -88,10 +88,16 @@ class MduRevocationWorker
                  WHERE r.phase = 'COMPLETED'
                    AND r.aggregate_status = 'COMPLETED'
                    AND (r.worker_id IS NULL OR r.lease_expires_at <= ?)
+                   AND r.cleanup_status != 'FAILED'
                    AND (
-                       (r.cleanup_status IN ('PENDING', 'RETRY_PENDING') AND (r.cleanup_next_retry_at IS NULL OR r.cleanup_next_retry_at <= ?))
-                       OR (r.cleanup_status IN ('PENDING', 'RETRY_PENDING') AND r.worker_id IS NOT NULL AND r.lease_expires_at <= ?)
-                       OR (t.id IS NOT NULL AND t.status IN ('PENDING', 'WAITING_OFFLINE') AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?))
+                       (r.cleanup_status = 'RETRY_PENDING' AND (r.cleanup_next_retry_at IS NULL OR r.cleanup_next_retry_at <= ?))
+                       OR (
+                           r.cleanup_status IN ('PENDING', 'NOT_REQUIRED')
+                           AND (
+                               (r.cleanup_status = 'PENDING' AND (r.cleanup_next_retry_at IS NULL OR r.cleanup_next_retry_at <= ?))
+                               OR (t.id IS NOT NULL AND t.status IN ('PENDING', 'WAITING_OFFLINE') AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?))
+                           )
+                       )
                    )
                  ORDER BY r.id ASC
                  LIMIT " . (int)$remainingBudget,
@@ -133,6 +139,7 @@ class MduRevocationWorker
         $now = $this->clock->now($conn);
         $leaseUntil = $now->addSeconds($leaseSeconds);
 
+        $nowStr = $now->format('Y-m-d H:i:s.u');
         $affected = $conn->execute(
             "UPDATE mdu_revocation_operations
              SET worker_id = ?,
@@ -142,13 +149,20 @@ class MduRevocationWorker
              WHERE operation_id = ?
                AND phase = 'COMPLETED'
                AND aggregate_status = 'COMPLETED'
+               AND cleanup_status != 'FAILED'
+               AND (
+                   cleanup_status != 'RETRY_PENDING'
+                   OR cleanup_next_retry_at IS NULL
+                   OR cleanup_next_retry_at <= ?
+               )
                AND (worker_id IS NULL OR lease_expires_at <= ?)",
             [
                 $workerId,
                 $leaseUntil->format('Y-m-d H:i:s.u'),
-                $now->format('Y-m-d H:i:s.u'),
+                $nowStr,
                 $operationId,
-                $now->format('Y-m-d H:i:s.u'),
+                $nowStr,
+                $nowStr,
             ]
         )->rowCount();
 
