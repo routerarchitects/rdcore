@@ -452,7 +452,164 @@ class MduRevocationService
             $results[] = $this->processOperation((string)$candidate->operation_id, $workerId);
         }
 
+        $remainingBudget = max(0, $limit - count($results));
+        if ($remainingBudget > 0) {
+            $cleanupOpIds = $conn->execute(
+                "SELECT DISTINCT r.operation_id
+                 FROM mdu_revocation_operations r
+                 INNER JOIN mdu_revocation_targets t ON t.revocation_operation_id = r.operation_id
+                 WHERE r.phase = 'COMPLETED'
+                   AND r.aggregate_status = 'COMPLETED'
+                   AND (r.worker_id IS NULL OR r.lease_expires_at <= ?)
+                   AND t.status IN ('PENDING', 'WAITING_OFFLINE')
+                   AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?)
+                 ORDER BY r.id ASC
+                 LIMIT " . (int)$remainingBudget,
+                [$now->format('Y-m-d H:i:s.u'), $now->format('Y-m-d H:i:s.u')]
+            )->fetchAll('assoc');
+
+            foreach ($cleanupOpIds as $row) {
+                $results[] = $this->processPendingCleanupOperation((string)$row['operation_id'], $workerId);
+            }
+        }
+
         return $results;
+    }
+
+    /**
+     * Execute an independent best-effort Wi-Fi cleanup pass for an already-completed
+     * mandatory revocation without reopening its COMPLETED phase/aggregate_status.
+     */
+    public function processPendingCleanupOperation(string $operationId, string $workerId): array
+    {
+        /** @var Connection $conn */
+        $conn = ConnectionManager::get('default');
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $leaseSeconds = max(5, (int)Configure::read('Mdu.revocation.leaseSeconds', 60));
+        $now = $this->clock->now($conn);
+        $leaseUntil = $now->addSeconds($leaseSeconds);
+
+        $affected = $conn->execute(
+            "UPDATE mdu_revocation_operations
+             SET worker_id = ?,
+                 lease_expires_at = ?,
+                 claim_generation = claim_generation + 1,
+                 modified = ?
+             WHERE operation_id = ?
+               AND phase = 'COMPLETED'
+               AND aggregate_status = 'COMPLETED'
+               AND (worker_id IS NULL OR lease_expires_at <= ?)",
+            [
+                $workerId,
+                $leaseUntil->format('Y-m-d H:i:s.u'),
+                $now->format('Y-m-d H:i:s.u'),
+                $operationId,
+                $now->format('Y-m-d H:i:s.u'),
+            ]
+        )->rowCount();
+
+        if ($affected === 0) {
+            return ['operationId' => $operationId, 'claimed' => false];
+        }
+
+        $claim = $revTable->find()->where(['operation_id' => $operationId, 'worker_id' => $workerId])->first();
+        if (!$claim) {
+            return ['operationId' => $operationId, 'claimed' => false];
+        }
+        $claimGen = (int)$claim->claim_generation;
+
+        $maxRenewals = max(0, (int)Configure::read('Mdu.revocation.maxLeaseRenewals', 10));
+        $minRemainingSeconds = max(1, (int)Configure::read('Mdu.revocation.minLeaseRemainingSeconds', min(10, intdiv($leaseSeconds, 2))));
+        $maxPassSeconds = max(10, (int)Configure::read('Mdu.revocation.maxPassSeconds', $leaseSeconds * 4));
+        $passStartedAt = time();
+        $renewalsUsed = 0;
+
+        $initRes = $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable): array {
+                $this->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
+                $targetIds = $targetsTable->find()
+                    ->select(['id'])
+                    ->where([
+                        'revocation_operation_id' => $lockedOp->operation_id,
+                        'status IN' => [MduLifecycleStates::TARGET_PENDING, MduLifecycleStates::TARGET_WAITING_OFFLINE],
+                        'OR' => [
+                            ['next_retry_at IS' => null],
+                            ['next_retry_at <=' => $now],
+                        ],
+                    ])
+                    ->order(['id' => 'ASC'])
+                    ->all()
+                    ->extract('id')
+                    ->toList();
+
+                return ['targetIds' => array_map('intval', $targetIds)];
+            },
+            'COMPLETED'
+        );
+
+        if (!$initRes['claimed']) {
+            return ['operationId' => $operationId, 'claimed' => false];
+        }
+
+        foreach ($initRes['result']['targetIds'] as $targetId) {
+            $outcome = $this->reconcileSingleTarget(
+                $operationId,
+                $workerId,
+                $claimGen,
+                $targetId,
+                $leaseSeconds,
+                $minRemainingSeconds,
+                $maxRenewals,
+                $maxPassSeconds,
+                $passStartedAt,
+                $renewalsUsed
+            );
+            if ($outcome['status'] === 'claim_lost') {
+                return ['operationId' => $operationId, 'claimed' => true, 'status' => 'claim_lost'];
+            }
+            if ($outcome['status'] === 'budget_exhausted') {
+                break;
+            }
+        }
+
+        $this->executeWithValidClaim(
+            $operationId,
+            $workerId,
+            $claimGen,
+            function ($conn, $lockedOp) use ($revTable, $targetsTable): void {
+                $allTargets = $targetsTable->find()
+                    ->where(['revocation_operation_id' => $lockedOp->operation_id])
+                    ->epilog('FOR UPDATE')
+                    ->all()
+                    ->toList();
+                $confirmedTargets = 0;
+                foreach ($allTargets as $t) {
+                    if ($t->status === 'CONFIRMED' && !(bool)$t->evidence_invalidated) {
+                        $confirmedTargets++;
+                    }
+                }
+                $lockedOp->sessions_discovered_count = count($allTargets);
+                $lockedOp->sessions_confirmed_count = $confirmedTargets;
+                $lockedOp->worker_id = null;
+                $lockedOp->lease_expires_at = null;
+                $revTable->saveOrFail($lockedOp);
+            },
+            'COMPLETED'
+        );
+
+        $final = $revTable->find()->where(['operation_id' => $operationId])->first();
+
+        return [
+            'operationId' => $operationId,
+            'claimed' => true,
+            'phase' => $final ? $final->phase : null,
+            'executionStatus' => $final ? $final->execution_status : null,
+            'aggregateStatus' => $final ? $final->aggregate_status : null,
+        ];
     }
 
     /**
@@ -1033,20 +1190,9 @@ class MduRevocationService
 
                 $totalTargets = count($allTargets);
                 $confirmedTargets = 0;
-                $dispatchedOrConfirmedTargets = 0;
-                $persistedFailed = false;
-                $persistedWaiting = false;
                 foreach ($allTargets as $t) {
                     if ($t->status === 'CONFIRMED' && !(bool)$t->evidence_invalidated) {
                         $confirmedTargets++;
-                        $dispatchedOrConfirmedTargets++;
-                    } elseif ($t->status === 'DISCONNECT_SENT' && !(bool)$t->evidence_invalidated) {
-                        $dispatchedOrConfirmedTargets++;
-                    } elseif ($t->status === 'FAILED') {
-                        $persistedFailed = true;
-                        $lastError = $lastError ?? $t->last_error;
-                    } elseif ($t->status === 'WAITING_OFFLINE' || (bool)$t->evidence_invalidated) {
-                        $persistedWaiting = true;
                     }
                 }
 
@@ -1059,75 +1205,38 @@ class MduRevocationService
                 $lockedOp->worker_id = null;
                 $lockedOp->lease_expires_at = null;
 
-                if ($hadPermanentFailure || $persistedFailed) {
-                    $this->transitions->transitionRevocationToFailed(
+                // Mandatory revocation completion is decoupled from best-effort Wi-Fi disconnect/cleanup outcomes.
+                // Zero-target corrective revocation still requires verified unused-credential or absence proof (Finding 28).
+                $zeroTargetCorrective = $totalTargets === 0
+                    && (string)$lockedOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE;
+                $unusedProven = $zeroTargetCorrective
+                    ? $this->isCorrectiveCredentialProvenUnusedLocked($conn, $lockedOp)
+                    : false;
+                $absenceProven = $zeroTargetCorrective && !$unusedProven
+                    ? $this->isCorrectiveCredentialProvenAbsentLocked($conn, $lockedOp)
+                    : false;
+                $zeroTargetCompletionVerified = $unusedProven || $absenceProven;
+
+                if ($zeroTargetCorrective && !$zeroTargetCompletionVerified) {
+                    $waitSeconds = max(1, (int)Configure::read('Mdu.revocation.waitingReconcileSeconds', 15));
+                    $effectiveError = $lastError ?? 'no_auth_or_accounting_records_unconfirmed_absence';
+                    $this->transitions->transitionRevocationToWaiting(
                         $revTable,
                         $lockedOp,
-                        $lastError ?? 'Permanent enforcement failure.',
+                        $now->addSeconds($waitSeconds),
+                        $effectiveError,
                         $now,
                         $appendError
                     );
-                } elseif ($hadRetryableFailure) {
-                    $nextRetryCount = (int)$lockedOp->retry_count + 1;
-                    if ($nextRetryCount >= (int)$lockedOp->max_retries) {
-                        $lockedOp->retry_count = $nextRetryCount;
-                        $this->transitions->transitionRevocationToFailed(
-                            $revTable,
-                            $lockedOp,
-                            $lastError ?? 'Automatic retry limit exhausted.',
-                            $now,
-                            $appendError
-                        );
-                    } else {
-                        $this->transitions->transitionRevocationToRetryPending(
-                            $revTable,
-                            $lockedOp,
-                            $nextRetryCount,
-                            $now->addSeconds($this->computeBackoffSeconds($nextRetryCount)),
-                            $lastError ?? 'Retryable enforcement failure.',
-                            $now,
-                            $appendError
-                        );
-                    }
                 } else {
-                    $zeroTargetCorrective = $totalTargets === 0
-                        && (string)$lockedOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE;
-                    $unusedProven = $zeroTargetCorrective
-                        ? $this->isCorrectiveCredentialProvenUnusedLocked($conn, $lockedOp)
-                        : false;
-                    $absenceProven = $zeroTargetCorrective && !$unusedProven
-                        ? $this->isCorrectiveCredentialProvenAbsentLocked($conn, $lockedOp)
-                        : false;
-                    $zeroTargetCompletionVerified = $unusedProven || $absenceProven;
-
-                    if ($hadWaiting
-                        || $persistedWaiting
-                        || $dispatchedOrConfirmedTargets < $totalTargets
-                        || ($zeroTargetCorrective && !$zeroTargetCompletionVerified)
-                    ) {
-                        $waitSeconds = max(1, (int)Configure::read('Mdu.revocation.waitingReconcileSeconds', 15));
-                        $effectiveError = $lastError;
-                        if ($effectiveError === null && $zeroTargetCorrective) {
-                            $effectiveError = 'no_auth_or_accounting_records_unconfirmed_absence';
-                        }
-                        $this->transitions->transitionRevocationToWaiting(
-                            $revTable,
-                            $lockedOp,
-                            $now->addSeconds($waitSeconds),
-                            $effectiveError,
-                            $now,
-                            $appendError
-                        );
-                    } else {
-                        $this->transitions->completeRevocation(
-                            $revTable,
-                            $lockedOp,
-                            $now,
-                            $allTargets,
-                            $unusedProven,
-                            $absenceProven
-                        );
-                    }
+                    $this->transitions->completeRevocation(
+                        $revTable,
+                        $lockedOp,
+                        $now,
+                        $allTargets,
+                        $unusedProven,
+                        $absenceProven
+                    );
                 }
             },
             'REVOKING_SESSIONS'
@@ -1473,7 +1582,7 @@ class MduRevocationService
                     'expectedRevision' => (int)$freshTarget->evidence_revision,
                 ];
             },
-            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+            [MduLifecycleStates::REVOCATION_PHASE_SESSIONS, MduLifecycleStates::REVOCATION_PHASE_COMPLETED]
         );
 
         if (!$prep['claimed']) {
@@ -1561,7 +1670,7 @@ class MduRevocationService
 
                 return 'confirmed';
             },
-            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+            [MduLifecycleStates::REVOCATION_PHASE_SESSIONS, MduLifecycleStates::REVOCATION_PHASE_COMPLETED]
         );
 
         if (!$confirmRes['claimed']) {
@@ -1590,7 +1699,7 @@ class MduRevocationService
             $operationId,
             $workerId,
             $claimGen,
-            function ($conn, $lockedOp) use ($targetsTable, $targetId, $reason, $expectedRevision): string {
+            function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable, $targetId, $reason, $expectedRevision): string {
                 $freshTarget = $targetsTable->find()
                     ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
                     ->epilog('FOR UPDATE')
@@ -1601,17 +1710,42 @@ class MduRevocationService
                 if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
                     return 'evidence_revision_mismatch';
                 }
-                $this->transitions->markTargetWaiting($targetsTable, $freshTarget, $reason);
+
+                $newAttempts = (int)$freshTarget->attempt_count + 1;
+                $maxCleanupRetries = max(1, (int)Configure::read('Mdu.revocation.maxCleanupRetries', max(1, (int)$lockedOp->max_retries)));
+                if ($newAttempts >= $maxCleanupRetries) {
+                    $this->transitions->markTargetFailed(
+                        $targetsTable,
+                        $freshTarget,
+                        'skipped_ambiguous_replacement: ' . $reason,
+                        $newAttempts
+                    );
+
+                    return 'permanent_fail';
+                }
+
+                $this->transitions->markTargetWaiting(
+                    $targetsTable,
+                    $freshTarget,
+                    $reason,
+                    null,
+                    null,
+                    $now->addSeconds($this->computeBackoffSeconds($newAttempts)),
+                    $newAttempts
+                );
 
                 return 'waiting';
             },
-            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+            [MduLifecycleStates::REVOCATION_PHASE_SESSIONS, MduLifecycleStates::REVOCATION_PHASE_COMPLETED]
         );
         if (!$waitSave['claimed']) {
             return ['status' => 'claim_lost'];
         }
         if ($waitSave['result'] === 'evidence_revision_mismatch') {
             return ['status' => 'evidence_revision_mismatch'];
+        }
+        if ($waitSave['result'] === 'permanent_fail') {
+            return ['status' => 'permanent_fail', 'error' => 'skipped_ambiguous_replacement: ' . $reason];
         }
 
         return $waitSave['result'] === 'waiting'
@@ -1685,16 +1819,21 @@ class MduRevocationService
         }
 
         $offlineReason = (string)($endpoint['reason'] ?? 'ap_offline_or_unreachable');
+        $isPermanentUnmapped = ($deliveryMethod === 'UNMAPPED')
+            || ($offlineReason === 'no_reachable_enforcement_endpoint')
+            || str_starts_with($offlineReason, 'unsupported_delivery_method_');
+
         $offlineSave = $this->executeWithValidClaim(
             $operationId,
             $workerId,
             $claimGen,
-            function ($conn, $lockedOp) use (
+            function ($conn, $lockedOp, FrozenTime $now) use (
                 $targetsTable,
                 $targetId,
                 $deliveryMethod,
                 $enforcementEndpoint,
                 $offlineReason,
+                $isPermanentUnmapped,
                 $expectedRevision
             ): string {
                 $freshTarget = $targetsTable->find()
@@ -1707,23 +1846,48 @@ class MduRevocationService
                 if ((int)$freshTarget->evidence_revision !== $expectedRevision) {
                     return 'evidence_revision_mismatch';
                 }
+
+                $newAttempts = (int)$freshTarget->attempt_count + 1;
+                $maxCleanupRetries = max(1, (int)Configure::read('Mdu.revocation.maxCleanupRetries', max(1, (int)$lockedOp->max_retries)));
+                if ($isPermanentUnmapped || $newAttempts >= $maxCleanupRetries) {
+                    $this->transitions->markTargetFailed(
+                        $targetsTable,
+                        $freshTarget,
+                        $offlineReason,
+                        $newAttempts,
+                        $deliveryMethod,
+                        $enforcementEndpoint,
+                        [
+                            'outcome' => $isPermanentUnmapped ? 'unmapped_endpoint' : 'offline_retries_exhausted',
+                            'reason' => $offlineReason,
+                        ]
+                    );
+
+                    return 'permanent_fail';
+                }
+
                 $this->transitions->markTargetWaiting(
                     $targetsTable,
                     $freshTarget,
                     $offlineReason,
                     $deliveryMethod,
-                    $enforcementEndpoint
+                    $enforcementEndpoint,
+                    $now->addSeconds($this->computeBackoffSeconds($newAttempts)),
+                    $newAttempts
                 );
 
                 return 'waiting';
             },
-            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+            [MduLifecycleStates::REVOCATION_PHASE_SESSIONS, MduLifecycleStates::REVOCATION_PHASE_COMPLETED]
         );
         if (!$offlineSave['claimed']) {
             return ['status' => 'claim_lost'];
         }
         if ($offlineSave['result'] === 'evidence_revision_mismatch') {
             return ['status' => 'evidence_revision_mismatch', 'error' => $offlineReason];
+        }
+        if ($offlineSave['result'] === 'permanent_fail') {
+            return ['status' => 'permanent_fail', 'error' => $offlineReason];
         }
 
         return $offlineSave['result'] === 'waiting'
@@ -1807,7 +1971,7 @@ class MduRevocationService
                     'expectedAttempts' => (int)$freshTarget->attempt_count,
                 ];
             },
-            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+            [MduLifecycleStates::REVOCATION_PHASE_SESSIONS, MduLifecycleStates::REVOCATION_PHASE_COMPLETED]
         );
 
         if (!$preDispatch['claimed']) {
@@ -1894,7 +2058,7 @@ class MduRevocationService
                     'expectedRevision' => (int)$freshTarget->evidence_revision,
                 ];
             },
-            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+            [MduLifecycleStates::REVOCATION_PHASE_SESSIONS, MduLifecycleStates::REVOCATION_PHASE_COMPLETED]
         );
 
         if (!$ackSave['claimed']) {
@@ -1938,7 +2102,7 @@ class MduRevocationService
 
                         return 'confirmed';
                     },
-                    MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+                    [MduLifecycleStates::REVOCATION_PHASE_SESSIONS, MduLifecycleStates::REVOCATION_PHASE_COMPLETED]
                 );
                 if (!$postConfirm['claimed']) {
                     return ['status' => 'claim_lost'];
@@ -2004,32 +2168,40 @@ class MduRevocationService
                     return 'confirmed';
                 }
 
-                if (empty($dispatch['retryable'])) {
+                $newAttempts = $expectedAttempts + 1;
+                $maxCleanupRetries = max(1, (int)Configure::read('Mdu.revocation.maxCleanupRetries', max(1, (int)$lockedOp->max_retries)));
+
+                if (empty($dispatch['retryable']) || $newAttempts >= $maxCleanupRetries) {
+                    $terminalDispatch = $dispatch;
+                    if (!empty($dispatch['retryable']) && $newAttempts >= $maxCleanupRetries) {
+                        $terminalDispatch['outcome'] = 'disconnect_retries_exhausted';
+                    }
                     $this->transitions->markTargetFailed(
                         $targetsTable,
                         $freshTarget,
                         $err,
-                        $expectedAttempts + 1,
+                        $newAttempts,
                         $deliveryMethod,
                         $enforcementEndpoint,
-                        $dispatch
+                        $terminalDispatch
                     );
 
                     return 'permanent_fail';
                 }
 
-                $freshTarget->attempt_count = $expectedAttempts + 1;
+                $freshTarget->attempt_count = $newAttempts;
                 $freshTarget->delivery_method = $deliveryMethod;
                 $freshTarget->enforcement_endpoint = $enforcementEndpoint;
                 $freshTarget->evidence_invalidated = 0;
                 $freshTarget->last_error = $err;
                 $freshTarget->evidence_json = json_encode($dispatch);
+                $freshTarget->next_retry_at = $now->addSeconds($this->computeBackoffSeconds($newAttempts));
                 $freshTarget->status = MduLifecycleStates::TARGET_PENDING;
                 $targetsTable->saveOrFail($freshTarget);
 
                 return 'retryable_fail';
             },
-            MduLifecycleStates::REVOCATION_PHASE_SESSIONS
+            [MduLifecycleStates::REVOCATION_PHASE_SESSIONS, MduLifecycleStates::REVOCATION_PHASE_COMPLETED]
         );
 
         if (!$failOrReconcileSave['claimed']) {
@@ -2774,7 +2946,10 @@ class MduRevocationService
         if (!$revOp) {
             return false;
         }
-        if ($revOp->execution_status !== MduLifecycleStates::REVOCATION_EXEC_RUNNING) {
+        $validMandatoryRunning = $revOp->execution_status === MduLifecycleStates::REVOCATION_EXEC_RUNNING;
+        $validPostCompletionCleanup = $revOp->phase === MduLifecycleStates::REVOCATION_PHASE_COMPLETED
+            && $revOp->execution_status === MduLifecycleStates::REVOCATION_EXEC_SUCCEEDED;
+        if (!$validMandatoryRunning && !$validPostCompletionCleanup) {
             return false;
         }
         if ($revOp->worker_id !== $workerId || (int)$revOp->claim_generation !== $claimGen) {

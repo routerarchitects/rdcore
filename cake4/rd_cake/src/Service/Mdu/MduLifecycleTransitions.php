@@ -154,6 +154,10 @@ final class MduLifecycleTransitions
     }
 
     /**
+     * Complete mandatory revocation once durable fence and credential disablement
+     * or verified absence are established. Best-effort disconnect/cleanup outcomes
+     * on targets are tracked independently and never block mandatory completion.
+     *
      * @param array<int,object> $lockedTargets
      */
     public function completeRevocation(
@@ -172,14 +176,6 @@ final class MduLifecycleTransitions
         }
         if (!(bool)$revOp->credential_disabled && !(bool)$revOp->credential_absent) {
             throw new LogicException('Cannot complete revocation without credential disablement or confirmed absence.');
-        }
-        foreach ($lockedTargets as $target) {
-            $tStatus = (string)$target->status;
-            $dispatchSatisfied = $tStatus === MduLifecycleStates::TARGET_CONFIRMED
-                || $tStatus === MduLifecycleStates::TARGET_DISCONNECT_SENT;
-            if (!$dispatchSatisfied || (bool)$target->evidence_invalidated) {
-                throw new LogicException('Cannot complete revocation while any target is unconfirmed, not dispatched, or invalidated.');
-            }
         }
         if ($lockedTargets === []
             && (string)$revOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE
@@ -214,6 +210,7 @@ final class MduLifecycleTransitions
         $target->isolation_verified = $isolationVerified ? 1 : 0;
         $target->evidence_invalidated = 0;
         $target->last_error = null;
+        $target->next_retry_at = null;
         $target->confirmed_at = $now;
         $target->evidence_json = json_encode($verify);
         $targetsTable->saveOrFail($target);
@@ -224,7 +221,9 @@ final class MduLifecycleTransitions
         $target,
         string $error,
         ?string $deliveryMethod = null,
-        ?string $enforcementEndpoint = null
+        ?string $enforcementEndpoint = null,
+        ?FrozenTime $nextRetryAt = null,
+        ?int $newAttemptCount = null
     ): void {
         if ($deliveryMethod !== null) {
             $target->delivery_method = $deliveryMethod;
@@ -232,6 +231,10 @@ final class MduLifecycleTransitions
         if ($enforcementEndpoint !== null) {
             $target->enforcement_endpoint = $enforcementEndpoint;
         }
+        if ($newAttemptCount !== null) {
+            $target->attempt_count = $newAttemptCount;
+        }
+        $target->next_retry_at = $nextRetryAt;
         $target->status = MduLifecycleStates::TARGET_WAITING_OFFLINE;
         $target->last_error = $error;
         $targetsTable->saveOrFail($target);
@@ -251,6 +254,7 @@ final class MduLifecycleTransitions
         $target->evidence_invalidated = 0;
         $target->disconnect_ack = !empty($dispatch['ack']) ? 1 : 0;
         $target->status = MduLifecycleStates::TARGET_DISCONNECT_SENT;
+        $target->next_retry_at = null;
         $target->last_error = !empty($dispatch['ack']) ? null : ($dispatch['error'] ?? null);
         $target->evidence_json = json_encode($dispatch);
         $targetsTable->saveOrFail($target);
@@ -279,6 +283,7 @@ final class MduLifecycleTransitions
             $target->evidence_json = json_encode($dispatch);
         }
         $target->status = MduLifecycleStates::TARGET_FAILED;
+        $target->next_retry_at = null;
         $target->last_error = $error;
         $targetsTable->saveOrFail($target);
     }
