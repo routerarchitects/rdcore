@@ -66,27 +66,49 @@ class MduRevocationWorker
 
         $results = [];
         foreach ($candidates as $candidate) {
-            $results[] = $processOperation((string)$candidate->operation_id, $workerId);
+            $opId = (string)$candidate->operation_id;
+            try {
+                $results[] = $processOperation($opId, $workerId);
+            } catch (Throwable $e) {
+                $results[] = [
+                    'operationId' => $opId,
+                    'claimed' => false,
+                    'error' => substr(preg_replace('/\s+/', ' ', $e->getMessage()) ?? 'worker_error', 0, 255),
+                ];
+            }
         }
 
         $remainingBudget = max(0, $limit - count($results));
         if ($remainingBudget > 0) {
+            $nowStr = $now->format('Y-m-d H:i:s.u');
             $cleanupOpIds = $conn->execute(
                 "SELECT DISTINCT r.operation_id
                  FROM mdu_revocation_operations r
-                 INNER JOIN mdu_revocation_targets t ON t.revocation_operation_id = r.operation_id
+                 LEFT JOIN mdu_revocation_targets t ON t.revocation_operation_id = r.operation_id
                  WHERE r.phase = 'COMPLETED'
                    AND r.aggregate_status = 'COMPLETED'
                    AND (r.worker_id IS NULL OR r.lease_expires_at <= ?)
-                   AND t.status IN ('PENDING', 'WAITING_OFFLINE')
-                   AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?)
+                   AND (
+                       (r.cleanup_status IN ('PENDING', 'RETRY_PENDING') AND (r.cleanup_next_retry_at IS NULL OR r.cleanup_next_retry_at <= ?))
+                       OR (r.cleanup_status IN ('PENDING', 'RETRY_PENDING') AND r.worker_id IS NOT NULL AND r.lease_expires_at <= ?)
+                       OR (t.id IS NOT NULL AND t.status IN ('PENDING', 'WAITING_OFFLINE') AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?))
+                   )
                  ORDER BY r.id ASC
                  LIMIT " . (int)$remainingBudget,
-                [$now->format('Y-m-d H:i:s.u'), $now->format('Y-m-d H:i:s.u')]
+                [$nowStr, $nowStr, $nowStr, $nowStr]
             )->fetchAll('assoc');
 
             foreach ($cleanupOpIds as $row) {
-                $results[] = $processPendingCleanupOperation((string)$row['operation_id'], $workerId);
+                $opId = (string)$row['operation_id'];
+                try {
+                    $results[] = $processPendingCleanupOperation($opId, $workerId);
+                } catch (Throwable $e) {
+                    $results[] = [
+                        'operationId' => $opId,
+                        'claimed' => false,
+                        'error' => substr(preg_replace('/\s+/', ' ', $e->getMessage()) ?? 'cleanup_error', 0, 255),
+                    ];
+                }
             }
         }
 
@@ -146,81 +168,136 @@ class MduRevocationWorker
         $passStartedAt = time();
         $renewalsUsed = 0;
 
-        $initRes = $this->executeWithValidClaim(
-            $operationId,
-            $workerId,
-            $claimGen,
-            function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable, $targetDiscovery): array {
-                $targetDiscovery->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
-                $targetIds = $targetsTable->find()
-                    ->select(['id'])
-                    ->where([
-                        'revocation_operation_id' => $lockedOp->operation_id,
-                        'status IN' => [MduLifecycleStates::TARGET_PENDING, MduLifecycleStates::TARGET_WAITING_OFFLINE],
-                        'OR' => [
-                            ['next_retry_at IS' => null],
-                            ['next_retry_at <=' => $now],
-                        ],
-                    ])
-                    ->order(['id' => 'ASC'])
-                    ->all()
-                    ->extract('id')
-                    ->toList();
-
-                return ['targetIds' => array_map('intval', $targetIds)];
-            },
-            'COMPLETED'
-        );
-
-        if (!$initRes['claimed']) {
-            return ['operationId' => $operationId, 'claimed' => false];
-        }
-
-        foreach ($initRes['result']['targetIds'] as $targetId) {
-            $outcome = $reconcileSingleTarget(
+        try {
+            $initRes = $this->executeWithValidClaim(
                 $operationId,
                 $workerId,
                 $claimGen,
-                $targetId,
-                $leaseSeconds,
-                $minRemainingSeconds,
-                $maxRenewals,
-                $maxPassSeconds,
-                $passStartedAt,
-                $renewalsUsed
-            );
-            if ($outcome['status'] === 'claim_lost') {
-                return ['operationId' => $operationId, 'claimed' => true, 'status' => 'claim_lost'];
-            }
-            if ($outcome['status'] === 'budget_exhausted') {
-                break;
-            }
-        }
+                function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable, $targetDiscovery): array {
+                    $targetDiscovery->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
+                    $targetIds = $targetsTable->find()
+                        ->select(['id'])
+                        ->where([
+                            'revocation_operation_id' => $lockedOp->operation_id,
+                            'status IN' => [MduLifecycleStates::TARGET_PENDING, MduLifecycleStates::TARGET_WAITING_OFFLINE],
+                            'OR' => [
+                                ['next_retry_at IS' => null],
+                                ['next_retry_at <=' => $now],
+                            ],
+                        ])
+                        ->order(['id' => 'ASC'])
+                        ->all()
+                        ->extract('id')
+                        ->toList();
 
-        $this->executeWithValidClaim(
-            $operationId,
-            $workerId,
-            $claimGen,
-            function ($conn, $lockedOp) use ($revTable, $targetsTable): void {
-                $allTargets = $targetsTable->find()
-                    ->where(['revocation_operation_id' => $lockedOp->operation_id])
-                    ->epilog('FOR UPDATE')
-                    ->all()
-                    ->toList();
-                $confirmedTargets = 0;
-                foreach ($allTargets as $t) {
-                    if ($t->status === 'CONFIRMED' && !(bool)$t->evidence_invalidated) {
-                        $confirmedTargets++;
-                    }
+                    return ['targetIds' => array_map('intval', $targetIds)];
+                },
+                'COMPLETED'
+            );
+
+            if (!$initRes['claimed']) {
+                return ['operationId' => $operationId, 'claimed' => false];
+            }
+
+            foreach ($initRes['result']['targetIds'] as $targetId) {
+                $outcome = $reconcileSingleTarget(
+                    $operationId,
+                    $workerId,
+                    $claimGen,
+                    $targetId,
+                    $leaseSeconds,
+                    $minRemainingSeconds,
+                    $maxRenewals,
+                    $maxPassSeconds,
+                    $passStartedAt,
+                    $renewalsUsed
+                );
+                if ($outcome['status'] === 'claim_lost') {
+                    return ['operationId' => $operationId, 'claimed' => true, 'status' => 'claim_lost'];
                 }
-                $lockedOp->sessions_discovered_count = count($allTargets);
-                $lockedOp->sessions_confirmed_count = $confirmedTargets;
-                $lockedOp->worker_id = null;
-                $lockedOp->lease_expires_at = null;
-                $revTable->saveOrFail($lockedOp);
-            },
-            'COMPLETED'
-        );
+                if ($outcome['status'] === 'budget_exhausted') {
+                    break;
+                }
+            }
+
+            $this->executeWithValidClaim(
+                $operationId,
+                $workerId,
+                $claimGen,
+                function ($conn, $lockedOp) use ($revTable, $targetsTable): void {
+                    $allTargets = $targetsTable->find()
+                        ->where(['revocation_operation_id' => $lockedOp->operation_id])
+                        ->epilog('FOR UPDATE')
+                        ->all()
+                        ->toList();
+                    $confirmedTargets = 0;
+                    $hasPendingTargets = false;
+                    $minNextRetryAt = null;
+                    foreach ($allTargets as $t) {
+                        if ($t->status === 'CONFIRMED' && !(bool)$t->evidence_invalidated) {
+                            $confirmedTargets++;
+                        }
+                        if (in_array((string)$t->status, [MduLifecycleStates::TARGET_PENDING, MduLifecycleStates::TARGET_WAITING_OFFLINE], true)) {
+                            $hasPendingTargets = true;
+                            if ($t->next_retry_at instanceof FrozenTime) {
+                                if ($minNextRetryAt === null || $t->next_retry_at < $minNextRetryAt) {
+                                    $minNextRetryAt = $t->next_retry_at;
+                                }
+                            }
+                        }
+                    }
+                    $lockedOp->sessions_discovered_count = count($allTargets);
+                    $lockedOp->sessions_confirmed_count = $confirmedTargets;
+                    $lockedOp->cleanup_status = $hasPendingTargets ? 'PENDING' : 'COMPLETED';
+                    $lockedOp->cleanup_next_retry_at = $hasPendingTargets ? $minNextRetryAt : null;
+                    if (!$hasPendingTargets) {
+                        $lockedOp->cleanup_last_error = null;
+                    }
+                    $lockedOp->worker_id = null;
+                    $lockedOp->lease_expires_at = null;
+                    $revTable->saveOrFail($lockedOp);
+                },
+                'COMPLETED'
+            );
+        } catch (Throwable $e) {
+            $sanitized = substr(preg_replace('/\s+/', ' ', $e->getMessage()) ?? 'cleanup_failure', 0, 500);
+            try {
+                $this->executeWithValidClaim(
+                    $operationId,
+                    $workerId,
+                    $claimGen,
+                    function ($conn, $lockedOp, FrozenTime $now) use ($revTable, $sanitized): void {
+                        $nextCount = (int)$lockedOp->cleanup_retry_count + 1;
+                        $maxRetries = max(1, (int)$lockedOp->max_retries);
+                        $schedule = (array)Configure::read('Mdu.revocation.retryBackoffSeconds', [5, 15, 30, 60, 120]);
+                        $idx = min(max(0, $nextCount - 1), max(0, count($schedule) - 1));
+                        $backoff = (int)($schedule[$idx] ?? 60);
+
+                        $lockedOp->cleanup_retry_count = $nextCount;
+                        $lockedOp->cleanup_last_error = $sanitized;
+                        if ($nextCount >= $maxRetries) {
+                            $lockedOp->cleanup_status = 'FAILED';
+                            $lockedOp->cleanup_next_retry_at = null;
+                        } else {
+                            $lockedOp->cleanup_status = 'RETRY_PENDING';
+                            $lockedOp->cleanup_next_retry_at = $now->addSeconds($backoff);
+                        }
+                        $lockedOp->worker_id = null;
+                        $lockedOp->lease_expires_at = null;
+                        $revTable->saveOrFail($lockedOp);
+                    },
+                    'COMPLETED'
+                );
+            } catch (Throwable $inner) {
+                // Best-effort cleanup error persistence failed; leave claim to expire naturally.
+            }
+
+            return [
+                'operationId' => $operationId,
+                'claimed' => true,
+                'cleanupError' => $sanitized,
+            ];
+        }
 
         $final = $revTable->find()->where(['operation_id' => $operationId])->first();
 
@@ -230,6 +307,7 @@ class MduRevocationWorker
             'phase' => $final ? $final->phase : null,
             'executionStatus' => $final ? $final->execution_status : null,
             'aggregateStatus' => $final ? $final->aggregate_status : null,
+            'cleanupStatus' => $final ? $final->cleanup_status : null,
         ];
     }
 

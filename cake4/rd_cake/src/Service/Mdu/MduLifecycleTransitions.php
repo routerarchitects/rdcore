@@ -176,12 +176,11 @@ final class MduLifecycleTransitions
         if (!(bool)$revOp->credential_disabled && !(bool)$revOp->credential_absent) {
             throw new LogicException('Cannot complete revocation without credential disablement or confirmed absence.');
         }
-        if ($lockedTargets === []
-            && (string)$revOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE
+        if ((string)$revOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE
             && !(bool)$revOp->credential_disabled
             && !$zeroTargetAbsenceVerified
         ) {
-            throw new LogicException('Cannot complete zero-target absent-credential corrective revocation without verified absence proof.');
+            throw new LogicException('Cannot complete absent-credential corrective revocation without verified absence proof.');
         }
 
         $revOp->phase = MduLifecycleStates::REVOCATION_PHASE_COMPLETED;
@@ -190,6 +189,10 @@ final class MduLifecycleTransitions
         $revOp->evidence_valid = 1;
         $revOp->next_retry_at = null;
         $revOp->completed_at = $now;
+        $revOp->cleanup_status = 'PENDING';
+        $revOp->cleanup_retry_count = 0;
+        $revOp->cleanup_next_retry_at = null;
+        $revOp->cleanup_last_error = null;
         $revTable->saveOrFail($revOp);
     }
 

@@ -394,6 +394,12 @@ verify_migration() {
               WHERE table_schema='$(sql_escape "$DB_NAME")'
                 AND table_name='mdu_ppsk_auth_events'") == 1 ]]
             ;;
+        mdu_revocation_cleanup_state)
+            [[ $(db_query "SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='$(sql_escape "$DB_NAME")'
+                AND table_name='mdu_revocation_operations'
+                AND column_name='cleanup_status'") == 1 ]]
+            ;;
         *) echo "Unknown migration verifier: $1" >&2; return 1 ;;
     esac
 }

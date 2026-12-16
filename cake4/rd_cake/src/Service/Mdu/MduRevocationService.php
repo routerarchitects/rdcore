@@ -828,142 +828,57 @@ class MduRevocationService
     private function executeSessionRevocationPhase($revOp, string $workerId, int $claimGen): bool
     {
         $operationId = (string)$revOp->operation_id;
-        $locator = TableRegistry::getTableLocator();
-        $revTable = $locator->get('MduRevocationOperations');
-        $targetsTable = $locator->get('MduRevocationTargets');
+        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
 
-        $leaseSeconds = max(5, (int)Configure::read('Mdu.revocation.leaseSeconds', 60));
-        $maxRenewals = max(0, (int)Configure::read('Mdu.revocation.maxLeaseRenewals', 10));
-        $minRemainingSeconds = max(1, (int)Configure::read('Mdu.revocation.minLeaseRemainingSeconds', min(10, intdiv($leaseSeconds, 2))));
-        $maxPassSeconds = max(10, (int)Configure::read('Mdu.revocation.maxPassSeconds', $leaseSeconds * 4));
-        $passStartedAt = time();
-        $renewalsUsed = 0;
-
-        // 1. Verify fence_confirmed + active claim and atomically discover any open radacct sessions.
-        $initRes = $this->executeWithValidClaim(
-            $operationId,
-            $workerId,
-            $claimGen,
-            function ($conn, $lockedOp) use ($targetsTable): array {
-                if (!(bool)$lockedOp->fence_confirmed) {
-                    return ['ready' => false, 'targetIds' => []];
-                }
-                $this->targetDiscovery->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
-                $targetIds = $targetsTable->find()
-                    ->select(['id'])
-                    ->where(['revocation_operation_id' => $lockedOp->operation_id])
-                    ->order(['id' => 'ASC'])
-                    ->all()
-                    ->extract('id')
-                    ->toList();
-
-                return ['ready' => true, 'targetIds' => array_map('intval', $targetIds)];
-            },
-            'REVOKING_SESSIONS'
-        );
-
-        if (!$initRes['claimed'] || empty($initRes['result']['ready'])) {
-            return false;
-        }
-
-        $lastError = null;
-
-        foreach ($initRes['result']['targetIds'] as $targetId) {
-            $outcome = $this->reconcileSingleTarget(
-                $operationId,
-                $workerId,
-                $claimGen,
-                $targetId,
-                $leaseSeconds,
-                $minRemainingSeconds,
-                $maxRenewals,
-                $maxPassSeconds,
-                $passStartedAt,
-                $renewalsUsed
-            );
-
-            if ($outcome['status'] === 'claim_lost') {
-                return false;
-            }
-            if ($outcome['status'] === 'budget_exhausted') {
-                break;
-            }
-            if (in_array($outcome['status'], ['permanent_fail', 'retryable_fail', 'waiting'], true)) {
-                $lastError = $outcome['error'] ?? $lastError;
-            }
-        }
-
-        // Re-discover and compute final aggregate state atomically under parent lock + claim fencing.
         $finalRes = $this->executeWithValidClaim(
             $operationId,
             $workerId,
             $claimGen,
-            function ($conn, $lockedOp, FrozenTime $now) use (
-                $revTable,
-                $targetsTable,
-                $lastError
-            ): void {
-                $this->targetDiscovery->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
-
-                $allTargets = $targetsTable->find()
-                    ->where(['revocation_operation_id' => $lockedOp->operation_id])
-                    ->order(['id' => 'ASC'])
-                    ->epilog('FOR UPDATE')
-                    ->all()
-                    ->toList();
-
-                $totalTargets = count($allTargets);
-                $confirmedTargets = 0;
-                foreach ($allTargets as $t) {
-                    if ($t->status === 'CONFIRMED' && !(bool)$t->evidence_invalidated) {
-                        $confirmedTargets++;
-                    }
+            function ($conn, $lockedOp, FrozenTime $now) use ($revTable): bool {
+                if (!(bool)$lockedOp->fence_confirmed) {
+                    return false;
                 }
 
-                $appendError = function ($op, string $err, FrozenTime $ts): void {
-                    $this->appendError($op, $err, $ts);
-                };
-
-                $lockedOp->sessions_discovered_count = $totalTargets;
-                $lockedOp->sessions_confirmed_count = $confirmedTargets;
-                $lockedOp->worker_id = null;
-                $lockedOp->lease_expires_at = null;
-
-                // Mandatory revocation completion is decoupled from best-effort Wi-Fi disconnect/cleanup outcomes.
-                // A disabled credential with zero targets completes; absent-credential corrective revocation
-                // still requires authoritative absence verification (Finding 28).
-                $zeroTargetAbsentCorrective = $totalTargets === 0
-                    && (string)$lockedOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE
+                $absentCorrective = (string)$lockedOp->revocation_scope === MduLifecycleStates::REVOCATION_SCOPE_CORRECTIVE
                     && !(bool)$lockedOp->credential_disabled;
-                $absenceProven = $zeroTargetAbsentCorrective
+                $absenceProven = $absentCorrective
                     ? $this->isCorrectiveCredentialProvenAbsentLocked($conn, $lockedOp)
                     : false;
 
-                if ($zeroTargetAbsentCorrective && !$absenceProven) {
+                $lockedOp->worker_id = null;
+                $lockedOp->lease_expires_at = null;
+
+                if ($absentCorrective && !$absenceProven) {
                     $waitSeconds = max(1, (int)Configure::read('Mdu.revocation.waitingReconcileSeconds', 15));
-                    $effectiveError = $lastError ?? 'no_auth_or_accounting_records_unconfirmed_absence';
+                    $appendError = function ($op, string $err, FrozenTime $ts): void {
+                        $this->appendError($op, $err, $ts);
+                    };
                     $this->transitions->transitionRevocationToWaiting(
                         $revTable,
                         $lockedOp,
                         $now->addSeconds($waitSeconds),
-                        $effectiveError,
+                        'no_auth_or_accounting_records_unconfirmed_absence',
                         $now,
                         $appendError
                     );
-                } else {
-                    $this->transitions->completeRevocation(
-                        $revTable,
-                        $lockedOp,
-                        $now,
-                        $allTargets,
-                        $absenceProven
-                    );
+
+                    return true;
                 }
+
+                $this->transitions->completeRevocation(
+                    $revTable,
+                    $lockedOp,
+                    $now,
+                    [],
+                    $absenceProven
+                );
+
+                return true;
             },
             'REVOKING_SESSIONS'
         );
 
-        return $finalRes['claimed'];
+        return $finalRes['claimed'] && !empty($finalRes['result']);
     }
 
     /**
