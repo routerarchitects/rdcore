@@ -26,6 +26,8 @@ class MduRevocationService
     private MduCredentialLifecycle $credentialLifecycle;
     private MduLifecycleStatusFormatter $statusFormatter;
     private MduLifecycleTransitions $transitions;
+    private MduRevocationWorker $worker;
+    private MduRevocationTargetDiscovery $targetDiscovery;
 
     public function __construct(
         ?MduSessionEnforcementInterface $executor = null,
@@ -34,7 +36,9 @@ class MduRevocationService
         ?MduOccupancyFenceManager $fenceManager = null,
         ?MduCredentialLifecycle $credentialLifecycle = null,
         ?MduLifecycleStatusFormatter $statusFormatter = null,
-        ?MduLifecycleTransitions $transitions = null
+        ?MduLifecycleTransitions $transitions = null,
+        ?MduRevocationWorker $worker = null,
+        ?MduRevocationTargetDiscovery $targetDiscovery = null
     ) {
         $this->cipher = $cipher ?? new MduSecretCipher();
         $this->executor = $executor ?? new RadiusDisconnectExecutor();
@@ -43,6 +47,8 @@ class MduRevocationService
         $this->credentialLifecycle = $credentialLifecycle ?? new MduCredentialLifecycle();
         $this->statusFormatter = $statusFormatter ?? new MduLifecycleStatusFormatter();
         $this->transitions = $transitions ?? new MduLifecycleTransitions();
+        $this->worker = $worker ?? new MduRevocationWorker($this->clock, $this->fenceManager);
+        $this->targetDiscovery = $targetDiscovery ?? new MduRevocationTargetDiscovery();
     }
 
     /**
@@ -421,59 +427,12 @@ class MduRevocationService
      */
     public function processPendingOperations(string $workerId, int $limit = 20): array
     {
-        /** @var Connection $conn */
-        $conn = ConnectionManager::get('default');
-        $now = $this->clock->now($conn);
-        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
-
-        $candidates = $revTable->find()
-            ->where([
-                'OR' => [
-                    ['execution_status' => 'PENDING'],
-                    [
-                        'execution_status IN' => ['RETRY_PENDING', 'WAITING'],
-                        'OR' => [
-                            ['next_retry_at IS' => null],
-                            ['next_retry_at <=' => $now],
-                        ],
-                    ],
-                    [
-                        'execution_status' => 'RUNNING',
-                        'lease_expires_at <' => $now,
-                    ],
-                ],
-            ])
-            ->order(['id' => 'ASC'])
-            ->limit($limit)
-            ->all();
-
-        $results = [];
-        foreach ($candidates as $candidate) {
-            $results[] = $this->processOperation((string)$candidate->operation_id, $workerId);
-        }
-
-        $remainingBudget = max(0, $limit - count($results));
-        if ($remainingBudget > 0) {
-            $cleanupOpIds = $conn->execute(
-                "SELECT DISTINCT r.operation_id
-                 FROM mdu_revocation_operations r
-                 INNER JOIN mdu_revocation_targets t ON t.revocation_operation_id = r.operation_id
-                 WHERE r.phase = 'COMPLETED'
-                   AND r.aggregate_status = 'COMPLETED'
-                   AND (r.worker_id IS NULL OR r.lease_expires_at <= ?)
-                   AND t.status IN ('PENDING', 'WAITING_OFFLINE')
-                   AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?)
-                 ORDER BY r.id ASC
-                 LIMIT " . (int)$remainingBudget,
-                [$now->format('Y-m-d H:i:s.u'), $now->format('Y-m-d H:i:s.u')]
-            )->fetchAll('assoc');
-
-            foreach ($cleanupOpIds as $row) {
-                $results[] = $this->processPendingCleanupOperation((string)$row['operation_id'], $workerId);
-            }
-        }
-
-        return $results;
+        return $this->worker->processPendingOperations(
+            $workerId,
+            $limit,
+            fn(string $opId, string $wId): array => $this->processOperation($opId, $wId),
+            fn(string $opId, string $wId): array => $this->processPendingCleanupOperation($opId, $wId)
+        );
     }
 
     /**
@@ -482,83 +441,24 @@ class MduRevocationService
      */
     public function processPendingCleanupOperation(string $operationId, string $workerId): array
     {
-        /** @var Connection $conn */
-        $conn = ConnectionManager::get('default');
-        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
-        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
-        $leaseSeconds = max(5, (int)Configure::read('Mdu.revocation.leaseSeconds', 60));
-        $now = $this->clock->now($conn);
-        $leaseUntil = $now->addSeconds($leaseSeconds);
-
-        $affected = $conn->execute(
-            "UPDATE mdu_revocation_operations
-             SET worker_id = ?,
-                 lease_expires_at = ?,
-                 claim_generation = claim_generation + 1,
-                 modified = ?
-             WHERE operation_id = ?
-               AND phase = 'COMPLETED'
-               AND aggregate_status = 'COMPLETED'
-               AND (worker_id IS NULL OR lease_expires_at <= ?)",
-            [
-                $workerId,
-                $leaseUntil->format('Y-m-d H:i:s.u'),
-                $now->format('Y-m-d H:i:s.u'),
-                $operationId,
-                $now->format('Y-m-d H:i:s.u'),
-            ]
-        )->rowCount();
-
-        if ($affected === 0) {
-            return ['operationId' => $operationId, 'claimed' => false];
-        }
-
-        $claim = $revTable->find()->where(['operation_id' => $operationId, 'worker_id' => $workerId])->first();
-        if (!$claim) {
-            return ['operationId' => $operationId, 'claimed' => false];
-        }
-        $claimGen = (int)$claim->claim_generation;
-
-        $maxRenewals = max(0, (int)Configure::read('Mdu.revocation.maxLeaseRenewals', 10));
-        $minRemainingSeconds = max(1, (int)Configure::read('Mdu.revocation.minLeaseRemainingSeconds', min(10, intdiv($leaseSeconds, 2))));
-        $maxPassSeconds = max(10, (int)Configure::read('Mdu.revocation.maxPassSeconds', $leaseSeconds * 4));
-        $passStartedAt = time();
-        $renewalsUsed = 0;
-
-        $initRes = $this->executeWithValidClaim(
+        return $this->worker->processPendingCleanupOperation(
             $operationId,
             $workerId,
-            $claimGen,
-            function ($conn, $lockedOp, FrozenTime $now) use ($targetsTable): array {
-                $this->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
-                $targetIds = $targetsTable->find()
-                    ->select(['id'])
-                    ->where([
-                        'revocation_operation_id' => $lockedOp->operation_id,
-                        'status IN' => [MduLifecycleStates::TARGET_PENDING, MduLifecycleStates::TARGET_WAITING_OFFLINE],
-                        'OR' => [
-                            ['next_retry_at IS' => null],
-                            ['next_retry_at <=' => $now],
-                        ],
-                    ])
-                    ->order(['id' => 'ASC'])
-                    ->all()
-                    ->extract('id')
-                    ->toList();
-
-                return ['targetIds' => array_map('intval', $targetIds)];
-            },
-            'COMPLETED'
-        );
-
-        if (!$initRes['claimed']) {
-            return ['operationId' => $operationId, 'claimed' => false];
-        }
-
-        foreach ($initRes['result']['targetIds'] as $targetId) {
-            $outcome = $this->reconcileSingleTarget(
-                $operationId,
-                $workerId,
+            $this->targetDiscovery,
+            fn(
+                string $opId,
+                string $wId,
+                int $claimGen,
+                int $targetId,
+                int $leaseSeconds,
+                int $minRemainingSeconds,
+                int $maxRenewals,
+                int $maxPassSeconds,
+                int $passStartedAt,
+                int &$renewalsUsed
+            ): array => $this->reconcileSingleTarget(
+                $opId,
+                $wId,
                 $claimGen,
                 $targetId,
                 $leaseSeconds,
@@ -567,49 +467,8 @@ class MduRevocationService
                 $maxPassSeconds,
                 $passStartedAt,
                 $renewalsUsed
-            );
-            if ($outcome['status'] === 'claim_lost') {
-                return ['operationId' => $operationId, 'claimed' => true, 'status' => 'claim_lost'];
-            }
-            if ($outcome['status'] === 'budget_exhausted') {
-                break;
-            }
-        }
-
-        $this->executeWithValidClaim(
-            $operationId,
-            $workerId,
-            $claimGen,
-            function ($conn, $lockedOp) use ($revTable, $targetsTable): void {
-                $allTargets = $targetsTable->find()
-                    ->where(['revocation_operation_id' => $lockedOp->operation_id])
-                    ->epilog('FOR UPDATE')
-                    ->all()
-                    ->toList();
-                $confirmedTargets = 0;
-                foreach ($allTargets as $t) {
-                    if ($t->status === 'CONFIRMED' && !(bool)$t->evidence_invalidated) {
-                        $confirmedTargets++;
-                    }
-                }
-                $lockedOp->sessions_discovered_count = count($allTargets);
-                $lockedOp->sessions_confirmed_count = $confirmedTargets;
-                $lockedOp->worker_id = null;
-                $lockedOp->lease_expires_at = null;
-                $revTable->saveOrFail($lockedOp);
-            },
-            'COMPLETED'
+            )
         );
-
-        $final = $revTable->find()->where(['operation_id' => $operationId])->first();
-
-        return [
-            'operationId' => $operationId,
-            'claimed' => true,
-            'phase' => $final ? $final->phase : null,
-            'executionStatus' => $final ? $final->execution_status : null,
-            'aggregateStatus' => $final ? $final->aggregate_status : null,
-        ];
     }
 
     /**
@@ -679,87 +538,7 @@ class MduRevocationService
         callable $callback,
         $allowedPhases = null
     ): array {
-        /** @var Connection $conn */
-        $conn = ConnectionManager::get('default');
-        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
-
-        $revLookup = $revTable->find()
-            ->select(['occupancy_id'])
-            ->where(['operation_id' => $operationId])
-            ->first();
-        if (!$revLookup) {
-            return ['claimed' => false];
-        }
-
-        $conn->begin();
-        try {
-            // Canonical lock order: Occupancy Fence -> Revocation Operation -> Provisioning Operation -> Credential.
-            $this->fenceManager->ensureAndLock($conn, (string)$revLookup->occupancy_id);
-            $conn->execute(
-                'SELECT occupancy_id FROM mdu_occupancy_fences WHERE occupancy_id = ? FOR UPDATE',
-                [(string)$revLookup->occupancy_id]
-            )->fetch('assoc');
-
-            $lockedOp = $revTable->find()
-                ->where(['operation_id' => $operationId])
-                ->epilog('FOR UPDATE')
-                ->first();
-            $now = $this->clock->now($conn);
-
-            if (!$this->isClaimValid($lockedOp, $workerId, $claimGen, $now)) {
-                $conn->rollback();
-
-                return ['claimed' => false];
-            }
-
-            if ($allowedPhases !== null) {
-                $phases = is_array($allowedPhases) ? $allowedPhases : [$allowedPhases];
-                if (!in_array((string)$lockedOp->phase, $phases, true)) {
-                    $conn->rollback();
-
-                    return ['claimed' => false];
-                }
-            }
-
-            $result = $callback($conn, $lockedOp, $now);
-            $conn->commit();
-
-            return ['claimed' => true, 'result' => $result];
-        } catch (Throwable $e) {
-            if ($conn->inTransaction()) {
-                $conn->rollback();
-            }
-            throw $e;
-        }
-    }
-
-    /**
-     * Renew the worker lease on the already-locked operation when remaining duration
-     * falls below the configured threshold, respecting per-pass renewal and duration limits.
-     */
-    private function renewLeaseIfRequiredLocked(
-        $revTable,
-        $lockedOp,
-        FrozenTime $now,
-        int $leaseSeconds,
-        int $minRemainingSeconds,
-        int &$renewalsUsed,
-        int $maxRenewals,
-        int $passStartedAt,
-        int $maxPassSeconds
-    ): bool {
-        $remaining = $lockedOp->lease_expires_at->getTimestamp() - $now->getTimestamp();
-        if ($remaining >= $minRemainingSeconds) {
-            return true;
-        }
-        if ($renewalsUsed >= $maxRenewals || (time() - $passStartedAt) >= $maxPassSeconds) {
-            return false;
-        }
-        $lockedOp->lease_expires_at = $now->addSeconds($leaseSeconds);
-        $revTable->saveOrFail($lockedOp);
-        $renewalsUsed++;
-
-        return true;
+        return $this->worker->executeWithValidClaim($operationId, $workerId, $claimGen, $callback, $allowedPhases);
     }
 
     /**
@@ -767,45 +546,7 @@ class MduRevocationService
      */
     public function acquireClaim(string $operationId, string $workerId)
     {
-        /** @var Connection $conn */
-        $conn = ConnectionManager::get('default');
-        $revTable = TableRegistry::getTableLocator()->get('MduRevocationOperations');
-        $leaseSeconds = max(5, (int)Configure::read('Mdu.revocation.leaseSeconds', 60));
-
-        $now = $this->clock->now($conn);
-        $leaseUntil = $now->addSeconds($leaseSeconds);
-
-        $affected = $conn->execute(
-            "UPDATE mdu_revocation_operations
-             SET execution_status = 'RUNNING',
-                 worker_id = ?,
-                 lease_expires_at = ?,
-                 claim_generation = claim_generation + 1,
-                 modified = ?
-             WHERE operation_id = ?
-               AND phase != 'COMPLETED'
-               AND (
-                   execution_status = 'PENDING'
-                   OR (execution_status IN ('RETRY_PENDING', 'WAITING') AND (next_retry_at IS NULL OR next_retry_at <= ?))
-                   OR (execution_status = 'RUNNING' AND lease_expires_at <= ?)
-               )",
-            [
-                $workerId,
-                $leaseUntil->format('Y-m-d H:i:s.u'),
-                $now->format('Y-m-d H:i:s.u'),
-                $operationId,
-                $now->format('Y-m-d H:i:s.u'),
-                $now->format('Y-m-d H:i:s.u'),
-            ]
-        )->rowCount();
-
-        if ($affected === 0) {
-            return null;
-        }
-
-        return $revTable->find()
-            ->where(['operation_id' => $operationId, 'worker_id' => $workerId])
-            ->first();
+        return $this->worker->acquireClaim($operationId, $workerId);
     }
 
     private function runFenceInstallationStep(string $operationId, string $workerId): void
@@ -868,7 +609,7 @@ class MduRevocationService
                 ->first();
 
             $now = $this->clock->now($conn);
-            if (!$this->isClaimValid($revOp, $workerId, $claimGen, $now)) {
+            if (!$this->worker->isClaimValid($revOp, $workerId, $claimGen, $now)) {
                 $conn->rollback();
 
                 return false;
@@ -1107,7 +848,7 @@ class MduRevocationService
                 if (!(bool)$lockedOp->fence_confirmed) {
                     return ['ready' => false, 'targetIds' => []];
                 }
-                $this->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
+                $this->targetDiscovery->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
                 $targetIds = $targetsTable->find()
                     ->select(['id'])
                     ->where(['revocation_operation_id' => $lockedOp->operation_id])
@@ -1176,7 +917,7 @@ class MduRevocationService
                 $hadWaiting,
                 $lastError
             ): void {
-                $newlyDiscovered = $this->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
+                $newlyDiscovered = $this->targetDiscovery->discoverOpenSessionsForRevocationLocked($conn, $lockedOp);
                 if ($newlyDiscovered > 0) {
                     $hadWaiting = true;
                 }
@@ -1495,7 +1236,7 @@ class MduRevocationService
      */
     private function validateTargetSafetyLocked(Connection $conn, $lockedOp, $targetsTable, $freshTarget): ?array
     {
-        if ($this->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
+        if ($this->targetDiscovery->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
             $this->transitions->markTargetFailed(
                 $targetsTable,
                 $freshTarget,
@@ -1507,7 +1248,7 @@ class MduRevocationService
 
         // Do not blindly disconnect a MAC target if the MAC already authenticated
         // using an active replacement credential for this occupancy, regardless of accounting IDs.
-        if ($this->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)) {
+        if ($this->targetDiscovery->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)) {
             return [
                 'action' => 'verify_only',
                 'target' => $freshTarget->toArray(),
@@ -1561,7 +1302,7 @@ class MduRevocationService
                     return $safety;
                 }
 
-                if (!$this->renewLeaseIfRequiredLocked(
+                if (!$this->worker->renewLeaseIfRequiredLocked(
                     $revTable,
                     $lockedOp,
                     $now,
@@ -1643,7 +1384,7 @@ class MduRevocationService
                 if (!$freshTarget) {
                     return 'skipped';
                 }
-                if ($this->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
+                if ($this->targetDiscovery->isUsernameCurrentlyActiveCredential((string)$freshTarget->username)) {
                     $this->transitions->markTargetFailed(
                         $targetsTable,
                         $freshTarget,
@@ -1935,7 +1676,7 @@ class MduRevocationService
                     return $safety;
                 }
 
-                if (!$this->renewLeaseIfRequiredLocked(
+                if (!$this->worker->renewLeaseIfRequiredLocked(
                     $revTable,
                     $lockedOp,
                     $now,
@@ -2527,227 +2268,6 @@ class MduRevocationService
      * events (`mdu_ppsk_auth_events`) while holding parent `mdu_revocation_operations`
      * FOR UPDATE lock. Accounting records are not used to create or enrich disconnect targets.
      */
-    private function discoverOpenSessionsForRevocationLocked(Connection $conn, $lockedOp): int
-    {
-        $locator = TableRegistry::getTableLocator();
-        $credsTable = $locator->get('MduCredentials');
-        $targetsTable = $locator->get('MduRevocationTargets');
-
-        if ($lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL') {
-            if (!empty($lockedOp->target_credential_ref)) {
-                $creds = $credsTable->find()
-                    ->where([
-                        'occupancy_id' => $lockedOp->occupancy_id,
-                        'credential_ref' => $lockedOp->target_credential_ref,
-                    ])
-                    ->all()
-                    ->toList();
-            } elseif (!empty($lockedOp->target_operation_id)) {
-                $opsTable = $locator->get('MduPpskOperations');
-                $targetOp = $opsTable->find()
-                    ->where([
-                        'operation_id' => $lockedOp->target_operation_id,
-                        'occupancy_id' => $lockedOp->occupancy_id,
-                    ])
-                    ->first();
-                $creds = $credsTable->find()
-                    ->where([
-                        'occupancy_id' => $lockedOp->occupancy_id,
-                        'created_operation_id' => $lockedOp->target_operation_id,
-                    ])
-                    ->all()
-                    ->toList();
-                if ($creds === [] && $targetOp !== null && $targetOp->credential_id !== null) {
-                    $linkedCred = $credsTable->find()
-                        ->where([
-                            'id' => (int)$targetOp->credential_id,
-                            'occupancy_id' => $lockedOp->occupancy_id,
-                        ])
-                        ->first();
-                    if ($linkedCred !== null) {
-                        $creds[] = $linkedCred;
-                    }
-                }
-            } else {
-                return 0;
-            }
-        } else {
-            $creds = $credsTable->find()
-                ->where(['occupancy_id' => $lockedOp->occupancy_id])
-                ->all()
-                ->toList();
-        }
-        if ($creds === []) {
-            return 0;
-        }
-
-        $usernamesToCredRef = [];
-        $credRefs = [];
-        foreach ($creds as $cred) {
-            if ($cred->status === 'ACTIVE') {
-                continue;
-            }
-            $usernamesToCredRef[$cred->username] = $cred->credential_ref;
-            $credRefs[] = (string)$cred->credential_ref;
-        }
-        if ($usernamesToCredRef === []) {
-            return 0;
-        }
-
-        $insertedOrEnriched = 0;
-
-        $existingTargets = $targetsTable->find()
-            ->where(['revocation_operation_id' => $lockedOp->operation_id])
-            ->epilog('FOR UPDATE')
-            ->all()
-            ->toList();
-
-        // 1. Primary source: successful PPSK authentication events (`mdu_ppsk_auth_events`).
-        $placeholders = implode(', ', array_fill(0, count($credRefs), '?'));
-        $authStmt = $conn->prepare(
-            "SELECT id, credential_ref, username, callingstationid, nasidentifier, nasipaddress, calledstationid, authdate
-             FROM mdu_ppsk_auth_events
-             WHERE credential_ref IN ($placeholders)
-               AND occupancy_id = ?
-             ORDER BY id ASC"
-        );
-        $authStmt->execute(array_merge($credRefs, [(string)$lockedOp->occupancy_id]));
-        $authRows = $authStmt->fetchAll('assoc');
-
-        foreach ($authRows as $authRow) {
-            $credRef = (string)$authRow['credential_ref'];
-            $uname = (string)$authRow['username'];
-            $normMac = $this->normalizeMacAddress((string)$authRow['callingstationid']);
-            $nasIdent = (string)$authRow['nasidentifier'];
-            $nasIp = (string)$authRow['nasipaddress'];
-            $called = (string)$authRow['calledstationid'];
-
-            $alreadyCovered = false;
-            foreach ($existingTargets as $et) {
-                if ((string)$et->username === $uname
-                    && $this->normalizeMacAddress((string)$et->callingstationid) === $normMac
-                    && (string)$et->nasidentifier === $nasIdent
-                    && (string)$et->nasipaddress === $nasIp
-                ) {
-                    $alreadyCovered = true;
-                    break;
-                }
-            }
-            if ($alreadyCovered) {
-                continue;
-            }
-
-            $authCorrelation = 'auth:' . sha1($credRef . '|' . $normMac . '|' . $nasIdent . '|' . $nasIp);
-            $authEvidence = json_encode([
-                'source' => 'mdu_ppsk_auth_events',
-                'authEventId' => (int)$authRow['id'],
-                'authDate' => (string)$authRow['authdate'],
-            ]);
-            $insAuth = $conn->prepare(
-                "INSERT IGNORE INTO mdu_revocation_targets
-                 (revocation_operation_id, target_correlation, occupancy_id, credential_ref, radacctid,
-                  username, acctsessionid, acctuniqueid, callingstationid, calledstationid,
-                  nasidentifier, nasipaddress, operator_name, delivery_method, enforcement_endpoint,
-                  status, evidence_json, created, modified)
-                 VALUES (?, ?, ?, ?, NULL, ?, '', '', ?, ?, ?, ?, '', 'RADIUS_COA', '', 'PENDING', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
-            );
-            $insAuth->execute([
-                $lockedOp->operation_id,
-                $authCorrelation,
-                $lockedOp->occupancy_id,
-                $credRef,
-                $uname,
-                $normMac,
-                $called,
-                $nasIdent,
-                $nasIp,
-                $authEvidence,
-            ]);
-            if ($insAuth->rowCount() > 0) {
-                $insertedOrEnriched++;
-                $existingTargets[] = (object)[
-                    'radacctid' => null,
-                    'username' => $uname,
-                    'callingstationid' => $normMac,
-                    'nasidentifier' => $nasIdent,
-                    'nasipaddress' => $nasIp,
-                ];
-            }
-        }
-
-        return $insertedOrEnriched;
-    }
-
-    private function isTargetMacUsingNewerReplacementCredential(Connection $conn, $lockedOp, $target): bool
-    {
-        $mac = $this->normalizeMacAddress((string)$target->callingstationid);
-        if ($mac === '') {
-            return false;
-        }
-
-        $stmt = $conn->prepare(
-            "SELECT e.id
-             FROM mdu_ppsk_auth_events e
-             INNER JOIN mdu_credentials c ON c.credential_ref = e.credential_ref
-             WHERE e.occupancy_id = ?
-               AND e.callingstationid = ?
-               AND e.credential_ref != ?
-               AND c.status = 'ACTIVE'
-             ORDER BY e.authdate DESC
-             LIMIT 1"
-        );
-        $stmt->execute([
-            (string)$lockedOp->occupancy_id,
-            $mac,
-            (string)($target->credential_ref ?? ''),
-        ]);
-
-        return $stmt->fetch('assoc') !== false;
-    }
-
-    private function normalizeMacAddress(string $mac): string
-    {
-        $upper = strtoupper(trim($mac));
-        if (preg_match('/([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})[-:]?([0-9A-F]{2})/', $upper, $m) === 1) {
-            return sprintf('%s-%s-%s-%s-%s-%s', $m[1], $m[2], $m[3], $m[4], $m[5], $m[6]);
-        }
-
-        return $upper;
-    }
-
-    private function isUsernameCurrentlyActiveCredential(string $username): bool
-    {
-        if ($username === '') {
-            return false;
-        }
-        $count = TableRegistry::getTableLocator()->get('MduCredentials')->find()
-            ->where(['username' => $username, 'status' => 'ACTIVE'])
-            ->count();
-
-        return $count > 0;
-    }
-
-    private function isClaimValid($revOp, string $workerId, int $claimGen, FrozenTime $now): bool
-    {
-        if (!$revOp) {
-            return false;
-        }
-        $validMandatoryRunning = $revOp->execution_status === MduLifecycleStates::REVOCATION_EXEC_RUNNING;
-        $validPostCompletionCleanup = $revOp->phase === MduLifecycleStates::REVOCATION_PHASE_COMPLETED
-            && $revOp->execution_status === MduLifecycleStates::REVOCATION_EXEC_SUCCEEDED;
-        if (!$validMandatoryRunning && !$validPostCompletionCleanup) {
-            return false;
-        }
-        if ($revOp->worker_id !== $workerId || (int)$revOp->claim_generation !== $claimGen) {
-            return false;
-        }
-        if (!($revOp->lease_expires_at instanceof FrozenTime) || $revOp->lease_expires_at <= $now) {
-            return false;
-        }
-
-        return true;
-    }
-
     private function appendError($revOp, string $error, FrozenTime $now): void
     {
         $revOp->last_error = $error;
