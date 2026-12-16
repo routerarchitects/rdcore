@@ -163,11 +163,34 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
     public function verifyEnforcement(array $target): array
     {
         $radaccts = TableRegistry::getTableLocator()->get('Radaccts');
+        $targetCorrelation = (string)($target['target_correlation'] ?? '');
         $radacctId = $target['radacctid'] ?? null;
         $acctUniqueId = (string)($target['acctuniqueid'] ?? '');
         $acctSessionId = (string)($target['acctsessionid'] ?? '');
         $username = (string)($target['username'] ?? '');
         $nasIdent = (string)($target['nasidentifier'] ?? '');
+
+        $isAuthDerived = str_starts_with($targetCorrelation, 'auth:')
+            || ($radacctId === null && $acctUniqueId === '' && $acctSessionId === '');
+
+        if ($isAuthDerived) {
+            // Optional authoritative AP client verifier (e.g. hostapd get_clients absence check).
+            $apVerifier = Configure::read('Mdu.revocation.apClientVerifier');
+            if (is_callable($apVerifier)) {
+                $apResult = $apVerifier($target);
+                if (is_array($apResult) && !empty($apResult['confirmed'])) {
+                    return $apResult;
+                }
+            }
+
+            return [
+                'confirmed' => false,
+                'sessionClosed' => false,
+                'isolationVerified' => false,
+                'evidenceInvalidated' => false,
+                'reason' => 'auth_only_target_no_ap_confirmation',
+            ];
+        }
 
         $query = $radaccts->find();
         if ($radacctId !== null) {
@@ -186,7 +209,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             if ($nasIdent !== '') {
                 $query->where(['Radaccts.nasidentifier' => $nasIdent]);
             }
-        } elseif ($acctSessionId !== '' && $username !== '') {
+        } else {
             $query->where([
                 'Radaccts.acctsessionid' => $acctSessionId,
                 'Radaccts.username' => $username,
@@ -194,23 +217,6 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             if ($nasIdent !== '') {
                 $query->where(['Radaccts.nasidentifier' => $nasIdent]);
             }
-        } else {
-            // Optional authoritative AP client verifier (e.g. hostapd get_clients absence check).
-            $apVerifier = Configure::read('Mdu.revocation.apClientVerifier');
-            if (is_callable($apVerifier)) {
-                $apResult = $apVerifier($target);
-                if (is_array($apResult) && !empty($apResult['confirmed'])) {
-                    return $apResult;
-                }
-            }
-
-            return [
-                'confirmed' => false,
-                'sessionClosed' => false,
-                'isolationVerified' => false,
-                'evidenceInvalidated' => false,
-                'reason' => 'auth_only_target_no_ap_confirmation',
-            ];
         }
 
         $row = $query->first();
@@ -436,7 +442,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
                 $baseUrl . '/api/v1/wifi/disconnect',
                 json_encode([
                     'username' => $target['username'] ?? '',
-                    'acctSessionId' => $target['acctsessionid'] ?? '',
+                    'acctSessionId' => '',
                     'callingStationId' => $target['callingstationid'] ?? '',
                     'nasIdentifier' => $target['nasidentifier'] ?? '',
                     'nasIpAddress' => $target['nasipaddress'] ?? '',
@@ -475,9 +481,6 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         }
 
         $attrs = [];
-        if (!empty($target['acctsessionid'])) {
-            $attrs[] = "Acct-Session-Id = '" . $this->escapeRadiusAttr((string)$target['acctsessionid']) . "'";
-        }
         if (!empty($target['username'])) {
             $attrs[] = "User-Name = '" . $this->escapeRadiusAttr((string)$target['username']) . "'";
         }

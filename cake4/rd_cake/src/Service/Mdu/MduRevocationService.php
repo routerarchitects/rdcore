@@ -1481,12 +1481,9 @@ class MduRevocationService
             return ['action' => 'permanent_fail', 'error' => (string)$freshTarget->last_error];
         }
 
-        // Do not blindly disconnect an auth-only MAC target (no Acct-Session-Id) if the MAC
-        // already authenticated using an active replacement credential for this occupancy.
-        // Allow read-only accounting verification (verify_only) while prohibiting ambiguous disconnect.
-        if ($freshTarget->radacctid === null
-            && $this->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)
-        ) {
+        // Do not blindly disconnect a MAC target if the MAC already authenticated
+        // using an active replacement credential for this occupancy, regardless of accounting IDs.
+        if ($this->isTargetMacUsingNewerReplacementCredential($conn, $lockedOp, $freshTarget)) {
             return [
                 'action' => 'verify_only',
                 'target' => $freshTarget->toArray(),
@@ -2440,15 +2437,14 @@ class MduRevocationService
     }
 
     /**
-     * Discover affected clients from BOTH primary successful PPSK authentication
-     * events (`mdu_ppsk_auth_events`) and supplementary open `radacct` sessions
-     * while holding parent `mdu_revocation_operations` FOR UPDATE lock.
+     * Discover affected clients solely from primary successful PPSK authentication
+     * events (`mdu_ppsk_auth_events`) while holding parent `mdu_revocation_operations`
+     * FOR UPDATE lock. Accounting records are not used to create or enrich disconnect targets.
      */
     private function discoverOpenSessionsForRevocationLocked(Connection $conn, $lockedOp): int
     {
         $locator = TableRegistry::getTableLocator();
         $credsTable = $locator->get('MduCredentials');
-        $radaccts = $locator->get('Radaccts');
         $targetsTable = $locator->get('MduRevocationTargets');
 
         if ($lockedOp->revocation_scope === 'CORRECTIVE_CREDENTIAL') {
@@ -2590,91 +2586,6 @@ class MduRevocationService
                     'nasidentifier' => $nasIdent,
                     'nasipaddress' => $nasIp,
                 ];
-            }
-        }
-
-        // 2. Optional supplementary accounting enrichment: attach radacct identifiers if an open session exists.
-        $openSessions = $radaccts->find()
-            ->where([
-                'Radaccts.username IN' => array_keys($usernamesToCredRef),
-                'Radaccts.acctstoptime IS' => null,
-            ])
-            ->all();
-
-        $existingTargets = $targetsTable->find()
-            ->where(['revocation_operation_id' => $lockedOp->operation_id])
-            ->epilog('FOR UPDATE')
-            ->all()
-            ->toList();
-
-        foreach ($openSessions as $session) {
-            $normMac = $this->normalizeMacAddress((string)$session->callingstationid);
-            $nasIdent = (string)$session->nasidentifier;
-            $nasIp = (string)$session->nasipaddress;
-            $uname = (string)$session->username;
-
-            $alreadyTrackedRadacct = false;
-            $matchedAuthTarget = null;
-            foreach ($existingTargets as $et) {
-                if ($et->radacctid !== null && (int)$et->radacctid === (int)$session->radacctid) {
-                    $alreadyTrackedRadacct = true;
-                    break;
-                }
-                if ($et->radacctid === null
-                    && (string)$et->username === $uname
-                    && $this->normalizeMacAddress((string)$et->callingstationid) === $normMac
-                    && (string)$et->nasidentifier === $nasIdent
-                    && (string)$et->nasipaddress === $nasIp
-                ) {
-                    $matchedAuthTarget = $et;
-                    break;
-                }
-            }
-            if ($alreadyTrackedRadacct) {
-                continue;
-            }
-
-            if ($matchedAuthTarget !== null) {
-                $matchedAuthTarget->radacctid = (int)$session->radacctid;
-                $matchedAuthTarget->acctsessionid = (string)$session->acctsessionid;
-                $matchedAuthTarget->acctuniqueid = (string)$session->acctuniqueid;
-                $matchedAuthTarget->operator_name = (string)($session->operator_name ?? '');
-                if ($matchedAuthTarget->status === 'CONFIRMED' || $matchedAuthTarget->status === 'WAITING_OFFLINE') {
-                    $matchedAuthTarget->status = 'PENDING';
-                    $matchedAuthTarget->evidence_invalidated = 1;
-                    $matchedAuthTarget->evidence_revision = (int)$matchedAuthTarget->evidence_revision + 1;
-                }
-                $targetsTable->saveOrFail($matchedAuthTarget);
-                $insertedOrEnriched++;
-                continue;
-            }
-
-            $correlation = sprintf('radacct:%d:%s', (int)$session->radacctid, (string)$session->acctsessionid);
-            $stmt = $conn->prepare(
-                "INSERT IGNORE INTO mdu_revocation_targets
-                 (revocation_operation_id, target_correlation, occupancy_id, credential_ref, radacctid,
-                  username, acctsessionid, acctuniqueid, callingstationid, calledstationid,
-                  nasidentifier, nasipaddress, operator_name, delivery_method, enforcement_endpoint,
-                  status, created, modified)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RADIUS_COA', '', 'PENDING', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
-            );
-            $stmt->execute([
-                $lockedOp->operation_id,
-                $correlation,
-                $lockedOp->occupancy_id,
-                $usernamesToCredRef[$uname] ?? null,
-                (int)$session->radacctid,
-                $uname,
-                (string)$session->acctsessionid,
-                (string)$session->acctuniqueid,
-                $normMac,
-                (string)$session->calledstationid,
-                $nasIdent,
-                $nasIp,
-                (string)($session->operator_name ?? ''),
-            ]);
-            if ($stmt->rowCount() > 0) {
-                $insertedOrEnriched++;
             }
         }
 
