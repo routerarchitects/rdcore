@@ -9,6 +9,13 @@ use Cake\Http\Response;
 
 /**
  * Service-to-service Dynamic Client provisioning endpoints (/api/v1/mdu/dynamic-clients).
+ *
+ * Supports optional CoA disconnect routing fields persisted in dynamic_client_settings:
+ * - coaDeliveryMode: 'direct' | 'owgw_proxy'
+ * - apSerial: AP serial number (required for 'owgw_proxy')
+ * - coaIp: AP or OWGW destination IP (required when coaDeliveryMode is set)
+ * - coaPort: UDP port 1..65535 (defaults to 3799 when coaDeliveryMode is set)
+ * - coaSecret: write-only optional CoA shared secret (never returned in responses)
  */
 class DynamicClientsController extends MduApiController
 {

@@ -36,10 +36,8 @@ return [
             'defaultCoaPort' => (int)env('RADIUSDESK_COA_DEFAULT_PORT', 3799),
             // Mandatory FreeRADIUS authentication tracking in mdu_ppsk_auth_events is required as the sole source of disconnect targets.
             'mandatoryAuthTrackingEnabled' => filter_var(env('RADIUSDESK_MDU_MANDATORY_AUTH_TRACKING', 'true'), FILTER_VALIDATE_BOOLEAN),
-            // Disconnect-ACK or queue/API acceptance (OWPROV/hostapd) is never proof of Wi-Fi or Layer 2 isolation.
-            // OWPROV disconnect endpoint supports the existing shared-NAT deployment routing architecture when configured.
-            'owprovBaseUrl' => env('RADIUSDESK_OWPROV_BASE_URL', ''),
-            'owprovToken' => env('RADIUSDESK_OWPROV_TOKEN', ''),
+            // Disconnect-ACK is never proof of Wi-Fi or Layer 2 isolation.
+            // CoA/DM delivery uses explicit per-Dynamic-Client coa_delivery_mode ('direct' or 'owgw_proxy').
         ],
     ],
 ];

@@ -4,7 +4,6 @@ declare(strict_types=1);
 namespace App\Service\Mdu;
 
 use Cake\Core\Configure;
-use Cake\Http\Client;
 use Cake\I18n\FrozenTime;
 use Cake\ORM\TableRegistry;
 
@@ -22,6 +21,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         $nasIdentifier = trim((string)($target['nasidentifier'] ?? ''));
         $nasIp = trim((string)($target['nasipaddress'] ?? ''));
         $operatorName = trim((string)($target['operator_name'] ?? ''));
+        $isMduTarget = !empty($target['occupancy_id']);
 
         $dcTable = $locator->get('DynamicClients');
         $dc = $nasIdentifier !== ''
@@ -29,6 +29,15 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             : null;
 
         if ($dc) {
+            if (isset($target['cloud_id']) && (int)$target['cloud_id'] > 0 && (int)$dc->cloud_id !== (int)$target['cloud_id']) {
+                return [
+                    'reachable' => false,
+                    'deliveryMethod' => 'UNMAPPED',
+                    'endpoint' => $nasIp !== '' ? $nasIp : $nasIdentifier,
+                    'reason' => 'dynamic_client_cloud_mismatch',
+                ];
+            }
+
             if ((int)$dc->active === 0) {
                 return [
                     'reachable' => false,
@@ -38,36 +47,39 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
                 ];
             }
 
-            if ($dc->type === 'private_psk' && preg_match('/^(a_hosta_|m_hosta_)/', $operatorName) === 1) {
+            if (!$isMduTarget && $dc->type !== 'private_psk' && preg_match('/^(a_hosta_|m_hosta_)/', $operatorName) === 1) {
                 return $this->resolveHostapdApEndpoint($operatorName, $nasIdentifier, $nasIp);
             }
 
-            // Multiple APs behind one Property NAT IP share nasname; prefer OWPROV targeted disconnect
-            // keyed by logical NAS-Identifier unless explicit per-AP coa_secret/ppsk_coa_secret is set.
-            $owprovUrl = trim((string)Configure::read('Mdu.revocation.owprovBaseUrl', ''));
-            $hasExplicitCoaSecret = false;
-            foreach ((array)($dc->dynamic_client_settings ?? []) as $setting) {
-                if (in_array((string)$setting->name, ['coa_secret', 'ppsk_coa_secret'], true) && trim((string)$setting->value) !== '') {
-                    $hasExplicitCoaSecret = true;
-                    break;
-                }
-            }
-            if (!$hasExplicitCoaSecret && $owprovUrl !== '' && $nasIdentifier !== '' && $dc->type === 'private_psk') {
-                return [
-                    'reachable' => true,
-                    'deliveryMethod' => 'OWPROV_DISCONNECT',
-                    'endpoint' => rtrim($owprovUrl, '/'),
-                    'details' => ['nasidentifier' => $nasIdentifier, 'nasipaddress' => $nasIp],
-                ];
+            $settings = $this->extractDynamicClientSettingsMap($dc);
+            $mode = strtolower(trim((string)($settings['coa_delivery_mode'] ?? '')));
+
+            if ($mode === 'direct') {
+                return $this->extractCoaEndpointFromDynamicClient($dc, $settings);
             }
 
-            $coa = $this->extractCoaEndpointFromDynamicClient($dc, $nasIp);
-            if ($coa !== null) {
-                return $coa;
+            if ($mode === 'owgw_proxy') {
+                return $this->extractOwgwProxyEndpointFromDynamicClient($dc, $settings, $nasIdentifier);
             }
+
+            return [
+                'reachable' => false,
+                'deliveryMethod' => 'UNMAPPED',
+                'endpoint' => $nasIp !== '' ? $nasIp : $nasIdentifier,
+                'reason' => $mode === '' ? 'missing_coa_delivery_mode' : 'invalid_coa_delivery_mode',
+            ];
         }
 
-        // Check NAS table by nasidentifier or nasname (IP)
+        if ($isMduTarget) {
+            return [
+                'reachable' => false,
+                'deliveryMethod' => 'UNMAPPED',
+                'endpoint' => $nasIp !== '' ? $nasIp : $nasIdentifier,
+                'reason' => 'no_reachable_enforcement_endpoint',
+            ];
+        }
+
+        // Legacy non-MDU NAS table lookup by nasidentifier or nasname (IP)
         $nasTable = $locator->get('Nas');
         $orConditions = [];
         if ($nasIdentifier !== '') {
@@ -109,17 +121,6 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             }
         }
 
-        // Optional conditional OWPROV endpoint lookup if configured
-        $owprovUrl = trim((string)Configure::read('Mdu.revocation.owprovBaseUrl', ''));
-        if ($owprovUrl !== '' && ($nasIdentifier !== '' || $nasIp !== '')) {
-            return [
-                'reachable' => true,
-                'deliveryMethod' => 'OWPROV_DISCONNECT',
-                'endpoint' => rtrim($owprovUrl, '/'),
-                'details' => ['nasidentifier' => $nasIdentifier, 'nasipaddress' => $nasIp],
-            ];
-        }
-
         return [
             'reachable' => false,
             'deliveryMethod' => 'UNMAPPED',
@@ -141,15 +142,12 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         }
 
         $method = (string)($endpoint['deliveryMethod'] ?? '');
-        if ($method === 'APDESK_HOSTAPD' || $method === 'MESHDESK_HOSTAPD') {
+        $isMduTarget = !empty($target['occupancy_id']);
+        if (($method === 'APDESK_HOSTAPD' || $method === 'MESHDESK_HOSTAPD') && !$isMduTarget) {
             return $this->dispatchHostapdAction($target, $endpoint);
         }
 
-        if ($method === 'OWPROV_DISCONNECT') {
-            return $this->dispatchOwprovDisconnect($target, $endpoint);
-        }
-
-        if ($method === 'RADIUS_COA') {
+        if ($method === 'RADIUS_COA' || $method === 'OWGW_PROXY') {
             return $this->dispatchRadclientDisconnect($target, $endpoint);
         }
 
@@ -257,21 +255,54 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         ];
     }
 
-    private function extractCoaEndpointFromDynamicClient($dc, string $nasIp): ?array
+    private function extractDynamicClientSettingsMap($dc): array
     {
         $settings = [];
         foreach ((array)($dc->dynamic_client_settings ?? []) as $setting) {
             $settings[(string)$setting->name] = (string)$setting->value;
         }
 
-        $secret = $settings['coa_secret']
-            ?? $settings['ppsk_coa_secret']
-            ?? (string)Configure::read('DynamicClients.shared_secret', '');
-        $port = (int)($settings['coa_port'] ?? Configure::read('Mdu.revocation.defaultCoaPort', 3799));
-        $ip = $nasIp !== '' ? $nasIp : (string)($dc->last_contact_ip ?? '');
+        return $settings;
+    }
 
-        if ($ip === '' || $secret === '') {
-            return null;
+    private function resolveDasSecret($dc, array $settings): string
+    {
+        $explicit = trim((string)($settings['coa_secret'] ?? $settings['ppsk_coa_secret'] ?? ''));
+        if ($explicit !== '') {
+            return $explicit;
+        }
+
+        $shared = trim((string)Configure::read('DynamicClients.shared_secret', ''));
+        if ($shared !== '') {
+            return $shared;
+        }
+
+        if (!empty($dc->cloud_id)) {
+            $nas = TableRegistry::getTableLocator()->get('Nas')->find()
+                ->where(['cloud_id' => (int)$dc->cloud_id, 'active' => 1])
+                ->order(['id' => 'ASC'])
+                ->first();
+            if ($nas && trim((string)$nas->secret) !== '') {
+                return (string)$nas->secret;
+            }
+        }
+
+        return '';
+    }
+
+    private function extractCoaEndpointFromDynamicClient($dc, array $settings): array
+    {
+        $ip = trim((string)($settings['coa_ip'] ?? ''));
+        $port = (int)($settings['coa_port'] ?? Configure::read('Mdu.revocation.defaultCoaPort', 3799));
+        $secret = $this->resolveDasSecret($dc, $settings);
+
+        if ($ip === '' || filter_var($ip, FILTER_VALIDATE_IP) === false || $port < 1 || $port > 65535 || $secret === '') {
+            return [
+                'reachable' => false,
+                'deliveryMethod' => 'UNMAPPED',
+                'endpoint' => $ip !== '' ? $ip : (string)$dc->nasidentifier,
+                'reason' => $secret === '' ? 'missing_coa_secret' : 'missing_or_invalid_coa_endpoint',
+            ];
         }
 
         if (($dc->monitor ?? 'off') !== 'off' && $dc->last_contact instanceof FrozenTime) {
@@ -293,6 +324,48 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             'ip' => $ip,
             'port' => $port,
             'secret' => $secret,
+        ];
+    }
+
+    private function extractOwgwProxyEndpointFromDynamicClient($dc, array $settings, string $nasIdentifier): array
+    {
+        $ip = trim((string)($settings['coa_ip'] ?? ''));
+        $port = (int)($settings['coa_port'] ?? Configure::read('Mdu.revocation.defaultCoaPort', 3799));
+        $apSerial = strtolower(trim((string)($settings['ap_serial'] ?? '')));
+        $secret = $this->resolveDasSecret($dc, $settings);
+
+        if ($apSerial === '') {
+            return [
+                'reachable' => false,
+                'deliveryMethod' => 'UNMAPPED',
+                'endpoint' => $nasIdentifier,
+                'reason' => 'missing_ap_serial_for_owgw_proxy',
+            ];
+        }
+
+        if ($ip === '' || filter_var($ip, FILTER_VALIDATE_IP) === false || $port < 1 || $port > 65535 || $secret === '') {
+            return [
+                'reachable' => false,
+                'deliveryMethod' => 'UNMAPPED',
+                'endpoint' => $ip !== '' ? $ip : $nasIdentifier,
+                'reason' => $secret === '' ? 'missing_coa_secret' : 'missing_or_invalid_owgw_coa_endpoint',
+            ];
+        }
+
+        return [
+            'reachable' => true,
+            'deliveryMethod' => 'OWGW_PROXY',
+            'endpoint' => sprintf('%s:%d', $ip, $port),
+            'ip' => $ip,
+            'port' => $port,
+            'secret' => $secret,
+            'apSerial' => $apSerial,
+            'details' => [
+                'nasidentifier' => $nasIdentifier,
+                'apSerial' => $apSerial,
+                'coaIp' => $ip,
+                'coaPort' => $port,
+            ],
         ];
     }
 
@@ -433,51 +506,6 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         ];
     }
 
-    private function dispatchOwprovDisconnect(array $target, array $endpoint): array
-    {
-        $baseUrl = (string)$endpoint['endpoint'];
-        $token = (string)Configure::read('Mdu.revocation.owprovToken', '');
-        $http = new Client(['timeout' => 5]);
-        $headers = ['Content-Type' => 'application/json'];
-        if ($token !== '') {
-            $headers['Authorization'] = 'Bearer ' . $token;
-        }
-
-        try {
-            $response = $http->post(
-                $baseUrl . '/api/v1/wifi/disconnect',
-                json_encode([
-                    'username' => $target['username'] ?? '',
-                    'acctSessionId' => '',
-                    'callingStationId' => $target['callingstationid'] ?? '',
-                    'nasIdentifier' => $target['nasidentifier'] ?? '',
-                    'nasIpAddress' => $target['nasipaddress'] ?? '',
-                ]),
-                ['headers' => $headers]
-            );
-
-            $ok = $response->isOk();
-
-            return [
-                'dispatched' => $ok,
-                'apiAccepted' => $ok,
-                'ack' => false,
-                'outcome' => $ok ? 'http_accepted_unacknowledged' : 'http_error',
-                'retryable' => !$ok,
-                'error' => $ok ? null : ('owprov_http_' . $response->getStatusCode()),
-            ];
-        } catch (\Throwable $e) {
-            return [
-                'dispatched' => false,
-                'apiAccepted' => false,
-                'ack' => false,
-                'outcome' => 'delivery_failure',
-                'retryable' => true,
-                'error' => 'owprov_exception: ' . $e->getMessage(),
-            ];
-        }
-    }
-
     private function dispatchRadclientDisconnect(array $target, array $endpoint): array
     {
         $radclient = (string)Configure::read('Mdu.revocation.radclientPath', '/usr/bin/radclient');
@@ -491,11 +519,14 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             ];
         }
 
+        $isOwgwProxy = ((string)($endpoint['deliveryMethod'] ?? '')) === 'OWGW_PROXY';
         $attrs = [];
         if (!empty($target['username'])) {
             $attrs[] = "User-Name = '" . $this->escapeRadiusAttr((string)$target['username']) . "'";
         }
-        if (!empty($target['nasipaddress'])) {
+        // Omit NAS-IP-Address for OWGW_PROXY because AP radius-gw-proxy rewrites TLV_NAS_IP
+        // in-place to 127.0.0.1 without recomputing the Request Authenticator.
+        if (!$isOwgwProxy && !empty($target['nasipaddress'])) {
             $attrs[] = "NAS-IP-Address = '" . $this->escapeRadiusAttr((string)$target['nasipaddress']) . "'";
         }
         if (!empty($target['nasidentifier'])) {
@@ -503,6 +534,19 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         }
         if (!empty($target['callingstationid'])) {
             $attrs[] = "Calling-Station-Id = '" . $this->escapeRadiusAttr((string)$target['callingstationid']) . "'";
+        }
+        if ($isOwgwProxy) {
+            $apSerial = trim((string)($endpoint['apSerial'] ?? $endpoint['details']['apSerial'] ?? ''));
+            if ($apSerial === '') {
+                return [
+                    'dispatched' => false,
+                    'ack' => false,
+                    'outcome' => 'permanent_config_failure',
+                    'retryable' => false,
+                    'error' => 'missing_ap_serial_for_owgw_proxy',
+                ];
+            }
+            $attrs[] = "TIP-Serial = '" . $this->escapeRadiusAttr($apSerial) . "'";
         }
 
         if ($attrs === []) {

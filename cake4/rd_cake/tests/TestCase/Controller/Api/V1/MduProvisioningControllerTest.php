@@ -413,7 +413,7 @@ class MduProvisioningControllerTest extends TestCase
         ]));
         $this->assertResponseCode(409);
 
-        // Verify RadiusDisconnectExecutor prefers OWPROV_DISCONNECT for private_psk behind shared NAT IP
+        // Verify RadiusDisconnectExecutor returns UNMAPPED when coa_delivery_mode is missing (never guesses OWPROV)
         $dcTable = TableRegistry::getTableLocator()->get('DynamicClients');
         $dcTable->saveOrFail($dcTable->newEntity([
             'cloud_id' => $this->cloud10Id,
@@ -423,16 +423,84 @@ class MduProvisioningControllerTest extends TestCase
             'type' => 'private_psk',
         ]));
 
-        Configure::write('Mdu.revocation.owprovBaseUrl', 'https://owprov.example.test');
         $executor = new RadiusDisconnectExecutor();
         $endpoint = $executor->resolveEndpoint([
+            'occupancy_id' => 'occ-nat-unmapped',
             'nasidentifier' => 'ap-nat-01',
             'nasipaddress' => '203.0.113.10',
             'operator_name' => '',
         ]);
-        $this->assertTrue($endpoint['reachable']);
-        $this->assertSame('OWPROV_DISCONNECT', $endpoint['deliveryMethod']);
-        $this->assertSame('ap-nat-01', $endpoint['details']['nasidentifier']);
+        $this->assertFalse($endpoint['reachable']);
+        $this->assertSame('UNMAPPED', $endpoint['deliveryMethod']);
+        $this->assertSame('missing_coa_delivery_mode', $endpoint['reason']);
+
+        // Register Dynamic Client with explicit owgw_proxy routing and verify GET/PATCH/idempotency + secret non-disclosure
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'cloudId' => $this->cloud10Id,
+            'name' => 'AP-OWGW-1',
+            'nasIdentifier' => 'ap-owgw-01',
+            'availableForAll' => true,
+            'coaDeliveryMode' => 'owgw_proxy',
+            'apSerial' => 'AABBCCDDEEFF',
+            'coaIp' => '10.10.0.20',
+            'coaPort' => 3799,
+            'coaSecret' => 'SuperSecretCoA',
+        ]));
+        $this->assertResponseCode(201);
+        $regBody = json_decode((string)$this->_response->getBody(), true);
+        $this->assertSame('owgw_proxy', $regBody['coaDeliveryMode']);
+        $this->assertSame('aabbccddeeff', $regBody['apSerial']);
+        $this->assertSame('10.10.0.20', $regBody['coaIp']);
+        $this->assertSame(3799, $regBody['coaPort']);
+        $this->assertArrayNotHasKey('coaSecret', $regBody);
+
+        // Idempotent replay with same config returns 200
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'cloudId' => $this->cloud10Id,
+            'name' => 'AP-OWGW-1',
+            'nasIdentifier' => 'ap-owgw-01',
+            'availableForAll' => true,
+            'coaDeliveryMode' => 'owgw_proxy',
+            'apSerial' => 'aabbccddeeff',
+            'coaIp' => '10.10.0.20',
+            'coaPort' => 3799,
+            'coaSecret' => 'SuperSecretCoA',
+        ]));
+        $this->assertResponseCode(200);
+
+        // GET by nasIdentifier returns non-secret routing fields
+        $this->setAuthRequest($this->cloud10Token);
+        $this->get('/api/v1/mdu/dynamic-clients/by-nas-identifier/ap-owgw-01');
+        $this->assertResponseCode(200);
+        $getBody = json_decode((string)$this->_response->getBody(), true);
+        $this->assertSame('owgw_proxy', $getBody['coaDeliveryMode']);
+        $this->assertArrayNotHasKey('coaSecret', $getBody);
+
+        // Partial PATCH to direct mode preserves coaPort and rejects invalid merged states
+        $this->setAuthRequest($this->cloud10Token);
+        $this->patch('/api/v1/mdu/dynamic-clients/' . (int)$regBody['dynamicClientId'], json_encode([
+            'coaDeliveryMode' => 'direct',
+            'coaIp' => '10.20.0.15',
+        ]));
+        $this->assertResponseCode(200);
+        $patchBody = json_decode((string)$this->_response->getBody(), true);
+        $this->assertSame('direct', $patchBody['coaDeliveryMode']);
+        $this->assertSame('10.20.0.15', $patchBody['coaIp']);
+        $this->assertSame(3799, $patchBody['coaPort']);
+
+        // Invalid routing: owgw_proxy without apSerial rejected 422
+        $this->setAuthRequest($this->cloud10Token);
+        $this->post('/api/v1/mdu/dynamic-clients/register', json_encode([
+            'cloudId' => $this->cloud10Id,
+            'name' => 'AP-OWGW-BAD',
+            'nasIdentifier' => 'ap-owgw-bad',
+            'availableForAll' => true,
+            'coaDeliveryMode' => 'owgw_proxy',
+            'coaIp' => '10.10.0.20',
+        ]));
+        $this->assertResponseCode(422);
     }
 
     public function testDynamicClientRollbackOnRealmOrSettingsFailureAndNoFalseSuccess(): void

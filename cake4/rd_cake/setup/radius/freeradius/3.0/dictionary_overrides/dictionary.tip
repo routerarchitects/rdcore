@@ -1,0 +1,8 @@
+# TIP / OpenWiFi vendor dictionary for OWGW CoA/DM proxy routing (Vendor ID 58888)
+VENDOR		TIP			58888
+
+BEGIN-VENDOR	TIP
+ATTRIBUTE	TIP-Serial		1	string
+ATTRIBUTE	TIP-AAA-IPv4-Addr	2	ipaddr
+ATTRIBUTE	TIP-AAA-IPv6-Addr	3	ipv6addr
+END-VENDOR	TIP

@@ -1163,30 +1163,6 @@ class MduRevocationService
                 return $ackRes;
             }
 
-            if (!empty($dispatch['apiAccepted'])) {
-                $handoffRes = $this->handleOwprovDeliveryHandoff(
-                    $operationId,
-                    $workerId,
-                    $claimGen,
-                    $targetId,
-                    $targetsTable,
-                    $deliveryMethod,
-                    $enforcementEndpoint,
-                    $dispatch,
-                    $dispatchExpectedRevision,
-                    $expectedAttempts
-                );
-                if ($handoffRes['status'] === 'evidence_revision_mismatch') {
-                    if ($reconcileAttempts >= $maxReconcileRetries) {
-                        return ['status' => 'waiting'];
-                    }
-                    $reconcileAttempts++;
-                    continue;
-                }
-
-                return $handoffRes;
-            }
-
             $failRes = $this->handleDisconnectFailure(
                 $operationId,
                 $workerId,
@@ -1781,68 +1757,6 @@ class MduRevocationService
                     return ['status' => 'evidence_revision_mismatch'];
                 }
             }
-        }
-
-        return ['status' => 'ok'];
-    }
-
-    private function handleOwprovDeliveryHandoff(
-        string $operationId,
-        string $workerId,
-        int $claimGen,
-        int $targetId,
-        $targetsTable,
-        string $deliveryMethod,
-        string $enforcementEndpoint,
-        array $dispatch,
-        int $dispatchExpectedRevision,
-        int $expectedAttempts
-    ): array {
-        $handoffSave = $this->executeWithValidClaim(
-            $operationId,
-            $workerId,
-            $claimGen,
-            function ($conn, $lockedOp) use (
-                $targetsTable,
-                $targetId,
-                $deliveryMethod,
-                $enforcementEndpoint,
-                $dispatch,
-                $dispatchExpectedRevision,
-                $expectedAttempts
-            ): string {
-                $freshTarget = $targetsTable->find()
-                    ->where(['id' => $targetId, 'revocation_operation_id' => $lockedOp->operation_id])
-                    ->epilog('FOR UPDATE')
-                    ->first();
-                if (!$freshTarget || ($freshTarget->status === MduLifecycleStates::TARGET_CONFIRMED && !(bool)$freshTarget->evidence_invalidated)) {
-                    return 'skipped';
-                }
-                if ((int)$freshTarget->evidence_revision !== $dispatchExpectedRevision) {
-                    return 'evidence_revision_mismatch';
-                }
-                if ((int)$freshTarget->attempt_count !== $expectedAttempts) {
-                    return 'skipped';
-                }
-                $this->transitions->markTargetDisconnectSent(
-                    $targetsTable,
-                    $freshTarget,
-                    $expectedAttempts + 1,
-                    $deliveryMethod,
-                    $enforcementEndpoint,
-                    $dispatch
-                );
-
-                return 'saved';
-            },
-            [MduLifecycleStates::REVOCATION_PHASE_SESSIONS, MduLifecycleStates::REVOCATION_PHASE_COMPLETED]
-        );
-
-        if (!$handoffSave['claimed']) {
-            return ['status' => 'claim_lost'];
-        }
-        if ($handoffSave['result'] === 'evidence_revision_mismatch') {
-            return ['status' => 'evidence_revision_mismatch'];
         }
 
         return ['status' => 'ok'];

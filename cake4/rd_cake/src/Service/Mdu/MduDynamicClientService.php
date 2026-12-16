@@ -101,7 +101,7 @@ class MduDynamicClientService
                     if ($this->matchesRequestedConfig($existing, $assignedRealms, $existingSettings, $config)) {
                         return [
                             'status' => 200,
-                            'body' => $this->formatDynamicClient($existing, $assignedRealms, false),
+                            'body' => $this->formatDynamicClient($existing, $assignedRealms, false, $existingSettings),
                         ];
                     }
 
@@ -146,10 +146,11 @@ class MduDynamicClientService
 
                 $this->syncRealms($dcrTable, (int)$dc->id, $effectiveRealmIds);
                 $this->syncPpskSettings($dcsTable, (int)$dc->id, $config['settings']);
+                $savedSettings = $this->loadSettingsMap($dcsTable, (int)$dc->id);
 
                 return [
                     'status' => 201,
-                    'body' => $this->formatDynamicClient($dc, $effectiveRealmIds, true),
+                    'body' => $this->formatDynamicClient($dc, $effectiveRealmIds, true, $savedSettings),
                 ];
             });
         } catch (Throwable $e) {
@@ -176,7 +177,7 @@ class MduDynamicClientService
                     if ($this->matchesRequestedConfig($existing, $assignedRealms, $existingSettings, $config)) {
                         return [
                             'status' => 200,
-                            'body' => $this->formatDynamicClient($existing, $assignedRealms, false),
+                            'body' => $this->formatDynamicClient($existing, $assignedRealms, false, $existingSettings),
                         ];
                     }
 
@@ -219,8 +220,9 @@ class MduDynamicClientService
             ->all()
             ->extract('realm_id')
             ->toList();
+        $settings = $this->loadSettingsMap($locator->get('DynamicClientSettings'), (int)$dc->id);
 
-        return ['status' => 200, 'body' => $this->formatDynamicClient($dc, array_map('intval', $realmIds))];
+        return ['status' => 200, 'body' => $this->formatDynamicClient($dc, array_map('intval', $realmIds), null, $settings)];
     }
 
     public function updateDynamicClient(int $dynamicClientId, array $payload, array $client): array
@@ -327,6 +329,20 @@ class MduDynamicClientService
                     }
                 }
 
+                $existingSettings = $this->loadSettingsMap($dcsTable, (int)$dc->id);
+                $mergedSettings = $existingSettings;
+                foreach ($settingsUpdate as $k => $v) {
+                    if ($v === null) {
+                        unset($mergedSettings[$k]);
+                    } else {
+                        $mergedSettings[$k] = $v;
+                    }
+                }
+                $routingErr = $this->validateMergedRoutingSettings($mergedSettings, $settingsUpdate);
+                if ($routingErr !== null) {
+                    return $routingErr;
+                }
+
                 if ($updatesPrecheck !== []) {
                     $dcTable->patchEntity($dc, $updatesPrecheck);
                     if (!$dcTable->save($dc)) {
@@ -339,6 +355,7 @@ class MduDynamicClientService
                 }
 
                 $this->syncPpskSettings($dcsTable, (int)$dc->id, $settingsUpdate);
+                $savedSettings = $this->loadSettingsMap($dcsTable, (int)$dc->id);
 
                 $currentRealms = $this->normalizeIntList(
                     $dcrTable->find()
@@ -348,7 +365,7 @@ class MduDynamicClientService
                         ->toList()
                 );
 
-                return ['status' => 200, 'body' => $this->formatDynamicClient($dc, $currentRealms)];
+                return ['status' => 200, 'body' => $this->formatDynamicClient($dc, $currentRealms, null, $savedSettings)];
             });
         } catch (Throwable $e) {
             if ($this->isValidationFailure($e)) {
@@ -527,6 +544,11 @@ class MduDynamicClientService
             $ppskRecordMac = $parsedMac ? '1' : '0';
         }
 
+        $routingRes = $this->normalizeRoutingRegistrationFields($payload);
+        if (!$routingRes['ok']) {
+            return $routingRes;
+        }
+
         return [
             'ok' => true,
             'config' => [
@@ -541,11 +563,11 @@ class MduDynamicClientService
                 'defaultKey' => $defaultKeyRes['value'] ?? '',
                 'availableForAll' => $availableForAll,
                 'realmIds' => $availableForAll ? [] : $realmIds,
-                'settings' => [
+                'settings' => array_merge([
                     'ppsk_default_vlan' => $ppskVlanRes['value'] !== null ? (string)$ppskVlanRes['value'] : null,
                     'ppsk_default_key' => $ppskKeyRes['value'],
                     'ppsk_record_mac' => $ppskRecordMac,
-                ],
+                ], $routingRes['settings']),
             ],
         ];
     }
@@ -635,6 +657,12 @@ class MduDynamicClientService
                 $settings['ppsk_record_mac'] = $parsedMac ? '1' : '0';
             }
         }
+
+        $routingUpdateRes = $this->normalizeRoutingUpdateFields($payload);
+        if (!$routingUpdateRes['ok']) {
+            return $routingUpdateRes;
+        }
+        $settings = array_merge($settings, $routingUpdateRes['settings']);
 
         $explicitAvailableForAll = null;
         if (array_key_exists('availableForAll', $payload) && $payload['availableForAll'] !== null) {
@@ -834,6 +862,18 @@ class MduDynamicClientService
             $res = $this->normalizeVlanSetting($raw, null, 'INVALID_PPSK_DEFAULT_VLAN', '');
             return ($res['ok'] && $res['value'] !== null) ? (string)$res['value'] : null;
         }
+        if ($settingName === 'coa_port') {
+            $res = $this->normalizeCoaPort($raw, null);
+            return ($res['ok'] && $res['value'] !== null) ? (string)$res['value'] : null;
+        }
+        if ($settingName === 'coa_delivery_mode') {
+            $norm = strtolower(trim($raw));
+            return in_array($norm, ['direct', 'owgw_proxy'], true) ? $norm : null;
+        }
+        if ($settingName === 'ap_serial') {
+            $norm = strtolower(trim($raw));
+            return $norm === '' ? null : $norm;
+        }
 
         return $raw === '' ? null : $raw;
     }
@@ -857,8 +897,21 @@ class MduDynamicClientService
         return $unique;
     }
 
-    private function formatDynamicClient($dc, array $realmIds, ?bool $created = null): array
+    private function formatDynamicClient($dc, array $realmIds, ?bool $created = null, array $settings = []): array
     {
+        $coaDeliveryMode = isset($settings['coa_delivery_mode']) && $settings['coa_delivery_mode'] !== ''
+            ? (string)$settings['coa_delivery_mode']
+            : null;
+        $apSerial = isset($settings['ap_serial']) && $settings['ap_serial'] !== ''
+            ? (string)$settings['ap_serial']
+            : null;
+        $coaIp = isset($settings['coa_ip']) && $settings['coa_ip'] !== ''
+            ? (string)$settings['coa_ip']
+            : null;
+        $coaPort = isset($settings['coa_port']) && $settings['coa_port'] !== ''
+            ? (int)$settings['coa_port']
+            : null;
+
         $out = [
             'success' => true,
             'dynamicClientId' => (int)$dc->id,
@@ -869,12 +922,156 @@ class MduDynamicClientService
             'active' => (bool)$dc->active,
             'availableForAll' => $realmIds === [],
             'realmIds' => $realmIds,
+            'coaDeliveryMode' => $coaDeliveryMode,
+            'apSerial' => $apSerial,
+            'coaIp' => $coaIp,
+            'coaPort' => $coaPort,
         ];
         if ($created !== null) {
             $out['created'] = $created;
         }
 
         return $out;
+    }
+
+    private function normalizeRoutingRegistrationFields(array $payload): array
+    {
+        $updateRes = $this->normalizeRoutingUpdateFields($payload);
+        if (!$updateRes['ok']) {
+            return $updateRes;
+        }
+        $settings = $updateRes['settings'];
+        $merged = [];
+        foreach (['coa_delivery_mode', 'ap_serial', 'coa_ip', 'coa_port', 'coa_secret'] as $key) {
+            if (isset($settings[$key]) && $settings[$key] !== null) {
+                $merged[$key] = $settings[$key];
+            } else {
+                $settings[$key] = null;
+            }
+        }
+        $err = $this->validateMergedRoutingSettings($merged, $settings);
+        if ($err !== null) {
+            return ['ok' => false, 'error' => $err];
+        }
+
+        return ['ok' => true, 'settings' => $settings];
+    }
+
+    private function normalizeRoutingUpdateFields(array $payload): array
+    {
+        $settings = [];
+
+        if (array_key_exists('coaDeliveryMode', $payload)) {
+            if ($payload['coaDeliveryMode'] === null) {
+                $settings['coa_delivery_mode'] = null;
+            } else {
+                if (!is_string($payload['coaDeliveryMode'])) {
+                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_DELIVERY_MODE', 'coaDeliveryMode must be direct or owgw_proxy.')];
+                }
+                $mode = strtolower(trim($payload['coaDeliveryMode']));
+                if (!in_array($mode, ['direct', 'owgw_proxy'], true)) {
+                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_DELIVERY_MODE', 'coaDeliveryMode must be direct or owgw_proxy.')];
+                }
+                $settings['coa_delivery_mode'] = $mode;
+            }
+        }
+
+        if (array_key_exists('apSerial', $payload)) {
+            if ($payload['apSerial'] === null) {
+                $settings['ap_serial'] = null;
+            } else {
+                if (!is_string($payload['apSerial'])) {
+                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_AP_SERIAL', 'apSerial must be a non-empty string <= 64 characters.')];
+                }
+                $serial = strtolower(trim($payload['apSerial']));
+                if ($serial === '' || strlen($serial) > 64 || preg_match('/^[a-z0-9:-]+$/', $serial) !== 1) {
+                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_AP_SERIAL', 'apSerial must be 1..64 alphanumeric/colon/hyphen characters.')];
+                }
+                $settings['ap_serial'] = $serial;
+            }
+        }
+
+        if (array_key_exists('coaIp', $payload)) {
+            if ($payload['coaIp'] === null) {
+                $settings['coa_ip'] = null;
+            } else {
+                if (!is_string($payload['coaIp'])) {
+                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_IP', 'coaIp must be a valid IPv4 or IPv6 address.')];
+                }
+                $ip = trim($payload['coaIp']);
+                if ($ip === '' || filter_var($ip, FILTER_VALIDATE_IP) === false) {
+                    return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_IP', 'coaIp must be a valid IPv4 or IPv6 address.')];
+                }
+                $settings['coa_ip'] = $ip;
+            }
+        }
+
+        if (array_key_exists('coaPort', $payload)) {
+            $portRes = $this->normalizeCoaPort($payload['coaPort'], null);
+            if (!$portRes['ok']) {
+                return $portRes;
+            }
+            $settings['coa_port'] = $portRes['value'] !== null ? (string)$portRes['value'] : null;
+        }
+
+        if (array_key_exists('coaSecret', $payload)) {
+            $secRes = $this->normalizeOptionalKeyString($payload['coaSecret'], 255, 'INVALID_COA_SECRET', 'coaSecret must be a string <= 255 characters.');
+            if (!$secRes['ok']) {
+                return $secRes;
+            }
+            $settings['coa_secret'] = $secRes['value'];
+        }
+
+        return ['ok' => true, 'settings' => $settings];
+    }
+
+    private function normalizeCoaPort($raw, ?int $default): array
+    {
+        if ($raw === null) {
+            return ['ok' => true, 'value' => $default];
+        }
+        if (is_int($raw)) {
+            $val = $raw;
+        } elseif (is_string($raw) && $raw !== '' && ctype_digit(trim($raw))) {
+            $val = (int)trim($raw);
+        } else {
+            return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_PORT', 'coaPort must be a valid UDP port (1..65535).')];
+        }
+        if ($val < 1 || $val > 65535) {
+            return ['ok' => false, 'error' => $this->error(422, 'INVALID_COA_PORT', 'coaPort must be a valid UDP port (1..65535).')];
+        }
+
+        return ['ok' => true, 'value' => $val];
+    }
+
+    private function validateMergedRoutingSettings(array $mergedSettings, array &$settingsUpdate): ?array
+    {
+        $mode = $mergedSettings['coa_delivery_mode'] ?? null;
+        $apSerial = $mergedSettings['ap_serial'] ?? null;
+        $coaIp = $mergedSettings['coa_ip'] ?? null;
+        $coaPort = $mergedSettings['coa_port'] ?? null;
+
+        if ($mode === null) {
+            if ($apSerial !== null || $coaIp !== null || $coaPort !== null) {
+                return $this->error(422, 'COA_DELIVERY_MODE_REQUIRED', 'coaDeliveryMode (direct or owgw_proxy) is required when routing fields are configured.');
+            }
+
+            return null;
+        }
+
+        if ($coaIp === null || filter_var($coaIp, FILTER_VALIDATE_IP) === false) {
+            return $this->error(422, 'COA_IP_REQUIRED', 'coaIp is required when coaDeliveryMode is configured.');
+        }
+
+        if ($coaPort === null) {
+            $settingsUpdate['coa_port'] = '3799';
+        }
+
+        if ($mode === 'owgw_proxy' && ($apSerial === null || $apSerial === '')) {
+            return $this->error(422, 'AP_SERIAL_REQUIRED', 'apSerial is required when coaDeliveryMode is owgw_proxy.');
+        }
+
+        return null;
     }
 
     private function isValidationFailure(Throwable $e): bool
