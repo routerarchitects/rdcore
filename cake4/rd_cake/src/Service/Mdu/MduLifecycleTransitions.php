@@ -252,11 +252,15 @@ final class MduLifecycleTransitions
         $target->delivery_method = $deliveryMethod;
         $target->enforcement_endpoint = $enforcementEndpoint;
         $target->evidence_invalidated = 0;
-        $target->disconnect_ack = !empty($dispatch['ack']) ? 1 : 0;
+        $target->disconnect_ack = 1;
         $target->status = MduLifecycleStates::TARGET_DISCONNECT_SENT;
         $target->next_retry_at = null;
-        $target->last_error = !empty($dispatch['ack']) ? null : ($dispatch['error'] ?? null);
-        $target->evidence_json = json_encode($dispatch);
+        $target->last_error = null;
+        $evidence = $dispatch;
+        if (!isset($evidence['outcome'])) {
+            $evidence['outcome'] = 'ack_received';
+        }
+        $target->evidence_json = json_encode($evidence);
         $targetsTable->saveOrFail($target);
     }
 
@@ -280,7 +284,11 @@ final class MduLifecycleTransitions
         }
         if ($dispatch !== null) {
             $target->evidence_invalidated = 0;
-            $target->evidence_json = json_encode($dispatch);
+            $evidence = $dispatch;
+            if (!isset($evidence['outcome'])) {
+                $evidence['outcome'] = 'permanent_failure';
+            }
+            $target->evidence_json = json_encode($evidence);
         }
         $target->status = MduLifecycleStates::TARGET_FAILED;
         $target->next_retry_at = null;

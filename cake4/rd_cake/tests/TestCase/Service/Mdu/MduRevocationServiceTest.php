@@ -37,6 +37,7 @@ class MduRevocationServiceTest extends TestCase
         $conn->execute('DELETE FROM realm_vlans');
         $conn->execute('DELETE FROM radcheck');
         $conn->execute('DELETE FROM radreply');
+        $conn->execute('DELETE FROM nas');
         $conn->execute('DELETE FROM dynamic_client_realms');
         $conn->execute('DELETE FROM dynamic_clients');
         $conn->execute('DELETE FROM permanent_users');
@@ -2493,9 +2494,10 @@ PERL;
         $targets = $targetsTable->find()->where(['revocation_operation_id' => 'REV-F29-1'])->all()->toList();
         $this->assertCount(2, $targets);
         foreach ($targets as $t) {
-            $this->assertSame(MduLifecycleStates::TARGET_DISCONNECT_SENT, (string)$t->status);
+            $this->assertSame(MduLifecycleStates::TARGET_PENDING, (string)$t->status);
             $this->assertSame(0, (int)$t->disconnect_ack);
             $this->assertSame(0, (int)$t->session_closed_confirmed);
+            $this->assertNotNull($t->next_retry_at);
             $this->assertStringStartsWith('auth:', (string)$t->target_correlation);
         }
 
@@ -2913,6 +2915,127 @@ PERL;
         $tRep = $targetsTable->find()->where(['revocation_operation_id' => $cleanupId])->firstOrFail();
         $this->assertSame(MduLifecycleStates::TARGET_FAILED, (string)$tRep->status);
         $this->assertStringContainsString('skipped_ambiguous_replacement', (string)$tRep->last_error);
+    }
+
+    public function testComment3DirectCoaOnlyAckNakTimeoutAndUnsafeTransportExcluded(): void
+    {
+        $ppskSvc = new MduPpskService();
+        $targetsTable = TableRegistry::getTableLocator()->get('MduRevocationTargets');
+        $dcTable = TableRegistry::getTableLocator()->get('DynamicClients');
+        $realExec = new \App\Service\Mdu\RadiusDisconnectExecutor();
+
+        // 1. Unsafe asynchronous delivery (APDESK_HOSTAPD / MESHDESK_HOSTAPD / OWPROV_DISCONNECT) is excluded for MDU.
+        $dcTable->saveOrFail($dcTable->newEntity([
+            'name' => 'dc-c3-unsafe',
+            'nasidentifier' => 'ap-c3-unsafe',
+            'calledstationid' => '',
+            'type' => 'private_psk',
+            'active' => 1,
+            'available_to_siblings' => 1,
+            'data_limit_active' => 0,
+            'daily_data_limit_active' => 0,
+            'default_vlan' => 0,
+            'default_key' => '',
+        ]));
+
+        \Cake\Core\Configure::write('Mdu.revocation.owprovBaseUrl', 'http://127.0.0.1:19999');
+        try {
+            $epHostapd = $realExec->resolveEndpoint([
+                'nasidentifier' => 'ap-c3-unsafe',
+                'nasipaddress' => '10.90.0.1',
+                'operator_name' => 'a_hosta_1_1',
+            ]);
+            $this->assertFalse($epHostapd['reachable']);
+            $this->assertSame('UNSAFE_ASYNC_HOSTAPD', $epHostapd['deliveryMethod']);
+            $this->assertSame('unsafe_async_transport_excluded', $epHostapd['reason']);
+
+            $epOwprov = $realExec->resolveEndpoint([
+                'nasidentifier' => 'ap-c3-unsafe',
+                'nasipaddress' => '10.90.0.1',
+                'operator_name' => '',
+            ]);
+            $this->assertFalse($epOwprov['reachable']);
+            $this->assertSame('UNMAPPED', $epOwprov['deliveryMethod']);
+        } finally {
+            \Cake\Core\Configure::delete('Mdu.revocation.owprovBaseUrl');
+        }
+
+        // Dispatch level rejects non-RADIUS_COA methods permanently.
+        foreach (['APDESK_HOSTAPD', 'MESHDESK_HOSTAPD', 'OWPROV_DISCONNECT'] as $unsafeMethod) {
+            $blockedDispatch = $realExec->dispatchDisconnect(
+                ['username' => 'u@mdu'],
+                ['reachable' => true, 'deliveryMethod' => $unsafeMethod, 'endpoint' => 'http://127.0.0.1']
+            );
+            $this->assertFalse($blockedDispatch['dispatched']);
+            $this->assertFalse($blockedDispatch['ack']);
+            $this->assertFalse($blockedDispatch['retryable']);
+            $this->assertSame('unsupported_or_unsafe_delivery_method', $blockedDispatch['outcome']);
+        }
+
+        // 2. NAK with Error-Cause -> ack=false, outcome=nak_received, retryable=false, target FAILED (no automatic retry),
+        //    while mandatory revocation completes and fresh provisioning succeeds.
+        $tmpDir = sys_get_temp_dir() . '/c3_radclient_' . uniqid('', true);
+        mkdir($tmpDir, 0777, true);
+        $fakeRadclient = $tmpDir . '/radclient';
+        try {
+            file_put_contents(
+                $fakeRadclient,
+                "#!/bin/sh\necho 'Sending Disconnect-Request Id 1 to 10.90.0.2:3799'\necho 'Received Disconnect-NAK Id 1 from 10.90.0.2:3799 Error-Cause = Session-Context-Not-Found'\nexit 1\n"
+            );
+            chmod($fakeRadclient, 0755);
+            \Cake\Core\Configure::write('Mdu.revocation.radclientPath', $fakeRadclient);
+
+            $nakDispatch = $realExec->dispatchDisconnect([
+                'username' => 'c3_nak@rev-prop',
+                'callingstationid' => 'AA-FF-00-00-00-01',
+                'nasidentifier' => 'ap-c3-nak',
+                'nasipaddress' => '10.90.0.2',
+            ], ['reachable' => true, 'deliveryMethod' => 'RADIUS_COA', 'ip' => '10.90.0.2', 'port' => 3799, 'secret' => 'testing123']);
+            $this->assertTrue($nakDispatch['dispatched']);
+            $this->assertFalse($nakDispatch['ack']);
+            $this->assertSame('nak_received', $nakDispatch['outcome']);
+            $this->assertSame('Session-Context-Not-Found', $nakDispatch['errorCause']);
+            $this->assertFalse($nakDispatch['retryable']);
+
+            $nasTable = TableRegistry::getTableLocator()->get('Nas');
+            $nasTable->saveOrFail($nasTable->newEntity([
+                'nasname' => '10.90.0.2',
+                'shortname' => 'ap-c3-nak',
+                'nasidentifier' => 'ap-c3-nak',
+                'type' => 'other',
+                'secret' => 'testing123',
+                'coa_port' => 3799,
+            ]));
+
+            $occNak = 'occ-c3-nak';
+            $pNak = $ppskSvc->ensureActive($this->ensurePayload('OP-C3-NAK-1', $occNak, 1, 'c3_nak@rev-prop', 'C3NakSecret1'));
+            $this->recordAuthEvent((string)$pNak['body']['credentialRef'], $occNak, 'c3_nak@rev-prop', 'AA-FF-00-00-00-01', 'ap-c3-nak', '10.90.0.2');
+
+            $revSvc = new MduRevocationService($realExec);
+            $revSvc->initiateRevocation([
+                'operationId' => 'REV-C3-NAK',
+                'occupancyId' => $occNak,
+                'accessGeneration' => 1,
+                'scope' => 'CORRECTIVE_CREDENTIAL',
+                'targetOperationId' => 'OP-C3-NAK-1',
+            ]);
+            $nakRes = $revSvc->processOperation('REV-C3-NAK', 'w-c3-nak');
+            $this->assertSame('COMPLETED', $nakRes['aggregateStatus']);
+            $tNak = $targetsTable->find()->where(['revocation_operation_id' => 'REV-C3-NAK'])->firstOrFail();
+            $this->assertSame(MduLifecycleStates::TARGET_FAILED, (string)$tNak->status);
+            $this->assertSame(1, (int)$tNak->attempt_count);
+            $this->assertNull($tNak->next_retry_at);
+            $evNak = json_decode((string)$tNak->evidence_json, true);
+            $this->assertSame('nak_received', $evNak['outcome']);
+
+            // Fresh authorized provisioning succeeds despite NAK cleanup failure.
+            $freshAfterNak = $ppskSvc->ensureActive($this->ensurePayload('OP-C3-NAK-2', $occNak, 1, 'c3_nak_2@rev-prop', 'C3NakSecret2'));
+            $this->assertSame(201, $freshAfterNak['status']);
+        } finally {
+            \Cake\Core\Configure::delete('Mdu.revocation.radclientPath');
+            @unlink($fakeRadclient);
+            @rmdir($tmpDir);
+        }
     }
 }
 

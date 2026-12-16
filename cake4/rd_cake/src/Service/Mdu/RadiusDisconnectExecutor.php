@@ -38,32 +38,18 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
                 ];
             }
 
-            if ($dc->type === 'private_psk' && preg_match('/^(a_hosta_|m_hosta_)/', $operatorName) === 1) {
-                return $this->resolveHostapdApEndpoint($operatorName, $nasIdentifier, $nasIp);
-            }
-
-            // Multiple APs behind one Property NAT IP share nasname; prefer OWPROV targeted disconnect
-            // keyed by logical NAS-Identifier unless explicit per-AP coa_secret/ppsk_coa_secret is set.
-            $owprovUrl = trim((string)Configure::read('Mdu.revocation.owprovBaseUrl', ''));
-            $hasExplicitCoaSecret = false;
-            foreach ((array)($dc->dynamic_client_settings ?? []) as $setting) {
-                if (in_array((string)$setting->name, ['coa_secret', 'ppsk_coa_secret'], true) && trim((string)$setting->value) !== '') {
-                    $hasExplicitCoaSecret = true;
-                    break;
-                }
-            }
-            if (!$hasExplicitCoaSecret && $owprovUrl !== '' && $nasIdentifier !== '' && $dc->type === 'private_psk') {
-                return [
-                    'reachable' => true,
-                    'deliveryMethod' => 'OWPROV_DISCONNECT',
-                    'endpoint' => rtrim($owprovUrl, '/'),
-                    'details' => ['nasidentifier' => $nasIdentifier, 'nasipaddress' => $nasIp],
-                ];
-            }
-
             $coa = $this->extractCoaEndpointFromDynamicClient($dc, $nasIp);
             if ($coa !== null) {
                 return $coa;
+            }
+
+            if ($dc->type === 'private_psk' && preg_match('/^(a_hosta_|m_hosta_)/', $operatorName) === 1) {
+                return [
+                    'reachable' => false,
+                    'deliveryMethod' => 'UNSAFE_ASYNC_HOSTAPD',
+                    'endpoint' => $nasIp !== '' ? $nasIp : $nasIdentifier,
+                    'reason' => 'unsafe_async_transport_excluded',
+                ];
             }
         }
 
@@ -109,17 +95,6 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             }
         }
 
-        // Optional conditional OWPROV endpoint lookup if configured
-        $owprovUrl = trim((string)Configure::read('Mdu.revocation.owprovBaseUrl', ''));
-        if ($owprovUrl !== '' && ($nasIdentifier !== '' || $nasIp !== '')) {
-            return [
-                'reachable' => true,
-                'deliveryMethod' => 'OWPROV_DISCONNECT',
-                'endpoint' => rtrim($owprovUrl, '/'),
-                'details' => ['nasidentifier' => $nasIdentifier, 'nasipaddress' => $nasIp],
-            ];
-        }
-
         return [
             'reachable' => false,
             'deliveryMethod' => 'UNMAPPED',
@@ -134,20 +109,13 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             return [
                 'dispatched' => false,
                 'ack' => false,
+                'outcome' => 'endpoint_unreachable',
                 'retryable' => true,
                 'error' => (string)($endpoint['reason'] ?? 'endpoint_unreachable'),
             ];
         }
 
         $method = (string)($endpoint['deliveryMethod'] ?? '');
-        if ($method === 'APDESK_HOSTAPD' || $method === 'MESHDESK_HOSTAPD') {
-            return $this->dispatchHostapdAction($target, $endpoint);
-        }
-
-        if ($method === 'OWPROV_DISCONNECT') {
-            return $this->dispatchOwprovDisconnect($target, $endpoint);
-        }
-
         if ($method === 'RADIUS_COA') {
             return $this->dispatchRadclientDisconnect($target, $endpoint);
         }
@@ -155,7 +123,8 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         return [
             'dispatched' => false,
             'ack' => false,
-            'retryable' => true,
+            'outcome' => 'unsupported_or_unsafe_delivery_method',
+            'retryable' => false,
             'error' => 'unsupported_delivery_method_' . $method,
         ];
     }
@@ -404,7 +373,8 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
 
             return [
                 'dispatched' => (bool)$saved,
-                'ack' => (bool)$saved,
+                'ack' => false,
+                'outcome' => $saved ? 'queued_unacknowledged' : 'queue_failed',
                 'retryable' => !$saved,
                 'details' => ['ap_action_id' => $saved ? $saved->id : null],
             ];
@@ -421,7 +391,8 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
 
         return [
             'dispatched' => (bool)$saved,
-            'ack' => (bool)$saved,
+            'ack' => false,
+            'outcome' => $saved ? 'queued_unacknowledged' : 'queue_failed',
             'retryable' => !$saved,
             'details' => ['node_action_id' => $saved ? $saved->id : null],
         ];
@@ -454,7 +425,8 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
 
             return [
                 'dispatched' => $ok,
-                'ack' => $ok,
+                'ack' => false,
+                'outcome' => $ok ? 'http_accepted_unacknowledged' : 'http_error',
                 'retryable' => !$ok,
                 'error' => $ok ? null : ('owprov_http_' . $response->getStatusCode()),
             ];
@@ -462,6 +434,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             return [
                 'dispatched' => false,
                 'ack' => false,
+                'outcome' => 'delivery_failure',
                 'retryable' => true,
                 'error' => 'owprov_exception: ' . $e->getMessage(),
             ];
@@ -475,6 +448,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             return [
                 'dispatched' => false,
                 'ack' => false,
+                'outcome' => 'delivery_failure',
                 'retryable' => true,
                 'error' => 'radclient_not_executable',
             ];
@@ -498,6 +472,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             return [
                 'dispatched' => false,
                 'ack' => false,
+                'outcome' => 'permanent_config_failure',
                 'retryable' => false,
                 'error' => 'no_radius_disconnect_attributes',
             ];
@@ -527,6 +502,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             return [
                 'dispatched' => false,
                 'ack' => false,
+                'outcome' => 'delivery_failure',
                 'retryable' => true,
                 'error' => 'failed_to_spawn_radclient',
             ];
@@ -545,6 +521,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             return [
                 'dispatched' => true,
                 'ack' => true,
+                'outcome' => 'ack_received',
                 'timeout' => false,
                 'confirmed' => false,
                 'retryable' => false,
@@ -553,14 +530,21 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         }
 
         if (preg_match('/Received\s+Disconnect-NAK/i', $combined) === 1) {
+            $errorCause = null;
+            if (preg_match('/Error-Cause\s*=\s*([^\r\n,]+)/i', $combined, $m) === 1) {
+                $errorCause = trim($m[1]);
+            }
+
             return [
                 'dispatched' => true,
                 'ack' => false,
+                'outcome' => 'nak_received',
                 'timeout' => false,
                 'nak' => true,
+                'errorCause' => $errorCause,
                 'confirmed' => false,
-                'retryable' => true,
-                'error' => 'disconnect_nak_received',
+                'retryable' => false,
+                'error' => $errorCause !== null ? ('disconnect_nak_received:' . $errorCause) : 'disconnect_nak_received',
                 'rawOutput' => substr($combined, 0, 1000),
             ];
         }
@@ -571,6 +555,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
             return [
                 'dispatched' => true,
                 'ack' => false,
+                'outcome' => 'timeout',
                 'timeout' => true,
                 'confirmed' => false,
                 'retryable' => true,
@@ -582,6 +567,7 @@ class RadiusDisconnectExecutor implements MduSessionEnforcementInterface
         return [
             'dispatched' => false,
             'ack' => false,
+            'outcome' => 'delivery_failure',
             'timeout' => false,
             'confirmed' => false,
             'retryable' => true,

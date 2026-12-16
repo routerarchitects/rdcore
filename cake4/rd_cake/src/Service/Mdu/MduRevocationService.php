@@ -1415,7 +1415,7 @@ class MduRevocationService
 
             $dispatch = $this->executor->dispatchDisconnect($dispatchTargetArr, $endpoint);
 
-            if (!empty($dispatch['dispatched'])) {
+            if (!empty($dispatch['ack'])) {
                 $ackRes = $this->handleDisconnectAcknowledgement(
                     $operationId,
                     $workerId,
@@ -1784,8 +1784,8 @@ class MduRevocationService
         }
 
         $offlineReason = (string)($endpoint['reason'] ?? 'ap_offline_or_unreachable');
-        $isPermanentUnmapped = ($deliveryMethod === 'UNMAPPED')
-            || ($offlineReason === 'no_reachable_enforcement_endpoint')
+        $isPermanentUnmapped = in_array($deliveryMethod, ['UNMAPPED', 'UNSAFE_ASYNC_HOSTAPD', 'UNSAFE_TRANSPORT', 'DYNAMIC_CLIENT'], true)
+            || in_array($offlineReason, ['no_reachable_enforcement_endpoint', 'unsafe_async_transport_excluded', 'dynamic_client_disabled'], true)
             || str_starts_with($offlineReason, 'unsupported_delivery_method_');
 
         $offlineSave = $this->executeWithValidClaim(
@@ -1823,7 +1823,7 @@ class MduRevocationService
                         $deliveryMethod,
                         $enforcementEndpoint,
                         [
-                            'outcome' => $isPermanentUnmapped ? 'unmapped_endpoint' : 'offline_retries_exhausted',
+                            'outcome' => $isPermanentUnmapped ? 'unsafe_or_unmapped_endpoint' : 'offline_retries_exhausted',
                             'reason' => $offlineReason,
                         ]
                     );
